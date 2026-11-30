@@ -4,6 +4,11 @@
  * The doors are the app and the WhatsApp chat (PERSON_DOORS); the one an
  * answer or a close came through is recorded on the question.
  *
+ * The app's page also lists the questions that were answered, each with the
+ * answer as the person gave it, and those that were closed as settled, each
+ * with the note and the records its close named; both with the staged
+ * operations linked to them (listQuestionPage).
+ *
  * A person's answer is a saved fact, as it is from every other door: the
  * question and the answer in one sentence ("<question> Svar: <answer>"),
  * saved to agent_memory as the person's own (source user_taught), and the
@@ -13,7 +18,8 @@
  * Undo (reopenQuestion) puts back what the app's own answer or close did:
  * the question is open again and the fact that answer saved is retired. Only
  * the person who answered, only for ten minutes, and only an answer given in
- * the app: a fact saved through another door is never retired from here.
+ * the app: a fact saved through another door is never retired from here. A
+ * note and records its close carried are taken off the question with it.
  *
  * Two clients: `supabase` reads the question and saves the fact, `admin` is
  * the service role, which alone writes company_questions. In the app
@@ -28,9 +34,11 @@ import { isCompanyQuestionsEnabled } from '@/lib/env/company-questions-switch'
 import { isUuid } from '@/lib/invariants/uuid'
 import { createLogger } from '@/lib/logger'
 import { answerQuestion, closeQuestion } from './answer'
+import { answerAsGiven, answerFactContent, type AnswerLocale } from './answer-fact'
 import { emitQuestionEvent } from './events'
 import { evidenceLines, type EvidenceLine } from './evidence-lines'
-import { listQuestions } from './list'
+import { listQuestions, listSettledQuestions } from './list'
+import { questionOperations, type QuestionOperation } from './operations'
 import { assertCompanyQuestionsOn, questionNotFound, readQuestionRow, toQuestion, type QuestionRow } from './rows'
 import { QUESTION_LIMITS, type CompanyQuestion, type QuestionOption } from './types'
 
@@ -56,9 +64,39 @@ export const APP_ANSWER_MAX = 1000
 export const APP_CLOSE_REASONS = ['dont_know', 'not_relevant'] as const
 export type AppCloseReason = (typeof APP_CLOSE_REASONS)[number]
 
-export type AnswerLocale = 'sv' | 'en'
+// The sentence an answer saves, and the languages it is saved in, are defined in answer-fact.ts.
+export { answerFactContent, type AnswerLocale }
 
-/** An open question as the app lists it. */
+/** Questions closed as settled that the app's page lists at most. */
+export const SETTLED_SHOWN_MAX = 20
+
+/** Answered questions that the app's page lists at most. */
+export const ANSWERED_SHOWN_MAX = 20
+
+/** How a question closed as settled ended, as the app lists it. */
+export interface AppSettled {
+  /** Where the answer is, when the close said. */
+  close_note: string | null
+  /** The records the close named, as readable lines. */
+  close_evidence: EvidenceLine[]
+  closed_at: string | null
+}
+
+/** How an answered question ended, as the app lists it. */
+export interface AppAnswered {
+  /**
+   * The answer as the person gave it: the label of the option they chose, or
+   * the text they wrote. Null when the question was answered by a saved fact
+   * alone.
+   */
+  answer: string | null
+  answered_at: string | null
+}
+
+/** A staged operation linked to a question, as the app lists it. */
+export type AppOperation = QuestionOperation
+
+/** A question as the app lists it: an open one, an answered one, or one closed as settled. */
 export interface AppQuestion {
   question_id: string
   question: string
@@ -66,16 +104,21 @@ export interface AppQuestion {
   options: QuestionOption[]
   evidence: EvidenceLine[]
   asked_at: string
+  /** Set on an answered question; absent on every other. */
+  answered?: AppAnswered
+  /** Set on a question closed as settled; absent on every other. */
+  settled?: AppSettled
+  /**
+   * On an answered or settled question as the page lists it: the staged
+   * operations linked to it that the reader may read, in the order they were
+   * linked. Absent on an open one.
+   */
+  operations?: AppOperation[]
 }
 
 /** The source_ref of the fact a person's answer saves. */
 export function questionFactRef(questionId: string): string {
   return `question:${questionId}`
-}
-
-/** The fact an answer becomes: the question and the answer in one sentence. */
-export function answerFactContent(question: string, answer: string, locale: AnswerLocale): string {
-  return `${question.trim()} ${locale === 'en' ? 'Answer' : 'Svar'}: ${answer.trim()}`
 }
 
 /** The company's open questions with their evidence lines, the oldest first. */
@@ -94,6 +137,118 @@ export async function listAppQuestions(supabase: SupabaseClient, companyId: stri
     evidence: lines[index] ?? [],
     asked_at: question.created_at,
   }))
+}
+
+/**
+ * The questions closed as settled in the last 90 days, the latest first, at
+ * most SETTLED_SHOWN_MAX: each with the note of its close and the records
+ * the close named, as the lines a question's own evidence is shown with.
+ */
+export async function listAppSettledQuestions(supabase: SupabaseClient, companyId: string): Promise<AppQuestion[]> {
+  const settled = await listSettledQuestions(supabase, companyId, SETTLED_SHOWN_MAX)
+  // One read per kind for the questions' own records and the records of their closes together.
+  const lines = await evidenceLines(supabase, companyId, [
+    ...settled.map((question) => question.evidence),
+    ...settled.map((question) => question.close_evidence ?? []),
+  ])
+  return settled.map((question, index) => ({
+    question_id: question.question_id,
+    question: question.question,
+    why: question.why,
+    options: question.options,
+    evidence: lines[index] ?? [],
+    asked_at: question.created_at,
+    settled: {
+      close_note: question.close_note ?? null,
+      close_evidence: lines[settled.length + index] ?? [],
+      closed_at: question.answered_at,
+    },
+  }))
+}
+
+/**
+ * The questions answered in the last 90 days, the latest first, at most
+ * ANSWERED_SHOWN_MAX: each with the answer as the person gave it and when.
+ */
+export async function listAppAnsweredQuestions(supabase: SupabaseClient, companyId: string): Promise<AppQuestion[]> {
+  const listed = await listQuestions(supabase, companyId, { status: 'answered', limit: ANSWERED_SHOWN_MAX })
+  // Only what was asked for is handed on, whatever the read answers.
+  const answered = listed.filter((question) => question.status === 'answered')
+  const lines = await evidenceLines(
+    supabase,
+    companyId,
+    answered.map((question) => question.evidence),
+  )
+  return answered.map((question, index) => ({
+    question_id: question.question_id,
+    question: question.question,
+    why: question.why,
+    options: question.options,
+    evidence: lines[index] ?? [],
+    asked_at: question.created_at,
+    answered: { answer: answerAsGiven(question), answered_at: question.answered_at },
+  }))
+}
+
+/**
+ * The staged operations linked to the questions, by question id, as the
+ * reader's own client reads them (questionOperations). Best-effort: none,
+ * with a log line, when the read fails.
+ */
+async function linkedOperations(
+  supabase: SupabaseClient,
+  companyId: string,
+  questions: readonly AppQuestion[],
+): Promise<Map<string, AppOperation[]>> {
+  try {
+    return await questionOperations(
+      supabase,
+      companyId,
+      questions.map((question) => question.question_id),
+    )
+  } catch (error) {
+    log.warn('the operations linked to questions could not be read', {
+      companyId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return new Map()
+  }
+}
+
+/**
+ * What the app's question page lists: the open questions, the oldest first,
+ * then the answered questions, the latest first, then the questions closed
+ * as settled, the latest first. An answered and a settled question carry the
+ * staged operations linked to them, read with `supabase`: a reader gets the
+ * operations their own access to pending_operations gives them, and none
+ * otherwise.
+ */
+export async function listQuestionPage(supabase: SupabaseClient, companyId: string): Promise<AppQuestion[]> {
+  const open = await listAppQuestions(supabase, companyId)
+  const answered = await listAppAnsweredQuestions(supabase, companyId)
+  const settled = await listAppSettledQuestions(supabase, companyId)
+  const ended = [...answered, ...settled]
+  const operations = await linkedOperations(supabase, companyId, ended)
+  return [...open, ...ended.map((question) => ({ ...question, operations: operations.get(question.question_id) ?? [] }))]
+}
+
+/**
+ * Whether a question was answered at `since` or later. Best-effort: false when
+ * the list is not switched on, and false (with a log line) when the read fails.
+ */
+export async function hasAnswerSince(supabase: SupabaseClient, companyId: string, since: Date): Promise<boolean> {
+  if (!isCompanyQuestionsEnabled(companyId)) return false
+  const { count, error } = await supabase
+    .from('company_questions')
+    .select('id', { count: 'exact', head: true })
+    .eq('company_id', companyId)
+    .eq('status', 'answered')
+    .gte('answered_at', since.toISOString())
+  if (error) {
+    log.warn('recent answers could not be read', { companyId, error: error.message })
+    return false
+  }
+  return (count ?? 0) > 0
 }
 
 /**
@@ -257,10 +412,10 @@ export interface ReopenQuestionInput {
 
 /**
  * Undoes an answer or a close made in the app: the question is open again,
- * and the fact the answer saved is retired. Refuses a question that is still
- * open, one somebody else ended, one ended through another door, and one
- * ended more than ten minutes ago. A reopened question emits
- * company_question.reopened.
+ * and the fact the answer saved is retired. A note and records the close
+ * carried are cleared. Refuses a question that is still open, one somebody
+ * else ended, one ended through another door, and one ended more than ten
+ * minutes ago. A reopened question emits company_question.reopened.
  */
 export async function reopenQuestion(supabase: SupabaseClient, admin: SupabaseClient, input: ReopenQuestionInput): Promise<CompanyQuestion> {
   assertCompanyQuestionsOn(input.companyId)
@@ -268,7 +423,7 @@ export async function reopenQuestion(supabase: SupabaseClient, admin: SupabaseCl
 
   const { data, error } = await supabase
     .from('company_questions')
-    .select('id, status, answered_by, answered_at, answered_via, fact_id')
+    .select('id, status, answered_by, answered_at, answered_via, fact_id, close_note, close_evidence')
     .eq('id', input.questionId)
     .eq('company_id', input.companyId)
     .maybeSingle()
@@ -281,7 +436,12 @@ export async function reopenQuestion(supabase: SupabaseClient, admin: SupabaseCl
     answered_at: string | null
     answered_via: string | null
     fact_id: string | null
+    close_note?: string | null
+    close_evidence?: unknown
   }
+  const carriesCloseNote =
+    (typeof current.close_note === 'string' && current.close_note !== '') ||
+    (Array.isArray(current.close_evidence) && current.close_evidence.length > 0)
 
   if (current.status === 'open' || !current.answered_at) throw undoRefused(current.id, 'it is open')
   if (current.answered_by !== input.userId) throw undoRefused(current.id, 'it was ended by someone else')
@@ -300,13 +460,15 @@ export async function reopenQuestion(supabase: SupabaseClient, admin: SupabaseCl
       answered_by: null,
       answered_at: null,
       answered_via: null,
+      // An open question carries neither: both are cleared when the close left any.
+      ...(carriesCloseNote ? { close_note: null, close_evidence: [] } : {}),
     })
     .eq('id', current.id)
     .eq('company_id', input.companyId)
     .eq('status', current.status)
     .eq('answered_by', input.userId)
     .select(
-      'id, status, close_reason, question, why, options, evidence, actor_label, client, answer_option, answer_text, answered_at, answered_via, fact_id, created_at',
+      'id, status, close_reason, close_note, close_evidence, question, why, options, evidence, actor_label, client, answer_option, answer_text, answered_at, answered_via, fact_id, created_at',
     )
     .maybeSingle()
   if (reopenError) throw dbError(reopenError)

@@ -1,7 +1,6 @@
 'use client'
 
 import { useTranslations } from 'next-intl'
-import Link from 'next/link'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useViewerLock } from '@/components/ui/viewer-lock'
@@ -18,7 +17,7 @@ import {
 import { cn, formatDate, formatRowAmount } from '@/lib/utils'
 import { embeddedVoucherLabel, getLinkedJournalEntryIds } from '@/lib/transactions/is-booked'
 import { isImportedTransaction } from '@/lib/transactions/origin'
-import { getCategoryDisplayName } from '@/lib/tax/expense-warnings'
+import { bankRowCategoryLabel } from '@/lib/transactions/row-category-label'
 import {
   bankRowMatchesHistoryFilter,
   skattekontoRowMatchesHistoryFilter,
@@ -36,6 +35,7 @@ import {
 } from '@/components/icons'
 import { TransactionAttachmentIndicator } from './TransactionAttachmentIndicator'
 import { WithCorrection } from '@/components/bookkeeping/WithCorrection'
+import { VoucherPeekLink } from '@/components/bookkeeping/VoucherPeekLink'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { canDetachDocument } from './detach-underlag'
 import type { JeUnderlagStatus } from '@/lib/transactions/underlag-status'
@@ -75,6 +75,8 @@ interface TransactionHistoryListProps {
   jeUnderlagStatus?: Record<string, JeUnderlagStatus>
   onOpenMatchDialog: (transaction: TransactionWithInvoice) => void
   onOpenCategoryDialog: (transaction: TransactionWithInvoice) => void
+  /** Bokför opens the row on the booking screen, as in Obokförda, when the page hands this (the screen is switched on). */
+  onOpenBookingScreen?: (transaction: TransactionWithInvoice) => void
   /** Open the attach-underlag dialog (pin an inbox doc / fresh upload). */
   onOpenAttachDocument?: (transaction: TransactionWithInvoice) => void
   /** Detach the pinned underlag. Unbooked rows only (see canDetachDocument). */
@@ -116,6 +118,7 @@ export default function TransactionHistoryList({
   jeUnderlagStatus,
   onOpenMatchDialog,
   onOpenCategoryDialog,
+  onOpenBookingScreen,
   onOpenAttachDocument,
   onDetachDocument,
   onOpenMatchVoucher,
@@ -227,6 +230,7 @@ export default function TransactionHistoryList({
                     jeUnderlagStatus={jeUnderlagStatus}
                     onOpenMatchDialog={onOpenMatchDialog}
                     onOpenCategoryDialog={onOpenCategoryDialog}
+                    onOpenBookingScreen={onOpenBookingScreen}
                     onOpenAttachDocument={onOpenAttachDocument}
                     onDetachDocument={onDetachDocument}
                     onOpenMatchVoucher={onOpenMatchVoucher}
@@ -276,6 +280,7 @@ function BankHistoryRow({
   jeUnderlagStatus,
   onOpenMatchDialog,
   onOpenCategoryDialog,
+  onOpenBookingScreen,
   onOpenAttachDocument,
   onDetachDocument,
   onOpenMatchVoucher,
@@ -289,6 +294,7 @@ function BankHistoryRow({
   jeUnderlagStatus?: Record<string, JeUnderlagStatus>
   onOpenMatchDialog: (transaction: TransactionWithInvoice) => void
   onOpenCategoryDialog: (transaction: TransactionWithInvoice) => void
+  onOpenBookingScreen?: (transaction: TransactionWithInvoice) => void
   onOpenAttachDocument?: (transaction: TransactionWithInvoice) => void
   onDetachDocument?: (transaction: TransactionWithInvoice) => void
   onOpenMatchVoucher?: (transaction: TransactionWithInvoice) => void
@@ -345,11 +351,7 @@ function BankHistoryRow({
     hasInvoiceMatch || (canDelete && !!onDelete) || (isBooked && canWrite) || showAttachItem || showDetachItem || showMatchVoucherItem
 
   const isPrivate = transaction.is_business === false
-  const categoryLabel =
-    transaction.is_business === true &&
-    !(transaction.category === 'uncategorized' && transaction.journal_entry_id)
-      ? getCategoryDisplayName(transaction.category)
-      : null
+  const categoryLabel = bankRowCategoryLabel(transaction)
 
   return (
     <tr
@@ -439,14 +441,14 @@ function BankHistoryRow({
               {linkedEntryIds.map((entryId, index) => {
                 const link = voucherLinks.find((l) => l.journal_entry_id === entryId)
                 return (
-                  <Link
+                  <VoucherPeekLink
                     key={entryId}
-                    href={`/bookkeeping/${entryId}`}
+                    entryId={entryId}
                     className={QUIET_LINK_CLASS}
                   >
                     {(link ? embeddedVoucherLabel(link) : null) ??
                       (index === 0 ? t('view_voucher_short') : `+${index}`)}
-                  </Link>
+                  </VoucherPeekLink>
                 )
               })}
             </>
@@ -467,10 +469,11 @@ function BankHistoryRow({
             <span className="text-muted-foreground">{t('private_badge')}</span>
           ) : (
             // One signal per row: the Bokför button already says the row is
-            // not booked, so no "Ej bokförd" chip beside it.
+            // not booked, so no "Ej bokförd" chip beside it. It opens the
+            // booking screen where it is switched on, else the picker.
             <Button
               variant="outline"
-              onClick={() => onOpenCategoryDialog(transaction)}
+              onClick={() => (onOpenBookingScreen ?? onOpenCategoryDialog)(transaction)}
               disabled={!canWrite}
               title={lockedTitle}
             >
@@ -600,12 +603,12 @@ function SkattekontoHistoryRow({
       </td>
       <td className={cn(TD_CLASS, 'whitespace-nowrap text-right !pr-0 py-[9px]')}>
         <span className="inline-flex items-center justify-end gap-2">
-          {isBooked ? (
+          {row.journal_entry_id ? (
             <>
               <span className="text-muted-foreground">{t('posted')}</span>
-              <Link href={`/bookkeeping/${row.journal_entry_id}`} className={QUIET_LINK_CLASS}>
+              <VoucherPeekLink entryId={row.journal_entry_id} className={QUIET_LINK_CLASS}>
                 {t('view_voucher_short')}
-              </Link>
+              </VoucherPeekLink>
             </>
           ) : (
             // The actions say the row is not booked: no chip beside them.

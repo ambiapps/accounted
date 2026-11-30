@@ -6,7 +6,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { groupRows } from '@/lib/lists/group-rows'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
-import { LoadError } from '@/components/ui/empty-state'
+import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Badge } from '@/components/ui/badge'
 import { fetchPayeeAlertMarkers, type PayeeAlertMarker } from '@/components/payments/payee-change-client'
@@ -21,7 +21,6 @@ import { DataListEmpty } from '@/components/ui/data-list'
 import {
   TH_CLASS,
   TD_CLASS,
-  QUIET_LINK_CLASS,
   RowSelectCheckbox,
   HOVER_REVEAL_CLASS,
   SortableTh,
@@ -33,6 +32,7 @@ import { useFiscalScope } from '@/components/providers/FiscalScopeProvider'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { HelpPopover } from '@/components/ui/help-popover'
 import {
+  CheckIcon,
   ChevronDownIcon,
   DocumentArrowUpIcon,
   DocumentTextIcon,
@@ -60,7 +60,16 @@ import {
   canMarkSupplierInvoiceBankEntered,
   companyAttestsSupplierInvoices,
 } from '@/lib/supplier-invoices/lifecycle'
-import { isAttestedInList, isAwaitingAttestInList, isToPayInList } from '@/lib/supplier-invoices/list-tabs'
+import {
+  isAttestedInList,
+  isAwaitingAttestInList,
+  isOutstandingInList,
+  isToPayInList,
+  listTabFromParam,
+  SUPPLIER_INVOICE_LIST_TABS,
+  type SupplierInvoiceListTab as ListTab,
+} from '@/lib/supplier-invoices/list-tabs'
+import { supplierInvoiceMatchesSearch } from '@/lib/supplier-invoices/list-search'
 import {
   sortSupplierInvoiceList,
   type SupplierInvoiceListSort,
@@ -73,6 +82,7 @@ import { useCompanySettings } from '@/components/settings/useSettings'
 import { fetchPaymentsAvailability, type CompanyVerification } from '@/components/payments/payments-client'
 import { PaymentsVerificationLine } from '@/components/payments/PaymentsVerificationLine'
 import { SupplierInboxAddress } from '@/components/supplier-invoices/SupplierInboxAddress'
+import { useAttestPolicyOn } from '@/components/supplier-invoices/use-attest-policy-on'
 import { supplierInvoiceStatusDisplay } from '@/lib/supplier-invoices/status-display'
 import {
   hasOpenBankPaymentOrder,
@@ -119,14 +129,33 @@ type ListInvoice = SupplierInvoice & {
   open_payment?: OpenPaymentInstruction | null
 }
 
-const TABS = ['all', 'registered', 'approved', 'to_pay', 'in_payment', 'paid'] as const
-type ListTab = (typeof TABS)[number]
-// The toolbar shows the working views as segments (Alla last, the default);
-// the two settled states sit behind the Status picker.
-const SEGMENT_TABS = ['registered', 'to_pay', 'in_payment', 'all'] as const satisfies readonly ListTab[]
-const PICKER_TABS = TABS.filter((tab) => !(SEGMENT_TABS as readonly ListTab[]).includes(tab))
+// The toolbar shows the working views as segments, Att hantera first: the
+// list opens on what is left to handle (crm#2249). Alla, Attesterade and
+// Betalda sit behind the Status picker, so the finished invoices are one
+// choice away.
+const SEGMENT_TABS = ['outstanding', 'registered', 'to_pay', 'in_payment'] as const satisfies readonly ListTab[]
+const PICKER_TABS = SUPPLIER_INVOICE_LIST_TABS.filter((tab) => !(SEGMENT_TABS as readonly ListTab[]).includes(tab))
+
+// Which rows each view lists; the segments' counts read the same rules.
+// "Att betala" is what waits to be paid (lib/supplier-invoices/to-pay.ts):
+// registered invoices are booked as debt (2440) and the payment file pays
+// them, so they belong here, unless the attest policy holds them back.
+// "I betalning" is what is already set up for payment.
+const TAB_FILTER: Record<ListTab, (inv: ListInvoice) => boolean> = {
+  // Not settled, whatever step it waits at (lib/supplier-invoices/list-tabs.ts).
+  outstanding: isOutstandingInList,
+  all: () => true,
+  // Not attested yet, overdue ones included.
+  registered: isAwaitingAttestInList,
+  // Attested, past its due date or not (stored as 'overdue' then).
+  approved: isAttestedInList,
+  to_pay: isToPayInList,
+  in_payment: (inv) => openPaymentMarker(inv) !== null,
+  paid: (inv) => inv.status === 'paid',
+}
 
 const TAB_LABEL_KEYS: Record<ListTab, string> = {
+  outstanding: 'tab_outstanding',
   all: 'tab_all',
   registered: 'tab_registered',
   approved: 'tab_approved',
@@ -186,20 +215,26 @@ export default function SupplierInvoicesPage() {
   // The open invoices are on screen and the settled history is still on its
   // way (fetchInvoices): Betalda waits for it, Alla says it is coming.
   const [historyPending, setHistoryPending] = useState(false)
+  // The whole register has landed at least once. Until it has (still on its
+  // way, or its read failed with only the open invoices on screen), a search
+  // claims nothing about the settled ones: no hidden-hits count, no "no
+  // match".
+  const [wholeRegisterLoaded, setWholeRegisterLoaded] = useState(false)
   const loadSeq = useRef(0)
   // ?tab= opens a status tab directly: the Att göra row and the byrå client
   // list link to Att betala (to_pay) and the attest queue (registered).
-  const [activeTab, setActiveTab] = useState<ListTab>(() => {
-    const param = searchParams.get('tab')
-    return param && TABS.includes(param as never) ? (param as ListTab) : 'all'
-  })
+  // Without one the list opens on Att hantera.
+  const [activeTab, setActiveTab] = useState<ListTab>(() => listTabFromParam(searchParams.get('tab')))
   // The flow (UI v2 PR 6) lives on each invoice as a strip; the list keeps
   // the status picker (product call 2026-09-07: a bar of stages over two
   // invoices was chrome, not information).
   const { settings: companySettings } = useCompanySettings()
-  // Kontantmetoden never attests: there 'registered' is the normal open
-  // state, so the row reads "Att betala" instead of the attest chip.
-  const attests = companyAttestsSupplierInvoices(companySettings?.accounting_method)
+  // Only faktureringsmetoden with the attest policy on attests
+  // (companyAttestsSupplierInvoices): everywhere else 'registered' is the
+  // normal open state, so the row reads "Att betala" instead of the attest
+  // chip and offers no Attestera.
+  const attestPolicyOn = useAttestPolicyOn()
+  const attests = companyAttestsSupplierInvoices(companySettings?.accounting_method, attestPolicyOn)
   const [searchTerm, setSearchTerm] = useState('')
   // The list draws its first 100 rows and more on request, as the invoice
   // list does. It drew every row: 8 500 for the largest register in
@@ -306,6 +341,7 @@ export default function SupplierInvoicesPage() {
       wholeLanded = true
       if (!isCurrent()) return
       setInvoices(data)
+      setWholeRegisterLoaded(true)
       setLoadFailed(false)
     } catch {
       // Without this, a failed fetch either stuck the skeleton forever or
@@ -355,36 +391,25 @@ export default function SupplierInvoicesPage() {
     fetchInvoices()
   }
 
-  // "Att betala" is what waits to be paid (lib/supplier-invoices/to-pay.ts):
-  // registered invoices are booked as debt (2440) and the payment file pays
-  // them, so they belong here, unless the attest policy holds them back;
-  // unapproved rows get a hover approve.
-  // "I betalning" is what is already set up for payment (isToPayInList).
-  const filteredInvoices = invoices.filter((inv) => {
-    const matchesTab = (() => {
-      switch (activeTab) {
-        // Not attested yet, overdue ones included (lib/supplier-invoices/list-tabs.ts).
-        case 'registered': return isAwaitingAttestInList(inv)
-        // Attested, past its due date or not (stored as 'overdue' then).
-        case 'approved': return isAttestedInList(inv)
-        case 'to_pay': return isToPayInList(inv)
-        case 'in_payment': return openPaymentMarker(inv) !== null
-        case 'paid': return inv.status === 'paid'
-        default: return true
-      }
-    })()
-    const query = searchTerm.trim().toLowerCase()
-    const matchesSearch =
-      !query ||
-      (inv.supplier?.name ?? '').toLowerCase().includes(query) ||
-      (inv.supplier_invoice_number ?? '').toLowerCase().includes(query) ||
-      (inv.fortnox_number ?? '').toLowerCase().includes(query) ||
-      String(inv.arrival_number ?? '').includes(query)
+  // The search and the year first, then the tab: what the search finds that
+  // the tab leaves out is counted below the list.
+  const searchedInvoices = invoices.filter((inv) => {
+    // The OCR too (lib/supplier-invoices/list-search.ts): a bank row or a
+    // payment advice may carry nothing else.
+    const matchesSearch = supplierInvoiceMatchesSearch(inv, searchTerm) !== null
     const matchesFy =
       !fyPeriod ||
       (inv.invoice_date >= fyPeriod.period_start && inv.invoice_date <= fyPeriod.period_end)
-    return matchesTab && matchesSearch && matchesFy
+    return matchesSearch && matchesFy
   })
+  const filteredInvoices = searchedInvoices.filter(TAB_FILTER[activeTab])
+  // Invoices the search finds that the tab leaves out. A search on the
+  // default view for a paid invoice must not read as "not registered", or the
+  // invoice is registered twice: one line under the list says how many and
+  // opens them under Alla, with the search kept. Counted once the whole
+  // register has landed, so the number is the whole register's.
+  const isSearching = searchTerm.trim() !== ''
+  const hiddenHitCount = isSearching && wholeRegisterLoaded ? searchedInvoices.length - filteredInvoices.length : 0
 
 
   // Tri-state cycle: asc → desc → back to the API default (due date asc).
@@ -489,11 +514,11 @@ export default function SupplierInvoicesPage() {
     })
   }
 
-  const registeredCount = invoices.filter(isAwaitingAttestInList).length
-  const toPayCount = invoices.filter(isToPayInList).length
-  const inPaymentCount = invoices.filter((inv) => openPaymentMarker(inv) !== null).length
-  const tabCount = (tab: ListTab): number | undefined =>
-    tab === 'registered' ? registeredCount : tab === 'to_pay' ? toPayCount : tab === 'in_payment' ? inPaymentCount : undefined
+  // Each segment's count, over every year (the rows follow the sidebar's year).
+  const segmentCounts = Object.fromEntries(
+    SEGMENT_TABS.map((tab) => [tab, invoices.filter(TAB_FILTER[tab]).length]),
+  ) as Record<(typeof SEGMENT_TABS)[number], number>
+  const outstandingCount = segmentCounts.outstanding
 
   // An invoice with an open bank payment takes no new payment: no checkbox
   // (the server refuses it in both channels anyway).
@@ -618,6 +643,26 @@ export default function SupplierInvoicesPage() {
     }
   }
 
+  // The views that show the whole register when nothing is filtered.
+  const showsWholeRegister = activeTab === 'all' || activeTab === 'outstanding'
+
+  // "3 träffar bland betalda, krediterade och makulerade. Visa alla": under
+  // the rows, or in their place when the tab has none. On Att hantera what
+  // it leaves out is the settled invoices; another tab leaves out open ones
+  // too.
+  const hiddenHitsLine = hiddenHitCount > 0 && (
+    <div className="flex flex-wrap items-center gap-x-3 py-3 text-[13px] text-muted-foreground">
+      <span>
+        {activeTab === 'outstanding'
+          ? t('search_hidden_hits_settled', { count: hiddenHitCount })
+          : t('search_hidden_hits', { count: hiddenHitCount })}
+      </span>
+      <Button variant="link" onClick={() => changeTab('all')}>
+        {t('show_all')}
+      </Button>
+    </div>
+  )
+
   return (
     <div className="space-y-8">
       {/* Page header (concept scene 21): title + help + primary action.
@@ -627,7 +672,7 @@ export default function SupplierInvoicesPage() {
       <div className="page-header flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <span className="flex items-center gap-2">
           <h1 className="page-header-title">{t('title')}</h1>
-          <HelpPopover>{t('help_body')}</HelpPopover>
+          <HelpPopover>{attests ? t('help_body') : t('help_body_no_attest')}</HelpPopover>
         </span>
         {/* The two ways an invoice gets here: mailed in by the supplier,
             or registered by hand. */}
@@ -661,7 +706,7 @@ export default function SupplierInvoicesPage() {
             options={SEGMENT_TABS.map((tab) => ({
               value: tab,
               label: t(TAB_LABEL_KEYS[tab]),
-              count: tabCount(tab),
+              count: segmentCounts[tab],
             }))}
           />
         </div>
@@ -752,24 +797,46 @@ export default function SupplierInvoicesPage() {
         </LateReveal>
       ) : loadFailed && invoices.length === 0 ? (
         <LoadError title={t('load_failed_title')} onRetry={() => void fetchInvoices()} />
-      ) : filteredInvoices.length === 0 && searchTerm ? (
-        <div className="flex flex-wrap items-center gap-x-3 py-3 text-[13px] text-muted-foreground">
-          <span data-ph-mask="">{t('no_search_results_description', { term: searchTerm })}</span>
-          <Button variant="link" onClick={() => setSearchTerm('')}>
-            {tCommon('clear_search')}
-          </Button>
-        </div>
+      ) : filteredInvoices.length === 0 && isSearching ? (
+        // Until the whole register has landed, "no match" may not be true:
+        // the loading line below says it is coming, or the line above says
+        // the read failed. A search of spaces only finds every row, so it
+        // takes the empty states below.
+        hiddenHitsLine ||
+        (wholeRegisterLoaded && (
+          <div className="flex flex-wrap items-center gap-x-3 py-3 text-[13px] text-muted-foreground">
+            <span data-ph-mask="">{t('no_search_results_description', { term: searchTerm })}</span>
+            <Button variant="link" onClick={() => setSearchTerm('')}>
+              {tCommon('clear_search')}
+            </Button>
+          </div>
+        ))
+      ) : filteredInvoices.length === 0 && activeTab === 'outstanding' && invoices.length > 0 ? (
+        outstandingCount === 0 ? (
+          <EmptyState
+            tone="done"
+            icon={CheckIcon}
+            title={t('empty_outstanding_title')}
+            secondaryActionLabel={t('show_all')}
+            onSecondaryAction={() => changeTab('all')}
+          />
+        ) : (
+          // Left to handle, all of it dated in another räkenskapsår than the
+          // sidebar's: the view never says nothing is left when something is.
+          <DataListEmpty
+            icon={<DocumentArrowUpIcon className="h-6 w-6" />}
+            title={t('empty_outstanding_other_years', { count: outstandingCount })}
+          />
+        )
       ) : filteredInvoices.length === 0 ? (
+        // No search here: an empty register under Alla or the default view
+        // offers the first invoice, another view says it has none.
         <DataListEmpty
           icon={<DocumentArrowUpIcon className="h-6 w-6" />}
           title={t('empty_title')}
-          description={
-            activeTab === 'all' && !searchTerm
-              ? t('empty_description_all')
-              : t('empty_description_category')
-          }
+          description={showsWholeRegister ? t('empty_description_all') : t('empty_description_category')}
           action={
-            activeTab === 'all' && !searchTerm && canWrite ? (
+            showsWholeRegister && canWrite ? (
               <Button onClick={openNewInvoice}>{t('register_invoice')}</Button>
             ) : undefined
           }
@@ -785,7 +852,10 @@ export default function SupplierInvoicesPage() {
            short Kvar header; fakturadatum lives in the detail view. The
            trailing column is one slot for the row's next step: Godkänn while
            attest is pending, the I banken bock (#2220) once attested; it is
-           sized for the bock plus its label, the wider of the two. */
+           sized for the bock plus its label, the wider of the two. On a phone
+           (below sm) the row is Leverantör, Förfaller, Belopp and that slot,
+           sized to what it holds: Fakturanr and Status are in the detail view
+           the row opens. */
         <div className="-mx-2 overflow-x-auto">
           <table className="w-full border-collapse text-[13px]">
             <thead>
@@ -799,12 +869,13 @@ export default function SupplierInvoicesPage() {
                 />
                 <SortableTh
                   label={t('th_invoice_number')}
+                  className="hidden sm:table-cell"
                   direction={sort?.column === 'number' ? sort.direction : null}
                   onSort={() => updateSort('number')}
                 />
                 <SortableTh
                   label={t('th_due_date')}
-                  className="hidden text-right sm:table-cell"
+                  className="text-right"
                   align="right"
                   direction={sort?.column === 'due' ? sort.direction : null}
                   onSort={() => updateSort('due')}
@@ -825,10 +896,11 @@ export default function SupplierInvoicesPage() {
                 />
                 <SortableTh
                   label={t('th_status')}
+                  className="hidden sm:table-cell"
                   direction={sort?.column === 'status' ? sort.direction : null}
                   onSort={() => updateSort('status')}
                 />
-                <th className={cn(TH_CLASS, 'w-[108px]')} aria-hidden="true"></th>
+                <th className={cn(TH_CLASS, 'sm:w-[108px]')} aria-hidden="true"></th>
               </tr>
             </thead>
             <tbody className="stagger-enter">
@@ -845,7 +917,7 @@ export default function SupplierInvoicesPage() {
                       : inv.status
                 // Aged-but-unapproved invoices sit on 'overdue' (the cron flips
                 // them there), so attest keys off approved_at, not the status.
-                // Kontantmetoden has no attest step, so nothing waits for it.
+                // Without an attest step (attests above) nothing waits for it.
                 const canApprove =
                   attests && canApproveSupplierInvoice(inv) && !inv.is_credit_note && canWrite
                 const selectable = canWrite && isRowSelectable(inv)
@@ -861,8 +933,15 @@ export default function SupplierInvoicesPage() {
                 const showBankEntered =
                   !canApprove &&
                   !inv.auto_debit &&
-                  canMarkSupplierInvoiceBankEntered(inv, companySettings?.accounting_method) &&
+                  canMarkSupplierInvoiceBankEntered(inv, companySettings?.accounting_method, attestPolicyOn) &&
                   (bankEntered || (canWrite && !hasOpenBankPaymentOrder(openPayment)))
+                // Found by its OCR alone: the list has no column for it, so
+                // the row shows it (under the number, under the supplier on
+                // a phone) or nothing on the row would say why it is here.
+                const referenceHit =
+                  inv.payment_reference && supplierInvoiceMatchesSearch(inv, searchTerm) === 'reference'
+                    ? t('search_hit_reference', { reference: inv.payment_reference })
+                    : null
                 // Same shape as the customer list: the section header is a
                 // sibling row decided from the previous row's key.
                 const groupKey = rowGroupKeys.get(inv.id) ?? null
@@ -926,8 +1005,13 @@ export default function SupplierInvoicesPage() {
                           </Badge>
                         )}
                       </span>
+                      {referenceHit && (
+                        <span className="block break-all text-xs text-muted-foreground tabular-nums sm:hidden">
+                          {referenceHit}
+                        </span>
+                      )}
                     </td>
-                    <td className={cn(TD_CLASS, 'whitespace-nowrap tabular-nums')}>
+                    <td className={cn(TD_CLASS, 'hidden whitespace-nowrap tabular-nums sm:table-cell')}>
                       <IntentLink
                         href={`/supplier-invoices/${inv.id}`}
                         className="hover:underline"
@@ -946,8 +1030,11 @@ export default function SupplierInvoicesPage() {
                           {t('badge_self_billed')}
                         </Badge>
                       )}
+                      {referenceHit && (
+                        <span className="block text-xs text-muted-foreground">{referenceHit}</span>
+                      )}
                     </td>
-                    <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right date-figures text-muted-foreground sm:table-cell')}>
+                    <td className={cn(TD_CLASS, 'whitespace-nowrap text-right date-figures text-muted-foreground')}>
                       {formatDate(inv.due_date)}
                     </td>
                     {/* Belopp rounds like the detail page when the invoice's
@@ -963,7 +1050,7 @@ export default function SupplierInvoicesPage() {
                     <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right tabular-nums rr-mask lg:table-cell')}>
                       {formatRowAmount(inv.remaining_amount, inv.currency)}
                     </td>
-                    <td className={cn(TD_CLASS, 'whitespace-nowrap date-figures')}>
+                    <td className={cn(TD_CLASS, 'hidden whitespace-nowrap date-figures sm:table-cell')}>
                       <span className="inline-flex items-center gap-1">
                         {chipVariant ? (
                           <Badge variant={chipVariant} className="font-normal">
@@ -992,18 +1079,21 @@ export default function SupplierInvoicesPage() {
                       className={cn(TD_CLASS, 'whitespace-nowrap text-right')}
                       onClick={(e) => e.stopPropagation()}
                     >
+                      {/* A row button, not a bare link: on a touch screen it
+                          is 40px high, so a near miss is not swallowed by
+                          the cell that stops the row's click. -my-1 keeps
+                          the row 44px with a mouse. */}
                       {canApprove && (
-                        <button
-                          type="button"
-                          className={cn(
-                            QUIET_LINK_CLASS,
-                            HOVER_REVEAL_CLASS,
-                            approvingId !== null && 'pointer-events-none opacity-50',
-                          )}
-                          onClick={() => handleApprove(inv.id)}
-                        >
-                          {t('approve')}
-                        </button>
+                        <span className={HOVER_REVEAL_CLASS}>
+                          <Button
+                            type="button"
+                            variant="row"
+                            className={cn('-my-1', approvingId !== null && 'pointer-events-none opacity-50')}
+                            onClick={() => handleApprove(inv.id)}
+                          >
+                            {t('approve')}
+                          </Button>
+                        </span>
                       )}
                       {/* The bock (#2220): hover-revealed until set, then it
                           stays, because a set bock is the state the payer
@@ -1037,9 +1127,14 @@ export default function SupplierInvoicesPage() {
         </div>
       )}
 
-      {!isLoading && historyPending && activeTab === 'all' && (
-        <p className="py-3 text-[13px] text-muted-foreground">{t('history_loading')}</p>
-      )}
+      {/* A search may find a paid invoice too: until the history lands the
+          list says it is still coming, rather than letting "no match" stand. */}
+      {!isLoading &&
+        historyPending &&
+        activeTab !== 'paid' &&
+        (activeTab === 'all' || isSearching) && (
+          <p className="py-3 text-[13px] text-muted-foreground">{t('history_loading')}</p>
+        )}
 
       {!isLoading && (
         <ShowMoreFooter
@@ -1048,6 +1143,8 @@ export default function SupplierInvoicesPage() {
           onMore={() => setVisibleCount((count) => count + SHOW_MORE_STEP)}
         />
       )}
+
+      {!isLoading && filteredInvoices.length > 0 && hiddenHitsLine}
 
       {showNewInvoice && (
         <NewSupplierInvoiceDialog

@@ -4,8 +4,10 @@ import { useCallback, useState } from 'react'
 import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { EllipsisHorizontalIcon } from '@/components/icons'
+import { operationLabel } from '@/components/pending-operations/vocabulary'
+import { ATTN_ACTION_CLASS } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
-import { LIST_BLEED_CLASS } from '@/components/ui/dry-table'
+import { LIST_BLEED_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { HelpPopover } from '@/components/ui/help-popover'
@@ -22,13 +24,20 @@ import {
   answeredState,
   closedState,
   listItems,
+  operationLines,
+  operationText,
   ownWordsBody,
+  questionSections,
   type AppCloseChoice,
+  type OperationLine,
   type QuestionItem,
 } from './question-items'
 
 /** The longest answer in the person's own words (APP_ANSWER_MAX in lib/questions/app-answer.ts). */
 const OWN_WORDS_MAX = 1000
+
+/** The id of the label over the answered questions, which names their section. */
+const ANSWERED_LABEL_ID = 'questions-answered-label'
 
 type T = ReturnType<typeof useTranslations>
 
@@ -73,6 +82,34 @@ function EvidenceRow({ line, t }: { line: EvidenceLine; t: T }) {
   )
 }
 
+/**
+ * One line per staged operation linked to the question: what was done, to
+ * what and for how much (operationText), and where it opens. An operation
+ * without a sentence of its own is named as the review list names its type.
+ */
+function OperationRows({ lines, t }: { lines: OperationLine[]; t: T }) {
+  const tPending = useTranslations('pending')
+  if (lines.length === 0) return null
+  const typeName = (operationType: string) => operationLabel(operationType, tPending)
+  return (
+    <ul aria-label={t('operations_label')} className="space-y-1">
+      {lines.map((line) => (
+        <li key={line.operation_id} className="text-[13px] text-foreground">
+          <span data-ph-mask="">{operationText(line, t, typeName)}</span>
+          {line.href && (
+            <>
+              {' '}
+              <Link href={line.href} className={line.state === 'prepared' ? ATTN_ACTION_CLASS : QUIET_LINK_CLASS}>
+                {line.state === 'prepared' ? t('operation_review') : t('operation_open_voucher')}
+              </Link>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 function QuestionBlock({
   item,
   canWrite,
@@ -92,6 +129,49 @@ function QuestionBlock({
   const [ownText, setOwnText] = useState('')
   const { question, ended, busy, error } = item
   const own = ownWordsBody(ownText)
+
+  if (ended?.kind === 'answered_earlier') {
+    return (
+      <li className="space-y-1 border-b-hairline px-2 py-3">
+        <h2 className="text-[13px] text-foreground" data-ph-mask="">
+          {question.question}
+        </h2>
+        {ended.answer && (
+          <p className="text-[13px] text-muted-foreground" data-ph-mask="">
+            {t('you_answered', { answer: ended.answer })}
+          </p>
+        )}
+        <OperationRows lines={operationLines(question.operations)} t={t} />
+      </li>
+    )
+  }
+
+  if (ended?.kind === 'settled') {
+    return (
+      <li className="space-y-3 border-b-hairline px-2 py-4">
+        <h2 className="text-[13px] font-medium text-strong" data-ph-mask="">
+          {question.question}
+        </h2>
+        <div className="flex min-h-7 items-center gap-x-2 text-[13px]">
+          <StatusGlyph tone="ok" />
+          <span className="min-w-0 flex-1">{t('settled')}</span>
+        </div>
+        {ended.note && (
+          <p className="text-[13px] text-foreground" data-ph-mask="">
+            {ended.note}
+          </p>
+        )}
+        {ended.evidence.length > 0 && (
+          <ul aria-label={t('settled_evidence_label')} className="-mx-2 border-t-hairline">
+            {ended.evidence.map((line) => (
+              <EvidenceRow key={`${line.kind}:${line.id}`} line={line} t={t} />
+            ))}
+          </ul>
+        )}
+        <OperationRows lines={operationLines(question.operations)} t={t} />
+      </li>
+    )
+  }
 
   if (ended) {
     return (
@@ -203,8 +283,14 @@ function QuestionBlock({
 /**
  * The question list: each open question as a block with the records it rests
  * on, why it is asked and its answers. One press answers; the block then
- * shows what was saved, with Ångra. `initial` is null when the server could
- * not read the list.
+ * shows what was saved, with Ångra. When no question waits, one line at the
+ * top says so. The questions that had ended before the page was read follow
+ * under one small label: a question that was answered as a quiet row with
+ * its text, the answer as the person gave it, and one line per staged
+ * operation linked to it; a question that was closed as settled as its text,
+ * the line saying so, the note of its close, the records the close named and
+ * the same operation lines. `initial` is null when the server could not read
+ * the list.
  */
 export function QuestionList({ initial }: { initial: AppQuestion[] | null }) {
   const t = useTranslations('questions')
@@ -274,6 +360,23 @@ export function QuestionList({ initial }: { initial: AppQuestion[] | null }) {
     [send, t],
   )
 
+  const sections = items ? questionSections(items) : null
+  const blocks = (list: QuestionItem[]) => (
+    <ul className={cn(LIST_BLEED_CLASS, 'stagger-enter border-t-hairline')}>
+      {list.map((item) => (
+        <QuestionBlock
+          key={item.question.question_id}
+          item={item}
+          canWrite={canWrite}
+          t={t}
+          onAnswer={onAnswer}
+          onClose={onClose}
+          onUndo={onUndo}
+        />
+      ))}
+    </ul>
+  )
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -284,24 +387,22 @@ export function QuestionList({ initial }: { initial: AppQuestion[] | null }) {
           </HelpPopover>
         }
       />
-      {items === null ? (
+      {items === null || sections === null ? (
         <LoadError onRetry={() => void reload()} className={loading ? 'opacity-60' : undefined} />
       ) : items.length === 0 ? (
         <EmptyState title={t('empty')} />
       ) : (
-        <ul className={cn(LIST_BLEED_CLASS, 'stagger-enter border-t-hairline')}>
-          {items.map((item) => (
-            <QuestionBlock
-              key={item.question.question_id}
-              item={item}
-              canWrite={canWrite}
-              t={t}
-              onAnswer={onAnswer}
-              onClose={onClose}
-              onUndo={onUndo}
-            />
-          ))}
-        </ul>
+        <>
+          {sections.waiting.length === 0 ? <p className="text-[13px] text-foreground">{t('none_waiting')}</p> : blocks(sections.waiting)}
+          {sections.answered.length > 0 && (
+            <section aria-labelledby={ANSWERED_LABEL_ID}>
+              <div id={ANSWERED_LABEL_ID} className="pb-2 text-xs font-medium text-muted-foreground">
+                {t('answered_label')}
+              </div>
+              {blocks(sections.answered)}
+            </section>
+          )}
+        </>
       )}
     </div>
   )

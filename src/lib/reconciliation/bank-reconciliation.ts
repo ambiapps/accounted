@@ -24,6 +24,7 @@ import { createLogger } from '@/lib/logger'
 import { chunk } from '@/lib/utils'
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { resolveLedgerSettlements } from './ledger-settlement-store'
+import { readCandidateSlices, type CandidateLineKey } from './candidate-slices'
 import { findOpeningBalanceFloor, sumAccountBalance } from './gl-balance'
 import { ID_READ_CHUNK, MAX_BANK_ROW_SPLIT } from './limits'
 import { DEFAULT_SETTLEMENT_ACCOUNT } from './cash-account-scope'
@@ -44,7 +45,7 @@ export type { LedgerLineAmount }
 // Types
 // ============================================================
 
-/** A posted journal entry line on account 1930 not yet linked to any transaction */
+/** A posted journal entry line on a bank account that no bank row of that account is linked to */
 export interface UnlinkedGLLine {
   line_id: string
   journal_entry_id: string
@@ -66,6 +67,12 @@ export interface UnlinkedGLLine {
    *  verifikat has no junction link, so its lines are the open amount. See
    *  {@link openAmountByEntry}. */
   remaining_amount?: number | string | null
+  /** True when bank rows hold the verifikat and none of them is on this
+   *  account: the line is the second leg of a verifikat on two bank-fed
+   *  accounts (a transfer between own accounts, a card or a payout account)
+   *  whose first leg is linked on the other one (20261129103517). Present on
+   *  rows from get_unlinked_gl_lines; absent reads as false. */
+  linked_elsewhere?: boolean | null
   /** FX metadata, see {@link ledgerLineAmountIn}. Optional because the two
    *  candidate RPCs (get_unlinked_gl_lines, get_account_gl_lines_for_matching)
    *  do not project these columns; callers that read journal_entry_lines
@@ -163,8 +170,12 @@ export interface ReconciliationStatus {
    * unrealised kursdifferens and is revalued separately. (Use
    * `gl_1930_period_movement` for the reconciliation diff, since this figure
    * still includes the opening balance.)
+   *
+   * `null` on a foreign account whose opening balance in the window is not
+   * known in the account's currency (see `gl_1930_opening_balance`): the
+   * movement is known, the balance is not.
    */
-  gl_1930_balance: number
+  gl_1930_balance: number | null
   /** Ledger movement on the bank account excluding opening_balance: i.e.
    *  the ledger balance minus IB, less the verifikat dated before the bank's
    *  history (before_history_total, see history_start). Storno/correction
@@ -173,8 +184,16 @@ export interface ReconciliationStatus {
    *  what `difference` compares against. */
   gl_1930_period_movement: number
   /** IB on the bank account within the date range: surfaced separately so
-   *  reconciliation doesn't treat it as an unmatched bank transaction. */
-  gl_1930_opening_balance: number
+   *  reconciliation doesn't treat it as an unmatched bank transaction.
+   *
+   *  On a foreign account the IB is booked in kronor (year-end, SIE import,
+   *  set_opening_balances). Its amount in the account's currency is then
+   *  what stood on the account the day before, when the IB restates that day
+   *  and every line behind it carries the currency (account_ib_in_currency).
+   *  `null` otherwise (an import's first year, history booked in kronor):
+   *  the IB is unknown in the currency. It is never part of `difference`, so
+   *  the account reconciles on its movement either way. */
+  gl_1930_opening_balance: number | null
   /** Net of posted storno/correction lines on the bank account within the date
    *  range. INFORMATIONAL ONLY: it is part of the ledger balance and is included
    *  in gl_1930_period_movement, not subtracted from it. Surfaced so the UI can
@@ -262,14 +281,21 @@ export interface ReconciliationStatus {
    */
   unexplained_difference: number | null
   /** Counted ledger lines on the account that carry no amount in `currency`
-   *  (see {@link ledgerLineAmountIn}). Always 0 on a SEK account. */
+   *  (see {@link ledgerLineAmountIn}). Always 0 on a SEK account. The opening
+   *  balance at the window's floor is not counted: it is outside the movement
+   *  the two sides are compared on. Nor is a line booked in kronor whose
+   *  verifikat the account's own bank row books (an own transfer booked from
+   *  the SEK row, its currency row linked afterwards): the read takes that
+   *  row's amount, the figure the engine stamps on a bank line at posting
+   *  (account_line_amounts_from_bank_rows, 20261129104317). */
   unconvertible_gl_line_count: number
   /**
    * Machine-readable reason the window cannot be reconciled at all, or null
    * when it can. Currently the single code `gl_lines_missing_currency_amount`:
    * a foreign-currency account whose ledger lines hold only SEK figures with no
-   * per-row rate. There is nothing to convert with, so no difference is
-   * reported as if it meant something and `is_reconciled` is forced false.
+   * per-row rate and no bank row of the account that books them. There is
+   * nothing to convert with, so no difference is reported as if it meant
+   * something and `is_reconciled` is forced false.
    */
   not_reconcilable_reason: string | null
   /**
@@ -705,7 +731,7 @@ export async function runReconciliation(
   const candidateLines = glLines.filter((line) => !settlements.settled.has(line.journal_entry_id))
 
   // Run greedy matching, highest confidence first
-  let matches = greedyMatch(transactions, candidateLines, currency)
+  let matches = matchWithSecondLegs(transactions, candidateLines, currency)
 
   // A run for named verifikat keeps their matches only, after the full run
   // has assigned every row, and none that a row or a verifikat rivals: see
@@ -795,7 +821,7 @@ export async function runReconciliation(
         // Behandlingshistorik (BFNAR 2013:2 kap 8, BFL 7:1): every auto-applied
         // link is a match event and must land in the append-only log, exactly
         // like the invoice-match and confirm-suggestion paths. The bus event
-        // below goes to event_log (30-day TTL) and is NOT an audit record.
+        // below goes to event_log, which is NOT an audit record.
         await logMatchEvent(supabase, userId, match.transaction.id, 'matched', {
           matchConfidence: match.confidence,
           matchMethod: match.method,
@@ -1048,7 +1074,12 @@ export async function getReconciliationStatus(
   // ONLY: it is part of the ledger balance and is INCLUDED in the movement,
   // never subtracted.
   const glBalance = Number(facts.gl.balance)
-  const glOpeningBalance = Number(facts.gl.opening_balance)
+  // A foreign account's IB is booked in kronor by year-end, SIE import and
+  // set_opening_balances. The read answers it from the lines before it when
+  // the IB restates them and they all carry the currency, and null when not:
+  // the movement is still known then, the balance is not.
+  const openingBalanceKnown = facts.gl.opening_balance !== null
+  const glOpeningBalance = Number(facts.gl.opening_balance ?? 0)
   const glCorrectionAdjustment = Number(facts.gl.correction_adjustment)
   const unconvertibleLineCount = Number(facts.gl.unconvertible_line_count)
   // Period movement = the ledger balance minus the opening balance, less the
@@ -1102,7 +1133,7 @@ export async function getReconciliationStatus(
         historyStart: beforeHistory.splitAt,
         windowFrom: effectiveFrom,
         ibFloor,
-        openingBalanceInWindow: roundOre(glOpeningBalance),
+        openingBalanceInWindow: openingBalanceKnown ? roundOre(glOpeningBalance) : null,
         beforeHistoryTotal,
         saldo: facts.saldo,
       })
@@ -1119,9 +1150,9 @@ export async function getReconciliationStatus(
     bank_transaction_count: Number(facts.bank.count),
     ignored_transaction_total: roundOre(ignoredTotal),
     ignored_transaction_count: Number(facts.bank.ignored_count),
-    gl_1930_balance: Math.round(glBalance * 100) / 100,
+    gl_1930_balance: openingBalanceKnown ? Math.round(glBalance * 100) / 100 : null,
     gl_1930_period_movement: Math.round(glPeriodMovement * 100) / 100,
-    gl_1930_opening_balance: Math.round(glOpeningBalance * 100) / 100,
+    gl_1930_opening_balance: openingBalanceKnown ? Math.round(glOpeningBalance * 100) / 100 : null,
     gl_1930_correction_adjustment: Math.round(glCorrectionAdjustment * 100) / 100,
     difference,
     // Avstämt requires BOTH sides to hold: the totals agree AND nothing is left
@@ -1170,7 +1201,8 @@ interface BankReconciliationFacts {
   effective_from: string | null
   gl: {
     balance: number | string
-    opening_balance: number | string
+    /** Null: a foreign account's IB that states no amount in its currency and that the ledger before it cannot answer. `balance` is then the movement alone. */
+    opening_balance: number | string | null
     correction_adjustment: number | string
     unconvertible_line_count: number | string
   }
@@ -1356,7 +1388,8 @@ async function bankOpeningComparison(input: {
   historyStart: string
   windowFrom: string | null
   ibFloor: string | null
-  openingBalanceInWindow: number
+  /** Null when the IB in the window is not known in the account's currency. */
+  openingBalanceInWindow: number | null
   beforeHistoryTotal: number
   saldo: BankSaldoFacts | null
 }): Promise<OpeningComparison> {
@@ -1371,7 +1404,9 @@ async function bankOpeningComparison(input: {
     before = null
   }
   const ledgerBalanceBeforeStart =
-    before === null ? null : roundOre(before + input.openingBalanceInWindow + input.beforeHistoryTotal)
+    before === null || input.openingBalanceInWindow === null
+      ? null
+      : roundOre(before + input.openingBalanceInWindow + input.beforeHistoryTotal)
   const saldoAtStart = bankSaldoAtStart(input)
   return {
     ledger_balance_before_start: ledgerBalanceBeforeStart,
@@ -2371,11 +2406,42 @@ async function tagHeldBankRow(
 // ============================================================
 
 /**
+ * One candidate list, read as the RPC's own two halves: its narrowing once,
+ * then its predicate on slices of the verifikat the narrowing names.
+ *
+ * Not .range() over the RPC (crm#2150): the RPC is plpgsql, so PostgREST runs
+ * it to the end for every page and cuts 1 000 rows out of the result. A list
+ * of n lines cost n/1 000 runs over the whole window; on the largest
+ * company's account every run took longer than the 8 s statement timeout, so
+ * a reconciliation without date_from failed on its first page. The predicate
+ * judges every verifikat it is handed in full (window, status, links, tenant
+ * guard) and each row depends on its own verifikat alone, so the slices
+ * together answer the RPC's rows, each verifikat judged once. They are put
+ * back in the RPC's order: the matcher keeps list order between equal
+ * candidates.
+ */
+async function readCandidateLines<T extends CandidateLineKey>(
+  supabase: SupabaseClient,
+  narrowing: string,
+  predicate: string,
+  args: Record<string, unknown>,
+): Promise<T[]> {
+  const { data, error } = await supabase.rpc(narrowing, args)
+  if (error) throw dbError(error, null)
+  return readCandidateSlices<T>(supabase, predicate, args, (data ?? []) as string[])
+}
+
+/**
  * Fetch unlinked GL lines for a settlement account. `accountNumber` defaults to
  * '1930' for back-compat; multi-account customers (Plusgiro 1920, kreditkort
  * 1940, EUR-konto 1932, etc.) pass the BAS code of the account they're
  * reconciling. The reconciliation UI populates this from cash_accounts.
-
+ *
+ * Unlinked on THIS account (20261129103517): fetchGLLinesForMatching's list
+ * without the matched ones, less a verifikat a row of an account it has no
+ * line on holds. A verifikat whose bank rows all sit on its other bank
+ * accounts (the second leg of a transfer) is listed, its lines marked
+ * linked_elsewhere.
  */
 export async function fetchUnlinkedGLLines(
   supabase: SupabaseClient,
@@ -2384,28 +2450,18 @@ export async function fetchUnlinkedGLLines(
   dateFrom?: string,
   dateTo?: string,
 ): Promise<UnlinkedGLLine[]> {
-  // Paginated: the RPC returns SETOF and is subject to the same silent
-  // 1000-row PostgREST cap as table selects; truncation here would hide match
-  // candidates and undercount unmatched_gl_line_count. The .order() chain
-  // preserves the RPC's chronological order for consumers (the UI table, the
-  // picker) while the unique line_id tiebreaker keeps pages stable: several
-  // lines of one entry share entry_date/voucher_number. A failed read throws:
-  // an empty list would read as "nothing to match", so runReconciliation and
-  // the unattended sweeps would record a clean run that never looked
-  // (accounted#115).
-  return fetchAllRows<UnlinkedGLLine>(({ from, to }) =>
-    supabase
-      .rpc('get_unlinked_gl_lines', {
-        p_company_id: companyId,
-        p_account_number: accountNumber,
-        p_date_from: dateFrom || null,
-        p_date_to: dateTo || null,
-      })
-      .order('entry_date')
-      .order('voucher_number')
-      .order('line_id')
-      .range(from, to),
-  )
+  // get_unlinked_gl_lines' rows (bank_account_unlinked_entries, then
+  // bank_account_unlinked_lines) in its chronological order, every one of
+  // them: a truncated list would hide match candidates and undercount
+  // unmatched_gl_line_count. A failed read throws: an empty list would read
+  // as "nothing to match", so runReconciliation and the unattended sweeps
+  // would record a clean run that never looked (accounted#115).
+  return readCandidateLines<UnlinkedGLLine>(supabase, 'bank_account_unlinked_entries', 'bank_account_unlinked_lines', {
+    p_company_id: companyId,
+    p_account_number: accountNumber,
+    p_date_from: dateFrom || null,
+    p_date_to: dateTo || null,
+  })
 }
 
 /**
@@ -2448,10 +2504,10 @@ export interface GLLineForMatching extends UnlinkedGLLine {
 /**
  * Fetch GL lines on a settlement account as match candidates. With
  * `includeMatched=false` this returns vouchers not yet settled on the requested
- * account: unlike fetchUnlinkedGLLines, a voucher whose only links are
- * transactions on ANOTHER cash account (the second leg of an own-account
- * transfer) still surfaces, since from this account's perspective it is
- * unmatched (issue #1026). With `includeMatched=true` it also returns vouchers
+ * account: a voucher whose only links are transactions on ANOTHER cash
+ * account (the second leg of an own-account transfer) still surfaces, since
+ * from this account's perspective it is unmatched (issue #1026), as in
+ * fetchUnlinkedGLLines. With `includeMatched=true` it also returns vouchers
  * already settled on this account, each carrying `linked_transaction_count`, so
  * a second/third bank transaction can be attached to the same verifikat (N:1,
  * a salary run paid in several transfers, a supplier invoice paid in
@@ -2466,23 +2522,22 @@ export async function fetchGLLinesForMatching(
   dateTo?: string,
   includeMatched: boolean = false,
 ): Promise<GLLineForMatching[]> {
-  // Paginated + ordered chronologically with the unique line_id tiebreaker,
-  // for the same reasons as fetchUnlinkedGLLines.
+  // get_account_gl_lines_for_matching's rows (bank_account_candidate_entries,
+  // then bank_account_candidate_lines), all of them in its chronological
+  // order, for the same reasons as fetchUnlinkedGLLines.
   let data: GLLineForMatching[]
   try {
-    data = await fetchAllRows<GLLineForMatching>(({ from, to }) =>
-      supabase
-        .rpc('get_account_gl_lines_for_matching', {
-          p_company_id: companyId,
-          p_account_number: accountNumber,
-          p_date_from: dateFrom || null,
-          p_date_to: dateTo || null,
-          p_include_matched: includeMatched,
-        })
-        .order('entry_date')
-        .order('voucher_number')
-        .order('line_id')
-        .range(from, to),
+    data = await readCandidateLines<GLLineForMatching>(
+      supabase,
+      'bank_account_candidate_entries',
+      'bank_account_candidate_lines',
+      {
+        p_company_id: companyId,
+        p_account_number: accountNumber,
+        p_date_from: dateFrom || null,
+        p_date_to: dateTo || null,
+        p_include_matched: includeMatched,
+      },
     )
   } catch {
     return []
@@ -2557,6 +2612,33 @@ function isUnrivalledMatch(
   return !glLines.some(
     (line) => line.journal_entry_id !== match.glLine.journal_entry_id && fitsAsWell(match.transaction, line),
   )
+}
+
+/**
+ * The run's pairs. A verifikat no bank row holds is paired as it always was
+ * (greedyMatch). A second leg (linked_elsewhere: a verifikat on two bank-fed
+ * accounts whose row on the other account is linked to it already, as the
+ * far side of a transfer between own accounts is) comes after, and takes only
+ * a row the first pass left open and that nothing in the run rivals
+ * (isUnrivalledMatch): two open rows of its amount on its day, or another
+ * verifikat that books the row as well, leave the row to a person, in every
+ * run. So every pair the matcher made before second legs were listed it
+ * still makes, and a second leg never guesses which row was the transfer's.
+ */
+function matchWithSecondLegs(
+  transactions: Transaction[],
+  glLines: UnlinkedGLLine[],
+  expectedCurrency: string,
+): ReconciliationMatch[] {
+  const matches = greedyMatch(transactions, glLines.filter((line) => !line.linked_elsewhere), expectedCurrency)
+  const secondLegs = glLines.filter((line) => line.linked_elsewhere)
+  if (secondLegs.length === 0) return matches
+  const taken = new Set(matches.map((m) => m.transaction.id))
+  const leftOpen = transactions.filter((tx) => !taken.has(tx.id))
+  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter((m) =>
+    isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
+  )
+  return [...matches, ...legs]
 }
 
 /**

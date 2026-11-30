@@ -19,19 +19,29 @@ import {
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { buildSplitSelection, proposeSplitSelection } from '@/lib/reconciliation/split-selection'
+import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { useToast } from '@/components/ui/use-toast'
 import { ArrowDownRightIcon, ArrowUpRightIcon } from '@/components/icons'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { LoadError } from '@/components/ui/empty-state'
-import type { TransactionWithInvoice } from './transaction-types'
 import { resolveAccount } from '@/lib/cash-accounts/resolve-account'
 import { addDaysIso } from '@/lib/dates/iso'
+
+/** What the dialog reads of a bank row, so any list of open rows can open it. */
+export interface MatchVoucherRow {
+  id: string
+  date: string
+  amount: number
+  currency?: string | null
+  description: string
+  cash_account_id?: string | null
+}
 
 interface MatchVoucherDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  transaction: TransactionWithInvoice | null
+  transaction: MatchVoucherRow | null
   /** Called after a successful link. journalEntryId is the (first) picked
    *  verifikat; voucherLabel names every picked one, e.g. "A-42" or, for a
    *  split, "A-42, A-43". */
@@ -89,7 +99,7 @@ export function MatchVoucherDialog({
   const { cashAccounts } = useCashAccounts()
 
   const loadCandidates = useCallback(
-    async (tx: TransactionWithInvoice, wide: boolean, matched: boolean, signal: { cancelled: boolean }) => {
+    async (tx: MatchVoucherRow, wide: boolean, matched: boolean, signal: { cancelled: boolean }) => {
       setLoading(true)
       try {
         // Resolve the settlement account from the company's cash accounts
@@ -143,7 +153,9 @@ export function MatchVoucherDialog({
           : top && (top.confidence ?? 0) >= 0.85 && !(top.linked_transaction_count ?? 0)
             ? top.journal_entry_id
             : null
-        const proposed = strong ? null : proposeSplitSelection(lines, tx.amount, tx.date)
+        // The lines are kronor: a row in another currency is matched to one
+        // verifikat picked by hand, never to a proposed split.
+        const proposed = strong || !isKronorCurrency(tx.currency) ? null : proposeSplitSelection(lines, tx.amount, tx.date)
         setProposal(proposed)
         setSelected((prev) => (prev.length > 0 ? prev : strong ? [strong] : (proposed ?? [])))
       } catch {
@@ -181,9 +193,15 @@ export function MatchVoucherDialog({
   const isMatched = (id: string) =>
     (glLines.find((l) => l.journal_entry_id === id)?.linked_transaction_count ?? 0) > 0
 
+  // The lines are kronor, so only a row in kronor is set against them: a row
+  // in another currency takes one verifikat, and no sum or difference against
+  // its amount is shown.
+  const amountMeetsLines = isKronorCurrency(transaction?.currency)
+
   function toggleVoucher(id: string) {
     setSelected((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id)
+      if (!amountMeetsLines) return [id]
       // An already-matched verifikat joins no split (N:M has no engine shape,
       // the same rule as the reconciliation worksheet): picking one replaces
       // the selection, and picking anything else drops it.
@@ -212,7 +230,7 @@ export function MatchVoucherDialog({
   // exactly here. Not shown for a matched pick (N:1), where a difference is
   // the expected shape.
   const singleDiffers =
-    selectedLine !== null && !isMatched(selectedLine.journal_entry_id) && !split.balanced
+    amountMeetsLines && selectedLine !== null && !isMatched(selectedLine.journal_entry_id) && !split.balanced
   const showingProposal =
     proposal !== null &&
     proposal.length === selected.length &&

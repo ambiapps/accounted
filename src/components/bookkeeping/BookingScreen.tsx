@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
@@ -8,6 +9,7 @@ import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { useToast } from '@/components/ui/use-toast'
 import { useViewerLock } from '@/components/ui/viewer-lock'
+import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { DestructiveConfirmDialog } from '@/components/ui/destructive-confirm-dialog'
 import useSWR from 'swr'
 import { BuildingLibraryIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, InboxIcon, LightBulbIcon } from '@/components/icons'
@@ -15,25 +17,33 @@ import JournalEntryForm from '@/components/bookkeeping/JournalEntryForm'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import DocumentUploadZone from '@/components/bookkeeping/DocumentUploadZone'
 import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
-import InboxDocumentPicker from '@/components/bookkeeping/InboxDocumentPicker'
+import InboxDocumentPicker, { type AvailableInboxDoc } from '@/components/bookkeeping/InboxDocumentPicker'
 import { useHeldUnderlag } from '@/components/transactions/use-held-underlag'
 import { bankRowInitialLines } from '@/components/transactions/bank-row-lines'
 import { HeldUnderlagRows } from '@/components/transactions/HeldUnderlagRows'
 import { resolveAccount } from '@/lib/cash-accounts/resolve-account'
 import { useCashAccounts } from '@/lib/reference-data/hooks'
-import { formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
+import { formatCurrency, formatDate } from '@/lib/utils'
 import { BOOKING_SCREEN_PATH, bookingScreenHref, bookingScreenOrigin } from '@/lib/bookkeeping/booking-screen'
-import { bookingWalk, toBookFilterOfBack, type ToBookRow } from '@/lib/bookkeeping/to-book'
+import { bookingWalk, toBookAmountLabel, toBookFilterOfBack, toBookScreenSubject, type ToBookRow } from '@/lib/bookkeeping/to-book'
 import { focusKeyAction, focusPosition, neighbour } from '@/lib/inkorg/focus'
 import { isEditableTarget, isOverlayBlocking } from '@/lib/hooks/detail-pager-guards'
 import { categorizeBodyFor, type BookingProposal } from '@/lib/bookkeeping/proposal'
 import { rowProposal, type SuggestedTemplate } from '@/lib/transactions/category-suggestions'
 import { fetchProposalPreview } from '@/lib/hooks/use-proposal-preview'
 import { proposalLinesToFormLines, type ProposalLine } from '@/lib/bookkeeping/proposal-lines'
+import { takePickedProposal } from '@/lib/bookkeeping/booking-screen-pick'
+import { suggestionToFill } from '@/lib/transactions/booking-screen-fill'
 import { useProposalWhy } from '@/components/transactions/proposal-why'
 import { useToBookRows } from './use-to-book-rows'
 import { useClaimNavRow } from '@/components/dashboard/nav-row-claim'
 import type { Transaction } from '@/types'
+
+// The row may already have its verifikat (imported bookkeeping, a salary
+// run): the matcher Bankrader uses, loaded when it is opened.
+const MatchVoucherDialog = dynamic(() =>
+  import('@/components/transactions/MatchVoucherDialog').then((module) => module.MatchVoucherDialog),
+)
 
 /**
  * The booking screen (/bokfor): one full page for booking, in the order the
@@ -54,11 +64,17 @@ export interface BookingScreenProps {
   transaction: Transaction | null
   /** A counter account the person already picked before opening the screen. */
   account: string | null
+  /** The inbox document found for the bank row (Kvitto hittat), held as its underlag until Bokför. */
+  found: AvailableInboxDoc | null
+  /** The found document was asked for but could not be read: the screen says so. */
+  foundFailed?: boolean
+  /** A proposal the person picked beside the row waits (booking-screen-pick.ts): the screen opens with it used. */
+  picked?: boolean
   /** The page to return to (the list with its filters), checked by safeReturnPath. */
   back: string | null
 }
 
-export function BookingScreen({ transaction, account, back }: BookingScreenProps) {
+export function BookingScreen({ transaction, account, found, foundFailed = false, picked = false, back }: BookingScreenProps) {
   const t = useTranslations('booking_screen')
   const router = useRouter()
   const { canWrite, lockedTitle } = useViewerLock()
@@ -73,6 +89,7 @@ export function BookingScreen({ transaction, account, back }: BookingScreenProps
     '/att-bokfora': t('back_to_book'),
     '/transactions': t('back_transactions'),
     '/bookkeeping': t('back_vouchers'),
+    '/': t('back_home'),
   }[origin]
 
   const amountLabel = transaction
@@ -162,6 +179,9 @@ export function BookingScreen({ transaction, account, back }: BookingScreenProps
         <TransactionBooking
           transaction={transaction}
           account={account}
+          found={found}
+          foundFailed={foundFailed}
+          picked={picked}
           amountLabel={amountLabel ?? ''}
           nextUp={walk.afterRow}
           onTouched={() => setTouched(true)}
@@ -190,7 +210,12 @@ function useBookingWalk(transactionId: string | null, back: string | null, backH
   const previousId = position && transactionId ? neighbour(walk, transactionId, -1) : null
   const nextId = position && transactionId ? neighbour(walk, transactionId, 1) : null
   const afterId = nextId ?? previousId
-  const hrefOf = (id: string | null) => (id ? bookingScreenHref({ kind: 'transaction', transactionId: id, account: null }, back) : null)
+  // A row opens as the list opens it: with the receipt found for it.
+  const hrefOf = (id: string | null) => {
+    if (!id) return null
+    const row = rows.find((r) => r.transactionId === id)
+    return bookingScreenHref(row ? toBookScreenSubject(row) : { kind: 'transaction', transactionId: id, account: null }, back)
+  }
   return {
     position,
     previousHref: hrefOf(previousId),
@@ -230,6 +255,14 @@ function SectionLabel({ id, children }: { id?: string; children: React.ReactNode
     </h2>
   )
 }
+
+/**
+ * The underlag viewer. From lg it fills its sticky column. Below lg it stacks
+ * above the kontering at 35vh: a multi-page PDF scrolls inside it, and a
+ * taller box took most vertical swipes on a phone, so the form under it was
+ * hard to reach.
+ */
+const VIEWER_CLASS = 'h-[35vh] rounded-lg bg-control shadow-raised lg:h-auto lg:min-h-0 lg:flex-1'
 
 /** The two-column body: the underlag on the left, sticky on a wide screen while the kontering scrolls. */
 function BookingColumns({
@@ -277,6 +310,9 @@ function BookingColumns({
 function TransactionBooking({
   transaction,
   account,
+  found,
+  foundFailed,
+  picked,
   amountLabel,
   nextUp,
   onTouched,
@@ -284,6 +320,9 @@ function TransactionBooking({
 }: {
   transaction: Transaction
   account: string | null
+  found: AvailableInboxDoc | null
+  foundFailed: boolean
+  picked: boolean
   amountLabel: string
   /** The row Bokför opens next, named under the form. */
   nextUp: ToBookRow | null
@@ -295,15 +334,21 @@ function TransactionBooking({
   const { toast } = useToast()
   const dropSurfaceRef = useRef<HTMLDivElement>(null)
   const [inboxPickerOpen, setInboxPickerOpen] = useState(false)
+  const [matchOpen, setMatchOpen] = useState(false)
 
   // The row's own underlag and everything attached here, through the same
   // hook as the booking dialog: the first document attached is pinned to the
-  // row at once, so leaving the page keeps it.
+  // row at once, so leaving the page keeps it. The receipt found for the row
+  // starts attached but only held: opening or stepping past the row writes
+  // nothing, and Bokför links it to the verifikat, which takes it out of the
+  // inbox.
   const attachments = useHeldUnderlag({
     transactionId: transaction.id,
     rowDocumentId: transaction.document_id ?? null,
     open: true,
+    found,
   })
+  const foundHeld = found !== null && attachments.attached.inboxDocs.some((d) => d.inbox_item_id === found.inbox_item_id)
   const { underlag, claimUpload } = attachments
   const uploadedFiles = attachments.attached.files
   const viewer = attachments.shown
@@ -318,29 +363,80 @@ function TransactionBooking({
   }, [transaction, cashAccounts, cashAccountsLoading])
 
   // The row's suggestion, the one Bankrader shows, when the person has not
-  // picked an account already. Använd fills the grid with the lines the
+  // picked an account already. It fills the grid with the lines the
   // suggestion books (POST /api/bookkeeping/proposal-preview, as Bankrader's
-  // review does); nothing fills it by itself.
+  // review does): by itself when the screen opens (suggestionToFill), or on
+  // Använd when it was not filled. The person still checks it and books.
   const proposal = useRowProposal(transaction.id, account === null)
   const whyFor = useProposalWhy()
-  const [used, setUsed] = useState<{ proposal: BookingProposal; lines: ProposalLine[] } | null>(null)
+  const [used, setUsed] = useState<{ proposal: BookingProposal; lines: ProposalLine[]; filled: boolean } | null>(null)
   const [applying, setApplying] = useState(false)
+  const [filling, setFilling] = useState(false)
   const [applyError, setApplyError] = useState<string | null>(null)
-  const applySuggestion = async () => {
-    if (!proposal) return
-    onTouched()
-    setApplying(true)
+  // The person has begun on the kontering (any press, key or focus in it):
+  // a suggestion is no longer filled in over it.
+  const personStarted = useRef(false)
+  const markStarted = () => {
+    personStarted.current = true
+  }
+  const fillTried = useRef(false)
+  const applyProposal = async (chosen: BookingProposal, filled = false) => {
+    if (!filled) {
+      markStarted()
+      onTouched()
+    }
+    const setBusy = filled ? setFilling : setApplying
+    setBusy(true)
     setApplyError(null)
     try {
-      const lines = await fetchProposalPreview({ transaction_id: transaction.id, booking: categorizeBodyFor(proposal) })
-      if (lines.length > 0) setUsed({ proposal, lines })
-      else setApplyError(t('offer_failed'))
+      const lines = await fetchProposalPreview({ transaction_id: transaction.id, booking: categorizeBodyFor(chosen) })
+      // Begun while the lines were read: what the person did stays.
+      if (filled && personStarted.current) return
+      if (lines.length > 0) setUsed({ proposal: chosen, lines, filled })
+      else if (!filled) setApplyError(t('offer_failed'))
     } catch {
-      setApplyError(t('offer_failed'))
+      // A fill nobody asked for fails quietly: the suggestion stays offered.
+      if (!filled) setApplyError(t('offer_failed'))
     } finally {
-      setApplying(false)
+      setBusy(false)
     }
   }
+  const applySuggestion = () => (proposal ? applyProposal(proposal) : undefined)
+
+  // A template or counterpart picked beside the row in Bankrader: used at
+  // once, as a pick in the quick review was. Taken once, so a reload or the
+  // next row opens with the screen's own suggestion.
+  // The form waits for it: booking before its lines land would skip the pick.
+  const pickTaken = useRef(false)
+  const [pickPending, setPickPending] = useState(picked)
+  useEffect(() => {
+    if (!picked || pickTaken.current) return
+    pickTaken.current = true
+    const chosen = takePickedProposal(transaction.id)
+    if (!chosen) {
+      setPickPending(false)
+      return
+    }
+    void applyProposal(chosen).finally(() => setPickPending(false))
+    // Once, on opening: the pick is the row's when the screen opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // The row's own suggestion, filled in once when it arrives, into the
+  // kontering as it opened. After the pick above, which runs first.
+  useEffect(() => {
+    const chosen = suggestionToFill({
+      suggestion: proposal,
+      personStarted: personStarted.current,
+      filledOrTried: fillTried.current || used !== null || applying || filling || pickPending,
+    })
+    if (!chosen) return
+    fillTried.current = true
+    void applyProposal(chosen, true)
+    // Run when the suggestion arrives or a pick settles; the refs and
+    // suggestionToFill keep it to once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proposal, pickPending])
 
   const detachEarlierUnderlag = () =>
     attachments.detachEarlier({
@@ -362,8 +458,9 @@ function TransactionBooking({
     onDone()
   }
 
+  // The inbox is another way in beside "Ladda upp", on the zone's own line.
   const pickFromInbox = (
-    <Button variant="ghost" className="-ml-2.5 self-start" onClick={() => setInboxPickerOpen(true)}>
+    <Button variant="ghost" onClick={() => setInboxPickerOpen(true)}>
       <InboxIcon className="h-4 w-4" />
       {t('doc_pick_inbox')}
     </Button>
@@ -388,7 +485,27 @@ function TransactionBooking({
             {amountLabel}
           </span>
         </div>
+        {/* A row whose verifikat already exists is matched to it, not booked again. */}
+        <p className="text-xs text-muted-foreground">
+          {t('match_existing_lead')}{' '}
+          <button type="button" className={QUIET_LINK_CLASS} onClick={() => setMatchOpen(true)}>
+            {t('match_existing_action')}
+          </button>
+        </p>
       </section>
+      {matchOpen && (
+        <MatchVoucherDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setMatchOpen(false)
+          }}
+          transaction={transaction}
+          onLinked={(_transactionId, journalEntryId) => {
+            setMatchOpen(false)
+            void handleBooked(journalEntryId)
+          }}
+        />
+      )}
 
       {!hasDocument && (
         <section aria-labelledby="booking-screen-underlag-line" className="space-y-2">
@@ -399,13 +516,9 @@ function TransactionBooking({
             onUploaded={claimUpload}
             compact
             dropSurfaceRef={dropSurfaceRef}
-            actions={
-              <Button variant="ghost" onClick={() => setInboxPickerOpen(true)}>
-                <InboxIcon className="h-4 w-4" />
-                {t('doc_pick_inbox')}
-              </Button>
-            }
+            actions={pickFromInbox}
           />
+          {foundFailed && <p className="text-sm text-foreground/80">{t('underlag_found_failed')}</p>}
         </section>
       )}
 
@@ -415,33 +528,39 @@ function TransactionBooking({
         underlag={
           hasDocument ? (
             <>
+              {foundHeld && <p className="text-xs text-muted-foreground">{t('underlag_found_held')}</p>}
               <DocumentViewerPane
                 documentId={shownDocumentId}
                 mime={viewer.mime}
                 fileName={viewer.fileName}
-                className="h-[60vh] rounded-lg bg-control shadow-raised lg:h-auto lg:min-h-0 lg:flex-1"
+                className={VIEWER_CLASS}
               />
               <HeldUnderlagRows
                 attachments={attachments}
                 onDetachEarlier={() => void detachEarlierUnderlag()}
                 dropSurfaceRef={dropSurfaceRef}
-              >
-                {pickFromInbox}
-              </HeldUnderlagRows>
+                actions={pickFromInbox}
+              />
             </>
           ) : null
         }
         kontering={
           bankAccount !== null ? (
-            <>
+            // A press, key or focus here is the person's: a suggestion still
+            // on its way is not filled in over it.
+            <div className="space-y-3" onPointerDownCapture={markStarted} onKeyDownCapture={markStarted} onFocusCapture={markStarted}>
               {used ? (
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <CheckIcon className="h-4 w-4 text-success" aria-hidden="true" />
                   <span className="text-foreground/80">{t('offer_used', { name: used.proposal.name_sv })}</span>
+                  {/* Filled without a press: the why the offer showed stays beside it. */}
+                  {used.filled && <span className="text-xs text-muted-foreground">{whyFor(used.proposal)}</span>}
                   <Button variant="ghost" onClick={() => setUsed(null)}>
                     {t('offer_undo')}
                   </Button>
                 </div>
+              ) : filling ? (
+                <p className="text-sm text-muted-foreground">{t('offer_applying')}</p>
               ) : proposal ? (
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-control px-3 py-2 text-sm shadow-raised">
@@ -456,46 +575,54 @@ function TransactionBooking({
                   </div>
                   {applyError && <p className="text-xs text-destructive">{applyError}</p>}
                 </div>
+              ) : applying ? (
+                <p className="text-sm text-muted-foreground">{t('offer_applying')}</p>
+              ) : applyError ? (
+                <p className="text-xs text-destructive">{applyError}</p>
               ) : null}
-              <JournalEntryForm
-                key={`${transaction.id}-${bankAccount}-${account ?? 'none'}-${used ? used.proposal.template_id : 'own'}`}
-                embedded
-                onPage
-                initialLines={
-                  used
-                    ? proposalLinesToFormLines(used.lines, {
-                        settlementAccount: bankAccount,
-                        currency: transaction.currency,
-                        foreignAmount: Math.abs(transaction.amount),
-                        exchangeRate: transaction.exchange_rate,
-                      })
-                    : bankRowInitialLines(transaction, bankAccountName ?? t('bank_line_description'), bankAccount, account)
-                }
-                initialDate={transaction.date}
-                initialDescription={transaction.description}
-                submitUrl={`/api/transactions/${transaction.id}/book`}
-                sourceType="bank_transaction"
-                sourceId={transaction.id}
-                seriesPicker
-                cashAccountId={transaction.cash_account_id ?? null}
-                onEntryCreated={(entryId) => void handleBooked(entryId)}
-                duplicateMatchTransaction={{
-                  id: transaction.id,
-                  cash_account_id: transaction.cash_account_id ?? null,
-                  currency: transaction.currency ?? 'SEK',
-                }}
-                onDuplicateMatched={(journalEntryId) => void handleBooked(journalEntryId)}
-              />
+              {!pickPending && (
+                <JournalEntryForm
+                  key={`${transaction.id}-${bankAccount}-${account ?? 'none'}-${used ? used.proposal.template_id : 'own'}`}
+                  embedded
+                  onPage
+                  initialLines={
+                    used
+                      ? proposalLinesToFormLines(used.lines, {
+                          settlementAccount: bankAccount,
+                          currency: transaction.currency,
+                          foreignAmount: Math.abs(transaction.amount),
+                          exchangeRate: transaction.exchange_rate,
+                          lineDescription: used.proposal.name_sv,
+                          settlementLineDescription: bankAccountName ?? t('bank_line_description'),
+                        })
+                      : bankRowInitialLines(transaction, bankAccountName ?? t('bank_line_description'), bankAccount, account)
+                  }
+                  initialDate={transaction.date}
+                  initialDescription={transaction.description}
+                  submitUrl={`/api/transactions/${transaction.id}/book`}
+                  sourceType="bank_transaction"
+                  sourceId={transaction.id}
+                  seriesPicker
+                  cashAccountId={transaction.cash_account_id ?? null}
+                  onEntryCreated={(entryId) => void handleBooked(entryId)}
+                  duplicateMatchTransaction={{
+                    id: transaction.id,
+                    cash_account_id: transaction.cash_account_id ?? null,
+                    currency: transaction.currency ?? 'SEK',
+                  }}
+                  onDuplicateMatched={(journalEntryId) => void handleBooked(journalEntryId)}
+                />
+              )}
               {nextUp && (
                 <p className="text-xs text-muted-foreground" data-ph-mask="">
                   {t('walk_next_up', {
                     name: nextUp.name,
                     date: nextUp.date ? formatDate(nextUp.date) : '',
-                    amount: nextUp.amount == null ? '' : formatRowAmount(nextUp.amount, nextUp.currency),
+                    amount: toBookAmountLabel(nextUp),
                   })}
                 </p>
               )}
-            </>
+            </div>
           ) : null
         }
       />
@@ -535,7 +662,7 @@ function VoucherBooking({ onDone }: { onDone: () => void }) {
               documentId={shown.id}
               mime={shown.file.type || null}
               fileName={shown.fileName}
-              className="h-[60vh] rounded-lg bg-control shadow-raised lg:h-auto lg:min-h-0 lg:flex-1"
+              className={VIEWER_CLASS}
             />
           ) : null
         }

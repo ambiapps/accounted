@@ -6,6 +6,7 @@
  *   POST   /api/v1/companies/:companyId/supplier-invoices/:id/uncredit
  *   PATCH  /api/v1/companies/:companyId/supplier-invoices/:id/items/:itemId
  *   POST   /api/v1/companies/:companyId/supplier-invoices/:id/bank-entered
+ *   POST   /api/v1/companies/:companyId/supplier-invoices/:id/change-supplier
  *
  * The rules under test are the services' (lib/supplier-invoices/manage.ts,
  * item-account.ts): a booked invoice is never deleted, the credit note's
@@ -57,6 +58,7 @@ import { generateOpenApiSpec } from '@/lib/api/v1/registry'
 import { POST as uncredit } from '../uncredit/route'
 import { PATCH as moveItem } from '../items/[itemId]/route'
 import { POST as bankEntered } from '../bank-entered/route'
+import { POST as changeSupplier } from '../change-supplier/route'
 import { isIdempotencyClaim, routeRpcCalls } from '@/tests/helpers'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
@@ -249,7 +251,7 @@ describe('DELETE /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     expect(client.calls.some((c) => c.table === 'payment_orders' && c.method === 'delete')).toBe(false)
   })
 
-  it('deletes unsent bank payment drafts first, then the lines and the invoice', async () => {
+  it('deletes unsent bank payment drafts first, then the invoice', async () => {
     const client = makeClient({
       company_members: OWNER,
       supplier_invoices: { data: invoice() },
@@ -261,8 +263,37 @@ describe('DELETE /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     const order = client.calls.map((c) => `${c.table}.${c.method}`)
     const ordersGone = order.indexOf('payment_orders.delete')
     expect(ordersGone).toBeGreaterThan(-1)
-    expect(ordersGone).toBeLessThan(order.indexOf('supplier_invoice_items.delete'))
     expect(ordersGone).toBeLessThan(order.indexOf('supplier_invoices.delete'))
+  })
+
+  it('refuses an invoice the payment match log names (409) before anything is deleted', async () => {
+    // A bank matcher suggestion: the append-only log keeps its reference, so
+    // the invoice delete would be refused after its lines and drafts were gone.
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: { data: invoice({ status: 'overdue' }) },
+      payment_orders: { data: [{ id: 'po-1', status: 'draft', submitted_at: null, provider_payment_id: null, batch_id: null }] },
+      payment_match_log: { data: { id: 'log-1' } },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await del()
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('SI_DELETE_HAS_MATCH_HISTORY')
+    expect(wrote(client)).toBe(false)
+    expect(client.calls.some((c) => c.method === 'delete')).toBe(false)
+  })
+
+  it('a dry run of an invoice with match history answers the same refusal', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: { data: invoice() },
+      payment_match_log: { data: { id: 'log-1' } },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await del('?dry_run=true')
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('SI_DELETE_HAS_MATCH_HISTORY')
+    expect(wrote(client)).toBe(false)
   })
 
   it('a dry run previews the delete and writes nothing', async () => {
@@ -276,13 +307,14 @@ describe('DELETE /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     expect(wrote(client)).toBe(false)
   })
 
-  it('deletes an unbooked invoice and its lines', async () => {
+  it('deletes an unbooked invoice, its lines going with it in the same statement', async () => {
     const client = makeClient({ company_members: OWNER, supplier_invoices: { data: invoice({ status: 'overdue' }) } })
     mockServiceClient.mockReturnValue(client)
     const res = await del()
     expect(res.status).toBe(200)
     expect((await res.json()).data).toEqual({ supplier_invoice_id: SI_ID, deleted: true })
-    expect(client.calls.some((c) => c.table === 'supplier_invoice_items' && c.method === 'delete')).toBe(true)
+    // ON DELETE CASCADE: a separate lines delete would survive a refused invoice delete.
+    expect(client.calls.some((c) => c.table === 'supplier_invoice_items' && c.method === 'delete')).toBe(false)
     expect(client.calls.some((c) => c.table === 'supplier_invoices' && c.method === 'delete')).toBe(true)
   })
 })
@@ -326,7 +358,8 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/uncredit', () 
       credit_note_id: CREDIT_ID,
       posts_storno: true,
       credit_voucher: 'A42',
-      restored_status: 'approved',
+      // Booked but never attested: it goes back to wait for attest (crm#2165).
+      restored_status: 'registered',
       remaining_amount: 6250,
     })
     expect(reverseEntryMock).not.toHaveBeenCalled()
@@ -349,12 +382,59 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/uncredit', () 
     expect((await res.json()).error.code).toBe('PERIOD_LOCKED')
   })
 
+  // A credit note rests at 'credited' like its original. Its own id was taken
+  // for the original's: the dry run promised to restore the credit note as an
+  // invoice to pay, and the commit tried to write that, which the database
+  // refuses (supplier_invoices_credit_note_not_payable).
+  it.each([
+    ['a dry run', '?dry_run=true'],
+    ['a commit', ''],
+  ])("refuses a credit note's own id on %s (400 SI_UNCREDIT_CREDIT_NOTE) and writes nothing", async (_door, query) => {
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: [
+        {
+          data: invoice({
+            id: CREDIT_ID,
+            status: 'credited',
+            is_credit_note: true,
+            credited_invoice_id: SI_ID,
+            invoice_date: '2026-09-10',
+            due_date: '2026-09-10',
+            remaining_amount: 0,
+            registration_journal_entry_id: 'credit-je',
+          }),
+        },
+        { data: null },
+        {
+          data: null,
+          error: { code: '23514', message: 'new row for relation "supplier_invoices" violates check constraint "supplier_invoices_credit_note_not_payable"' },
+        },
+      ],
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await uncredit(
+      request(`https://x.test/api/v1/companies/${COMPANY_ID}/supplier-invoices/${CREDIT_ID}/uncredit${query}`, { method: 'POST' }),
+      params(CREDIT_ID),
+    )
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error).toMatchObject({
+      code: 'SI_UNCREDIT_CREDIT_NOTE',
+      details: { credit_note_id: CREDIT_ID, credited_invoice_id: SI_ID },
+    })
+    expect(body.error.message).toMatch(/originalfakturan/)
+    expect(reverseEntryMock).not.toHaveBeenCalled()
+    expect(wrote(client)).toBe(false)
+  })
+
   it('cancels the credit verifikat with a storno, keeps the credit row as reversed, restores the original', async () => {
     reverseEntryMock.mockResolvedValue({ id: 'storno-1' })
     const client = makeClient({
       company_members: OWNER,
       supplier_invoices: [
-        { data: invoice({ status: 'credited', registration_journal_entry_id: JE_ID, remaining_amount: 0 }) },
+        // Attested before the credit: it goes back to 'approved'.
+        { data: invoice({ status: 'credited', registration_journal_entry_id: JE_ID, remaining_amount: 0, approved_at: '2026-09-04T08:00:00Z' }) },
         { data: { id: CREDIT_ID, registration_journal_entry_id: 'credit-je' } },
         { data: null, error: null },
         { data: invoice({ status: 'approved', registration_journal_entry_id: JE_ID }) },
@@ -516,6 +596,77 @@ describe('PATCH /api/v1/companies/:companyId/supplier-invoices/:id/items/:itemId
   })
 })
 
+describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/change-supplier', () => {
+  const RIGHT = '12121212-1212-4121-8121-121212121212'
+  const WRONG = '34343434-3434-4343-8343-343434343434'
+  const post = (body: unknown, query = '') =>
+    changeSupplier(request(`${BASE}/change-supplier${query}`, { method: 'POST', body: JSON.stringify(body) }), params())
+  const supplier = (id: string, name: string) => ({ data: { id, name, supplier_type: 'swedish_business', archived_at: null } })
+  const unpaid = () => invoice({ supplier_id: WRONG, approved_at: null, paid_amount: 0 })
+
+  it('401 when the API key is rejected', async () => {
+    mockValidate.mockResolvedValue({ error: 'Invalid API key', status: 401 })
+    mockServiceClient.mockReturnValue(makeClient({}))
+    expect((await post({ supplier_id: RIGHT })).status).toBe(401)
+  })
+
+  it('400 VALIDATION_ERROR without a supplier id', async () => {
+    mockServiceClient.mockReturnValue(makeClient({ company_members: OWNER }))
+    const res = await post({ supplier_id: 'not-a-uuid' })
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe('VALIDATION_ERROR')
+  })
+
+  it('404 SI_NOT_FOUND for an unknown invoice', async () => {
+    mockServiceClient.mockReturnValue(makeClient({ company_members: OWNER, supplier_invoices: { data: null, error: null } }))
+    const res = await post({ supplier_id: RIGHT })
+    expect(res.status).toBe(404)
+    expect((await res.json()).error.code).toBe('SI_NOT_FOUND')
+  })
+
+  it('moves an unbooked invoice to the right supplier, guarded on what it read, and books nothing', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: [{ data: unpaid() }, { data: [] }, { data: [{ id: SI_ID }] }],
+      suppliers: [supplier(WRONG, 'Fel AB'), supplier(RIGHT, 'Rätt AB')],
+      supplier_invoice_payments: { data: [] },
+      supplier_invoice_attestations: { data: [] },
+      supplier_payment_batch_items: { data: [] },
+      payment_orders: { data: [] },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ supplier_id: RIGHT })
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toEqual({
+      supplier_invoice_id: SI_ID,
+      supplier_id: RIGHT,
+      previous_supplier_id: WRONG,
+      changed: true,
+      corrected_journal_entry_id: null,
+    })
+    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'update', args: [{ supplier_id: RIGHT }] })
+    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'eq', args: ['supplier_id', WRONG] })
+    expect(client.calls.some((c) => c.method === 'rpc' && !isIdempotencyClaim(c))).toBe(false)
+  })
+
+  it('refuses an attested invoice (409 SI_CHANGE_SUPPLIER_ATTESTED) and writes nothing', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: { data: invoice({ supplier_id: WRONG, status: 'approved', approved_at: '2026-09-04T08:00:00Z' }) },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ supplier_id: RIGHT })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('SI_CHANGE_SUPPLIER_ATTESTED')
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('is published in the OpenAPI document', () => {
+    const spec = generateOpenApiSpec('https://x.test') as { paths: Record<string, Record<string, unknown>> }
+    expect(spec.paths['/api/v1/companies/{companyId}/supplier-invoices/{id}/change-supplier']).toHaveProperty('post')
+  })
+})
+
 describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/bank-entered', () => {
   const post = (body: unknown, query = '') =>
     bankEntered(request(`${BASE}/bank-entered${query}`, { method: 'POST', body: JSON.stringify(body) }), params())
@@ -525,17 +676,36 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/bank-entered',
     expect((await post({ entered: 'yes' })).status).toBe(400)
   })
 
-  it('400 SI_BANK_ENTERED_NOT_PAYABLE on a registered invoice still waiting for attest (faktureringsmetoden)', async () => {
+  it('400 SI_BANK_ENTERED_NOT_PAYABLE on a registered invoice still waiting for attest (faktureringsmetoden with the attest policy on)', async () => {
     const client = makeClient({
       company_members: OWNER,
       supplier_invoices: { data: invoice({ status: 'registered' }) },
       company_settings: { data: { accounting_method: 'accrual' }, error: null },
+      company_attest_policies: { data: { enabled: true }, error: null },
     })
     mockServiceClient.mockReturnValue(client)
     const res = await post({ entered: true })
     expect(res.status).toBe(400)
     expect((await res.json()).error.code).toBe('SI_BANK_ENTERED_NOT_PAYABLE')
     expect(wrote(client)).toBe(false)
+  })
+
+  it('marks a registered invoice under faktureringsmetoden without an attest policy on: no attest step', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: [{ data: invoice({ status: 'registered' }) }, { data: { id: SI_ID, bank_entered_at: '2026-10-20T10:00:00.000Z' } }],
+      company_settings: { data: { accounting_method: 'accrual' }, error: null },
+      company_attest_policies: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ entered: true })
+    expect(res.status).toBe(200)
+    expect(client.calls).toContainEqual({ table: 'company_attest_policies', method: 'eq', args: ['company_id', COMPANY_ID] })
+    expect(client.calls).toContainEqual({
+      table: 'supplier_invoices',
+      method: 'in',
+      args: ['status', ['registered', 'approved', 'overdue', 'partially_paid']],
+    })
   })
 
   it('marks a registered invoice under kontantmetoden, which has no attest step (crm#1141)', async () => {

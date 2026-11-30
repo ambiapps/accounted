@@ -1,22 +1,38 @@
 /**
  * The question list as MCP tools: file a question for the company's people,
- * read the list, close a question without an answer. An answer is a saved
- * fact: gnubok_remember_fact with answers_question_id (answerQuestionWithFact).
+ * read the list, close a question without an answer, and link a staged
+ * operation to the question whose answer it follows from. An answer is a
+ * saved fact: gnubok_remember_fact with answers_question_id
+ * (answerQuestionWithFact).
  *
  * The checks are the core's (src/lib/questions): the evidence must exist in
  * the company, every amount in the text must stand on it, the limits hold
- * and the same records are asked about once.
+ * and the same records are asked about once; a link needs a question that
+ * is answered or closed as settled, and an operation the caller staged.
  *
- * gnubok_ask_question is a listed tool. The other two are search-only
+ * The list carries, on an answered question and one closed as settled, the
+ * operations its answer led to (questionOperations) and where its follow-up
+ * stands (questionFollowUp), to a key that may read pending operations.
+ *
+ * gnubok_ask_question is a listed tool. The other three are search-only
  * (catalogVisibility 'search'): the read rides the gnubok_call_tool bridge;
- * the close saves at once and is reached by a client that can name a tool
- * outside tools/list.
+ * the close and the link save at once and are reached by a client that can
+ * name a tool outside tools/list.
  */
+import { hasScope, type ApiKeyScope } from '@/lib/auth/api-keys'
 import { badArgument } from '@/lib/errors/refusal'
 import { createLogger } from '@/lib/logger'
 import { answerQuestion, closeQuestion } from '@/lib/questions/answer'
 import { fileQuestion } from '@/lib/questions/file'
 import { listQuestions } from '@/lib/questions/list'
+import {
+  QUESTION_FOLLOW_UPS,
+  linkQuestionOperation,
+  questionFollowUp,
+  questionOperations,
+  takesOperations,
+  type QuestionOperation,
+} from '@/lib/questions/operations'
 import {
   EVIDENCE_KINDS,
   QUESTION_CLOSE_REASONS,
@@ -33,12 +49,24 @@ const log = createLogger('mcp-questions')
 export const OPEN_QUESTIONS_HOW =
   'open_questions wait for the person. When the conversation touches one, ask it in passing, in their language; never ask them all at once. Save the answer with gnubok_remember_fact and answers_question_id: that closes the question.'
 
-/** A question as every door hands it out: qualified ids, evidence as <kind>:<id> references. */
-export function questionView(question: CompanyQuestion) {
+/**
+ * A question as every door hands it out: qualified ids, evidence as
+ * <kind>:<id> references. A closed question also carries close_note and
+ * close_evidence: where the answer is, when it was closed as settled.
+ * Given the operations linked to it, an answered question and one closed as
+ * settled also carry them and follow_up; without them, neither key.
+ */
+export function questionView(question: CompanyQuestion, operations?: readonly QuestionOperation[]) {
   return {
     question_id: question.question_id,
     status: question.status,
     close_reason: question.close_reason,
+    ...(question.status === 'closed'
+      ? {
+          close_note: question.close_note ?? null,
+          close_evidence: (question.close_evidence ?? []).map((ref) => `${ref.kind}:${ref.id}`),
+        }
+      : {}),
     question: question.question,
     why: question.why,
     options: question.options.map((option) => ({ option_id: option.id, label: option.label })),
@@ -51,6 +79,7 @@ export function questionView(question: CompanyQuestion) {
     answered_at: question.answered_at,
     answered_via: question.answered_via,
     fact_id: question.fact_id,
+    ...(operations && takesOperations(question) ? { operations, follow_up: questionFollowUp(operations) } : {}),
   }
 }
 
@@ -121,6 +150,12 @@ const QUESTION_PROPERTIES = {
   question_id: { type: 'string' },
   status: { type: 'string', enum: [...QUESTION_STATUSES] },
   close_reason: { type: ['string', 'null'], description: 'Set on a closed question.' },
+  close_note: { type: ['string', 'null'], description: 'On a question closed as settled: where the answer is.' },
+  close_evidence: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'On a question closed as settled: the records that hold the answer, as <kind>:<id>.',
+  },
   question: { type: 'string' },
   why: { type: ['string', 'null'] },
   options: {
@@ -139,6 +174,16 @@ const QUESTION_PROPERTIES = {
 } as const
 
 const QUESTION_REQUIRED = ['question_id', 'status', 'question', 'options', 'evidence', 'asked_at'] as const
+
+/** What the list adds on an answered question and one closed as settled. */
+const FOLLOW_UP_PROPERTIES = {
+  operations: {
+    type: 'array',
+    items: { type: 'object', properties: { operation_id: { type: 'string' }, status: { type: 'string' } } },
+    description: 'The pending operations its answer led to.',
+  },
+  follow_up: { type: 'string', enum: [...QUESTION_FOLLOW_UPS] },
+} as const
 
 export function createQuestionTools(deps: {
   readOnly: McpToolAnnotations
@@ -233,7 +278,10 @@ export function createQuestionTools(deps: {
       outputSchema: {
         type: 'object',
         properties: {
-          questions: { type: 'array', items: { type: 'object', properties: QUESTION_PROPERTIES, required: [...QUESTION_REQUIRED] } },
+          questions: {
+            type: 'array',
+            items: { type: 'object', properties: { ...QUESTION_PROPERTIES, ...FOLLOW_UP_PROPERTIES }, required: [...QUESTION_REQUIRED] },
+          },
           count: { type: 'integer' },
         },
         required: ['questions', 'count'],
@@ -245,7 +293,24 @@ export function createQuestionTools(deps: {
           status,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
         })
-        return { questions: questions.map(questionView), count: questions.length }
+        // The operations an answer led to, only to a key that may read
+        // pending operations. The in-app chat names no scopes: it runs as the
+        // member, under their own access.
+        const keyScopes = Array.isArray(args.__keyScopes) ? (args.__keyScopes as ApiKeyScope[]) : null
+        const operations =
+          keyScopes === null || hasScope(keyScopes, 'pending_operations:read')
+            ? await questionOperations(
+                supabase,
+                companyId,
+                questions.filter(takesOperations).map((question) => question.question_id),
+              )
+            : null
+        return {
+          questions: questions.map((question) =>
+            questionView(question, operations ? (operations.get(question.question_id) ?? []) : undefined),
+          ),
+          count: questions.length,
+        }
       },
     },
     {
@@ -260,6 +325,17 @@ export function createQuestionTools(deps: {
         properties: {
           question_id: { type: 'string' },
           reason: { type: 'string', enum: [...QUESTION_CLOSE_REASONS] },
+          note: {
+            type: 'string',
+            maxLength: QUESTION_LIMITS.maxCloseNote,
+            description: 'With settled: where the answer is, in one sentence. Needs evidence.',
+          },
+          evidence: {
+            type: 'array',
+            maxItems: QUESTION_LIMITS.maxEvidence,
+            items: { type: 'string' },
+            description: 'With settled: the records that hold the answer, each <kind>:<id>.',
+          },
         },
         required: ['question_id', 'reason'],
       },
@@ -276,10 +352,48 @@ export function createQuestionTools(deps: {
           companyId,
           questionId,
           reason: args.reason,
+          note: args.note,
+          evidence: evidenceRefs(args.evidence),
           userId,
           via: doorOf(actor),
         })
         return questionView(closed)
+      },
+    },
+    {
+      name: 'gnubok_link_question_operation',
+      keywords: ['fråga', 'koppla förslag', 'förslag efter svar', 'link operation', 'question operation', 'answer led to'],
+      title: 'Link Operation To Question',
+      description: `Tie a pending_operation this connection staged to the question whose answer it follows from. The question must be answered, or closed as settled, and takes at most ${QUESTION_LIMITS.maxOperations} operations. The person then sees the proposal under the question. Saves at once.`,
+      catalogVisibility: 'search',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          question_id: { type: 'string' },
+          operation_id: { type: 'string', description: 'The id of a pending_operation this connection staged.' },
+        },
+        required: ['question_id', 'operation_id'],
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          question_id: { type: 'string' },
+          operation_id: { type: 'string' },
+          status: { type: 'string', enum: ['linked'] },
+        },
+        required: ['question_id', 'operation_id', 'status'],
+      },
+      annotations: deps.idempotentWrite,
+      async execute(args, companyId, userId, supabase, actor) {
+        return linkQuestionOperation(supabase, {
+          companyId,
+          questionId: args.question_id,
+          operationId: args.operation_id,
+          userId,
+          // An operation names the credential that staged it: a caller that is not a key or a connection staged none.
+          actorId: actor?.type === 'api_key' && actor.id ? actor.id : null,
+        })
       },
     },
   ]

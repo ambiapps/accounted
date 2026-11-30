@@ -7,7 +7,6 @@ import {
   DialogHeader,
   DialogTitle,
   DialogDescription,
-  DialogFooter,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -25,6 +24,8 @@ interface ConfirmationDialogProps {
   /** The one attention sentence above the buttons; a node when it carries a link. */
   warningText?: ReactNode
   confirmLabel?: string
+  /** The confirm button's label while submitting, e.g. a progress count. */
+  submittingLabel?: string
   extraActions?: ReactNode
   children: ReactNode
   // When true, initial focus lands on the confirm button so Enter fires the
@@ -48,6 +49,7 @@ export function ConfirmationDialog({
   // Callers that commit a voucher directly pass their own warningText.
   warningText,
   confirmLabel = 'Bekräfta & skapa',
+  submittingLabel,
   extraActions,
   children,
   autoFocusConfirm,
@@ -88,7 +90,10 @@ export function ConfirmationDialog({
           {/* Attention is one ochre sentence, not a banner (convention 6). */}
           {warningText && <AttnLine>{warningText}</AttnLine>}
 
-          <DialogFooter className="static m-0 border-0 p-0">
+          {/* A plain row, not DialogFooter: that one draws a hairline of its
+              own, and this block already has the one above it. On a phone the
+              buttons stack full width at 44px, as in every dialog footer. */}
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end max-sm:[&>button]:h-11 max-sm:[&>button]:w-full">
             <Button
               variant="ghost"
               onClick={() => onOpenChange(false)}
@@ -103,9 +108,9 @@ export function ConfirmationDialog({
               disabled={confirmDisabled}
               loading={isSubmitting}
             >
-              {isSubmitting ? 'Skapar...' : confirmLabel}
+              {isSubmitting ? (submittingLabel ?? 'Skapar...') : confirmLabel}
             </Button>
-          </DialogFooter>
+          </div>
         </div>
       </DialogContent>
     </Dialog>

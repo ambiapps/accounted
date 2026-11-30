@@ -49,7 +49,7 @@ export const API_KEY_SCOPES = {
   'compliance:read':    { label: 'Compliance: läs',     description: 'Pre-flight-kontroller: momsstängning, bokslutsberedskap, voucher-gap, IB/UB-kontinuitet; Skatteverket-status (moms + AGI)' },
   'skatteverket:write': { label: 'Skatteverket: skriv', description: 'Lämna momsdeklaration och arbetsgivardeklaration (AGI) till Skatteverket (stagas; signeras med BankID)' },
   'agent:read':         { label: 'Agent: läs',          description: 'Specialiserad bokföringsassistent: profil, laddade specialister/atomer, minnen (briefing + skill-katalog)' },
-  'agent:write':        { label: 'Agent: skriv',        description: 'Spara och ta bort agentens minnen om företaget (remember_fact, forget_fact), ställa och stänga frågor till företaget (ask_question, close_question) och spara, ändra och ta bort egna skills (create_skill)' },
+  'agent:write':        { label: 'Agent: skriv',        description: 'Spara och ta bort agentens minnen om företaget (remember_fact, forget_fact), ställa och stänga frågor till företaget och koppla egna förslag till en fråga (ask_question, close_question, link_question_operation) och spara, ändra och ta bort egna skills (create_skill)' },
   // Shown to users as "Agentförslag", the name of the review list under
   // Att göra (issue #3408): "stagade operationer" read as developer jargon.
   'pending_operations:read':    { label: 'Agentförslag: läs',     description: 'Lista agentförslag som väntar på ditt godkännande' },
@@ -65,6 +65,11 @@ export const API_KEY_SCOPES = {
   // write directly (decision 2026-10-28) and it is not a STAGING_SCOPE. The
   // forecast and the rows are read with reports:read.
   'forecast:write':     { label: 'Likviditetsprognos: skriv', description: 'Lägg till, uppdatera och stryk rader i likviditetsprognosen (skrivs direkt, når aldrig bokföringen)' },
+  // The accounting firm's recurring tasks per client (lib/byra/tasks, #4166):
+  // the firm's planning, never bookkeeping, so REST and MCP both write
+  // directly, as the forecast's rows, and never in the client's own approval
+  // list. The week is read with companies:read.
+  'tasks:write':        { label: 'Byråuppgifter: skriv', description: 'Lägg upp, ändra, ta bort och bocka av byråns återkommande uppgifter per klient (skrivs direkt, når aldrig bokföringen)' },
 } as const
 
 export type ApiKeyScope = keyof typeof API_KEY_SCOPES
@@ -179,10 +184,11 @@ export const STAGING_SCOPES: ApiKeyScope[] = [
  * person's approval (OperationMcpBinding.direct). Only data that never
  * reaches the books belongs here: forecast:write writes the liquidity
  * forecast's rows, planning data that no verifikat reads (decision
- * 2026-10-28). Every scope that creates or changes räkenskapsinformation
- * stages (STAGING_SCOPES).
+ * 2026-10-28), and tasks:write the accounting firm's recurring tasks, its
+ * own planning of the work (#4166). Every scope that creates or changes
+ * räkenskapsinformation stages (STAGING_SCOPES).
  */
-export const DIRECT_WRITE_SCOPES: readonly ApiKeyScope[] = ['forecast:write']
+export const DIRECT_WRITE_SCOPES: readonly ApiKeyScope[] = ['forecast:write', 'tasks:write']
 
 /**
  * Detect a segregation-of-duties conflict between staging and approval scopes
@@ -227,6 +233,7 @@ export const SCOPE_GROUPS: readonly ScopeGroup[] = [
   { domain: 'dimensions',         label: 'Dimensioner',         scopes: ['dimensions:read'] },
   { domain: 'reports',            label: 'Rapporter',           scopes: ['reports:read'] },
   { domain: 'forecast',           label: 'Likviditetsprognos',  scopes: ['forecast:write'] },
+  { domain: 'tasks',              label: 'Byråuppgifter',       scopes: ['tasks:write'] },
   { domain: 'bookkeeping',        label: 'Bokföring',           scopes: ['bookkeeping:write'] },
   { domain: 'payroll',            label: 'Löner',               scopes: ['payroll:read', 'payroll:write'] },
   { domain: 'documents',          label: 'Dokument',            scopes: ['documents:read', 'documents:write'] },
@@ -264,6 +271,13 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // checks the inner tool's own scope per call, and stage_across_companies
   // requires the inner write tool's scope on top of this one.
   gnubok_client_overview:                 'companies:read',
+  // The accounting firm's recurring tasks: the week across its clients is a
+  // company-less read like the overview; the writes are per client (#4166).
+  gnubok_list_byra_tasks:                 'companies:read',
+  gnubok_create_byra_task:                'tasks:write',
+  gnubok_update_byra_task:                'tasks:write',
+  gnubok_remove_byra_task:                'tasks:write',
+  gnubok_complete_byra_task:              'tasks:write',
   gnubok_portfolio_readiness:             'reports:read',
   gnubok_run_across_companies:            'companies:read',
   gnubok_stage_across_companies:          'companies:read',
@@ -442,6 +456,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_book_collection_settlement: 'bookkeeping:write',
   // Kundförlust (served while CUSTOMER_LOSS_ENABLED is set).
   gnubok_record_customer_loss: 'invoices:write',
+  // Riksbanken's SEK rate for a currency on a date (lib/operations/exchange-rates.ts).
+  gnubok_get_exchange_rate: 'reports:read',
   gnubok_list_inventory_counts: 'reports:read',
   gnubok_get_inventory_count: 'reports:read',
   gnubok_save_inventory_count: 'bookkeeping:write',
@@ -453,6 +469,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_uncredit_supplier_invoice: 'suppliers:write',
   gnubok_update_supplier_invoice: 'suppliers:write',
   gnubok_update_supplier_invoice_item_account: 'suppliers:write',
+  gnubok_change_supplier_invoice_supplier: 'suppliers:write',
   gnubok_agi_validate_huvuduppgift: 'compliance:read',
   // Operation registry, wave 3: documents, transactions, rättelse, filing.
   gnubok_delete_document: 'documents:write',
@@ -506,6 +523,11 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_withdraw_not_momsredovisning: 'bookkeeping:write',
   gnubok_mark_agi_period_filed: 'payroll:write',
   gnubok_complete_deadline: 'bookkeeping:write',
+  // Remove a deadline from the list (lib/deadlines/removal.ts), the scope of ticking one off.
+  gnubok_delete_deadline: 'bookkeeping:write',
+  // Rename, pause, resume or always review a learned booking rule (lib/operations/counterparty-templates.ts).
+  gnubok_rename_counterparty_template: 'bookkeeping:write',
+  gnubok_update_counterparty_template: 'bookkeeping:write',
   // Operation registry, wave 2: booking, payment files, utlägg, payroll.
   gnubok_send_payslips: 'payroll:write',
   gnubok_revert_salary_run: 'payroll:write',
@@ -642,6 +664,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_delete_account: 'bookkeeping:write',
   gnubok_activate_accounts: 'bookkeeping:write',
   gnubok_deactivate_accounts: 'bookkeeping:write',
+  gnubok_set_oss_account_countries: 'bookkeeping:write',
   gnubok_update_company_tax_profile: 'companies:write',
   gnubok_update_bookkeeping_lock: 'companies:write',
   gnubok_create_dimension:                'bookkeeping:write',
@@ -785,10 +808,12 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // 20260619140000 migration so this does not regress them.
   gnubok_remember_fact:                   'agent:write',
   gnubok_forget_fact:                     'agent:write',
-  // The question list (lib/questions): filing and closing write no
-  // räkenskapsinformation; the list is read with the briefing's scope.
+  // The question list (lib/questions): filing, closing and linking a staged
+  // operation to a question write no räkenskapsinformation; the list is read
+  // with the briefing's scope.
   gnubok_ask_question:                    'agent:write',
   gnubok_close_question:                  'agent:write',
+  gnubok_link_question_operation:         'agent:write',
   gnubok_list_questions:                  'agent:read',
   gnubok_create_skill:                    'agent:write',
   // Pending operations approval (mirrors the /pending web UI)
@@ -895,6 +920,19 @@ const RECORD_KIND_SCOPES: Record<string, ApiKeyScope> = {
   invoice: 'invoices:read',
   supplier_invoice: 'suppliers:read',
   skattekonto_transaction: 'reconciliation:read',
+}
+
+/**
+ * The part of a gnubok_get_record answer a kind serves only under a further
+ * scope, while the rest stays under documents:read. A journal_entry's lines,
+ * status and correction history are the ledger, read under the scope of
+ * gnubok_query_journal; its header and documents are not. The tool reads the
+ * key's scopes from the dispatcher's __keyScopes and answers without the part
+ * when they are missing (a call the dispatcher did not make), as
+ * gnubok_propose_accruals does for payroll detail.
+ */
+export const RECORD_KIND_DETAIL_SCOPES: Readonly<Record<string, ApiKeyScope>> = {
+  journal_entry: 'reports:read',
 }
 
 /**

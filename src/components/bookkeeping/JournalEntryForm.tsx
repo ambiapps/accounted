@@ -1,14 +1,15 @@
 'use client'
 
 import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState, useEffect, useCallback, useId, useMemo, useRef } from 'react'
+import Link from 'next/link'
 import { useTranslations, useLocale } from 'next-intl'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogConsequence, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
@@ -57,7 +58,7 @@ import {
   formatFailedDocumentNames,
   type DocumentLinkFailure,
 } from '@/lib/documents/link-documents'
-import { cn, formatCurrency } from '@/lib/utils'
+import { cn, formatAmount, formatCurrency } from '@/lib/utils'
 import { POPOVER_ENTER_CLASS, POPOVER_SURFACE_CLASS } from '@/components/ui/popover-surface'
 import { roundOre, formatAmountInput } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
@@ -81,6 +82,7 @@ import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
 import { CURRENCIES, type CreateJournalEntryLineInput, type FiscalPeriod, type JournalEntrySourceType, type Currency, type BookingTemplateLibrary, type BookingTemplateCategory } from '@/types'
 import type { BookedDuplicateCandidate } from '@/lib/transactions/booking-duplicate-detection'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { NEEDS_DOC_SOURCE_TYPES } from '@/lib/worklist/types'
 
 const CURRENCY_OPTIONS: { value: Currency; label: string }[] = CURRENCIES.map((c) => ({ value: c, label: c }))
 
@@ -179,6 +181,24 @@ function headerColumns(date: boolean, series: boolean): string {
   return ''
 }
 
+/**
+ * What the form holds, for the leave warning and Rensa: its texts and every
+ * row that says something (the trailing blank row says nothing).
+ */
+function formContentKey(description: string, notes: string, lines: FormLine[]): string {
+  return JSON.stringify([
+    description,
+    notes,
+    lines
+      .filter((l) => !isBlankVoucherRow(l) || l.line_description !== '')
+      .map((l) => [l.account_number, l.debit_amount, l.credit_amount, l.line_description]),
+  ])
+}
+const BLANK_FORM_CONTENT = formContentKey('', '', [])
+
+/** Source types whose verifikat show "Underlag saknas" until one is attached or waived. */
+const NEEDS_DOC = new Set<string>(NEEDS_DOC_SOURCE_TYPES)
+
 export default function JournalEntryForm({
   onCreated,
   onEntryCreated,
@@ -209,13 +229,15 @@ export default function JournalEntryForm({
 }: Props) {
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
-  const router = useRouter()
   const { company } = useCompany()
   const t = useTranslations('journal_form')
   // Reused only for the bilingual entity-type labels the shared TemplateForm
   // expects (matches BookingTemplatesPanel); the form itself already pulls its
   // copy from this namespace.
   const tTpl = useTranslations('settings_booking_templates')
+  // The words of the verifikat list's own "Inget underlag krävs" switch
+  // (NoDocRequiredToggle), so both places say the same thing.
+  const tList = useTranslations('journal_list')
   const locale = useLocale()
   // Session-cached reference data (lib/reference-data): seeded by the
   // dashboard layout, so the period select, the account picker and the
@@ -266,11 +288,6 @@ export default function JournalEntryForm({
   // effect below.
   const seriesMapRef = useRef<Record<string, string> | null>(null)
   const defaultSeriesRef = useRef<string>('A')
-  // Series letters this company has configured beyond the fixed presets. The
-  // dropdown is a closed list, so anything already in use (a legacy letter, an
-  // override in the per-source-type map) has to stay selectable: otherwise the
-  // Select would render blank on a value it does not offer.
-  const [configuredSeries, setConfiguredSeries] = useState<string[]>([])
   // Mirror of effectiveSourceType for the settings-fetch callback: if a template
   // routed the source type before /api/settings resolved, the late callback must
   // re-apply the series for the ROUTED type, not the mount-time base (otherwise
@@ -295,11 +312,28 @@ export default function JournalEntryForm({
   const [isSavingDraft, setIsSavingDraft] = useState(false)
   const saveAsDraftRef = useRef(false)
   const [showNoDocWarning, setShowNoDocWarning] = useState(false)
+  // "Inget underlag krävs" in the no-underlag step: off until the person
+  // turns it on, so a verifikat that needs a receipt never leaves the
+  // missing-underlag list by default. Sent with the posting only.
+  const [noDocRequired, setNoDocRequired] = useState(false)
+  const [noDocReason, setNoDocReason] = useState('')
+  const noDocFieldId = useId()
   // The what's-missing lines render only after a submit attempt (error-on-
   // submit), never as standing chrome on an empty form. The buttons stay
   // enabled so the attempt can happen; the handlers gate on validity.
   const [showValidationHints, setShowValidationHints] = useState(false)
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
+  // "Inget underlag krävs" is offered where this form creates the verifikat
+  // through the manual journal-entry door (not a draft edit, a bank row or
+  // another door that answers its own way), for a source type that needs
+  // underlag, while none is attached.
+  const offerNoDocChoice =
+    !embedded &&
+    !editEntryId &&
+    !submitUrl &&
+    NEEDS_DOC.has(effectiveSourceType) &&
+    !uploadedFiles.some((f) => f.status === 'uploaded')
+  const sendNoDocRequired = offerNoDocChoice && noDocRequired
   const { accounts, isLoading: accountsLoading, error: accountsError } = useAccounts()
   // Chart row per account number: what a line's momskod may be follows the
   // account's own momskod (crm#1096). Until the chart is known no line takes
@@ -353,9 +387,12 @@ export default function JournalEntryForm({
 
   const isUploading = uploadedFiles.some((f) => f.status === 'uploading')
 
-  const hasContent = description !== '' || notes !== '' ||
-    lines.some(l => l.account_number !== '' || l.debit_amount !== '' || l.credit_amount !== '') ||
-    uploadedFiles.length > 0
+  // Unsaved input is a change from how the form opened, or a file: a bank
+  // row's prefilled lines or a copied verifikat are not the person's input,
+  // so leaving one untouched asks nothing and offers nothing to clear.
+  const contentKey = formContentKey(description, notes, lines)
+  const [openedWith, setOpenedWith] = useState(contentKey)
+  const hasContent = contentKey !== openedWith || uploadedFiles.length > 0
   useUnsavedChanges(hasContent)
   useEffect(() => {
     onHasContentChange?.(hasContent)
@@ -373,14 +410,13 @@ export default function JournalEntryForm({
     setVoucherSeries(perSource !== 'A' ? perSource : defaultSeriesRef.current || 'A')
   }, [])
 
-  // The series picker: the fixed Swedish presets first, then any letter this
-  // company already uses (settings map, global default, or the series a draft
-  // was saved with) so no existing value falls out of the list. Names come
-  // from the company's own voucher_series_labels, preset text as fallback.
+  // The series picker: the Swedish presets first, then every other letter
+  // A-Z. Names come from the company's own voucher_series_labels, preset
+  // text as fallback.
   const seriesLabels = companySettings?.voucher_series_labels ?? null
   const seriesOptions = useMemo(
-    () => buildVoucherSeriesOptions(seriesLabels, [...configuredSeries, voucherSeries]),
-    [seriesLabels, configuredSeries, voucherSeries],
+    () => buildVoucherSeriesOptions(seriesLabels),
+    [seriesLabels],
   )
 
   useEffect(() => {
@@ -398,16 +434,6 @@ export default function JournalEntryForm({
     seriesMapRef.current =
       (companySettings.default_voucher_series_per_source_type as Record<string, string> | null) ?? null
     defaultSeriesRef.current = companySettings.default_voucher_series || 'A'
-    setConfiguredSeries(
-      Array.from(
-        new Set(
-          [
-            ...Object.values(seriesMapRef.current || {}),
-            defaultSeriesRef.current,
-          ].filter((v): v is string => typeof v === 'string' && /^[A-Z]$/.test(v)),
-        ),
-      ),
-    )
     if (!embedded && !editEntryId) {
       applySeriesForSourceType(effectiveSourceTypeRef.current)
     }
@@ -872,7 +898,7 @@ export default function JournalEntryForm({
     // Row counts as incomplete if exactly one of (account, amount) is present.
     return hasAccount !== hasAmount
   }).length
-  const { totalDebit, totalCredit, balanced } = lineBalance(submittableLines)
+  const { totalDebit, balanced } = lineBalance(submittableLines)
   const isBalanced = balanced && submittableLines.length >= 2 && incompleteLineCount === 0
 
   // Each line with the lines its momskod generates (crm#1096). Derived on every
@@ -897,8 +923,12 @@ export default function JournalEntryForm({
     },
     { debit: 0, credit: 0 },
   )
-  const bookedTotalDebit = roundOre(totalDebit + generatedTotals.debit)
-  const bookedTotalCredit = roundOre(totalCredit + generatedTotals.credit)
+  // Summa adds up every amount on the rows, so it agrees with what they show
+  // (an amount on a row still without an account counts); whether the
+  // verifikat can be booked stays on the submittable lines above.
+  const shownBalance = lineBalance(lines)
+  const shownTotalDebit = roundOre(shownBalance.totalDebit + generatedTotals.debit)
+  const shownTotalCredit = roundOre(shownBalance.totalCredit + generatedTotals.credit)
   const vatCodeConflicts = vatCodeConflictAccounts(lineGroups)
   const hasVatCodeConflict = vatCodeConflicts.length > 0
 
@@ -914,8 +944,9 @@ export default function JournalEntryForm({
     setLines((prev) => foldGeneratedVatLines(prev, vatRowOf, { stored: !!editEntryId }))
   }, [vatRowOf, editEntryId])
 
-  // Account number → name, so derived template lines get meaningful labels:
-  // the company's chart, then BAS for a standard account not activated yet.
+  // Account number → name, so derived template lines get meaningful labels
+  // and the Konto field names the account beside its number: the company's
+  // chart, then BAS for a standard account not activated yet.
   const accountNameMap = useMemo(
     () => templateAccountNames(accounts, catalog),
     [accounts, catalog],
@@ -989,6 +1020,7 @@ export default function JournalEntryForm({
   // would tag it into the moms series and skip the manual-entry underlag
   // tracking. Posted entries are immutable, so that mistag is storno-only.
   const handleClearAll = () => {
+    setOpenedWith(BLANK_FORM_CONTENT)
     setDescription('')
     setNotes('')
     setUploadedFiles([])
@@ -997,6 +1029,8 @@ export default function JournalEntryForm({
     setEntryCurrency('SEK')
     setExchangeRate('')
     setForeignAmount('')
+    setNoDocRequired(false)
+    setNoDocReason('')
     if (!embedded && !editEntryId) {
       const base = sourceType ?? 'manual'
       if (base !== effectiveSourceType) {
@@ -1235,6 +1269,11 @@ export default function JournalEntryForm({
         // Set only when resending past the booking-time voucher warnings
         // (handleConfirmWarnings). Same strip-safety as the force fields.
         ...(acknowledgedWarningsRef.current ?? {}),
+        // "Inget underlag krävs" from the no-underlag step: the route marks the
+        // verifikat it posts. Never with a draft.
+        ...(sendNoDocRequired && !saveAsDraftRef.current
+          ? { no_document_required: { reason: noDocReason.trim() || null } }
+          : {}),
         // Fields only the caller's endpoint knows about. Same safety as above:
         // a schema that does not declare a key strips it, so this cannot leak
         // into the manual journal-entry route.
@@ -1243,7 +1282,7 @@ export default function JournalEntryForm({
     })
     // Each door answers its own shape (lib/bookkeeping/booking-answer.ts).
     return bookedEntryOf(await throwOnStructuredError(res))
-  }, [bookedLines, rate, entryCurrency, computedForeignAmount, t, submitUrl, editEntryId, selectedPeriod, entryDate, description, effectiveSourceType, sourceId, voucherSeries, seriesResolved, notes, extraBody])
+  }, [bookedLines, rate, entryCurrency, computedForeignAmount, t, submitUrl, editEntryId, selectedPeriod, entryDate, description, effectiveSourceType, sourceId, voucherSeries, seriesResolved, notes, sendNoDocRequired, noDocReason, extraBody])
 
   const { runSubmit, dialog: activationDialog, confirm: confirmActivation, cancel: cancelActivation } =
     useSubmitWithAccountActivation(postJournalEntry)
@@ -1309,13 +1348,18 @@ export default function JournalEntryForm({
           }),
           variant: 'destructive',
           action: journalEntryId ? (
-            <ToastAction
-              altText={t('toast_open_entry')}
-              onClick={() => router.push(`/bookkeeping/${journalEntryId}`)}
-            >
-              {t('toast_open_entry')}
+            <ToastAction altText={t('toast_open_entry')} asChild>
+              <Link href={`/bookkeeping/${journalEntryId}`}>{t('toast_open_entry')}</Link>
             </ToastAction>
           ) : undefined,
+        })
+      } else if (booked.no_document_required === false) {
+        // Posted, but "Inget underlag krävs" did not stick: the verifikat
+        // shows as missing underlag until it is marked in the list.
+        toast({
+          title: t('toast_created_no_doc_mark_failed_title'),
+          description: t('toast_created_no_doc_mark_failed_description', { voucher }),
+          variant: 'destructive',
         })
       } else {
         toast({
@@ -1325,6 +1369,7 @@ export default function JournalEntryForm({
       }
       setLastPostedMonth(entryDate.slice(0, 7))
       setShowReview(false)
+      setOpenedWith(BLANK_FORM_CONTENT)
       setDescription('')
       setNotes('')
       setLines([{ ...BLANK_LINE }, { ...BLANK_LINE }])
@@ -1332,6 +1377,8 @@ export default function JournalEntryForm({
       setEntryCurrency('SEK')
       setExchangeRate('')
       setForeignAmount('')
+      setNoDocRequired(false)
+      setNoDocReason('')
       onCreated?.()
       if (journalEntryId) {
         onEntryCreated?.(journalEntryId, booked)
@@ -1433,11 +1480,8 @@ export default function JournalEntryForm({
           }),
           variant: 'destructive',
           action: journalEntryId ? (
-            <ToastAction
-              altText={t('toast_open_entry')}
-              onClick={() => router.push(`/bookkeeping/${journalEntryId}`)}
-            >
-              {t('toast_open_entry')}
+            <ToastAction altText={t('toast_open_entry')} asChild>
+              <Link href={`/bookkeeping/${journalEntryId}`}>{t('toast_open_entry')}</Link>
             </ToastAction>
           ) : undefined,
         })
@@ -1447,6 +1491,7 @@ export default function JournalEntryForm({
           description: t('toast_draft_saved_description'),
         })
       }
+      setOpenedWith(BLANK_FORM_CONTENT)
       setDescription('')
       setNotes('')
       setLines([{ ...BLANK_LINE }, { ...BLANK_LINE }])
@@ -1454,6 +1499,8 @@ export default function JournalEntryForm({
       setEntryCurrency('SEK')
       setExchangeRate('')
       setForeignAmount('')
+      setNoDocRequired(false)
+      setNoDocReason('')
       onCreated?.()
       if (journalEntryId) {
         onEntryCreated?.(journalEntryId, booked)
@@ -1519,6 +1566,41 @@ export default function JournalEntryForm({
       </DialogConsequence>
     ) : null
 
+  // The no-underlag step's "Inget underlag krävs": off by default, with the
+  // same optional reason (max 200 characters) as the list's switch. On, the
+  // posting marks the verifikat, so it never shows as "Underlag saknas".
+  const noDocChoice = offerNoDocChoice ? (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2">
+        <Switch
+          id={`${noDocFieldId}-switch`}
+          checked={noDocRequired}
+          onCheckedChange={setNoDocRequired}
+          disabled={isSubmitting}
+        />
+        <Label htmlFor={`${noDocFieldId}-switch`} className="cursor-pointer text-sm">
+          {tList('no_doc_required_toggle')}
+        </Label>
+      </div>
+      {noDocRequired && (
+        <div>
+          <Label htmlFor={`${noDocFieldId}-reason`} className="text-xs text-muted-foreground">
+            {tList('no_doc_required_reason_add')}
+          </Label>
+          <Input
+            id={`${noDocFieldId}-reason`}
+            value={noDocReason}
+            onChange={(e) => setNoDocReason(e.target.value)}
+            placeholder={tList('no_doc_required_reason_placeholder')}
+            maxLength={200}
+            className="mt-1 h-8 max-w-sm"
+            disabled={isSubmitting}
+          />
+        </div>
+      )}
+    </div>
+  ) : null
+
   // Inline review for the modal (bare): swap the form body to a read-only
   // summary instead of stacking a second dialog over the form dialog. The
   // no-underlag caveat folds in here so there's a single confirm step.
@@ -1572,6 +1654,8 @@ export default function JournalEntryForm({
         hideDate={false}
       />
 
+      {noDocChoice}
+
       <div className="flex flex-wrap items-center justify-end gap-2 border-t-hairline pt-3">
         {createsLine}
         <Button variant="ghost" onClick={() => setShowReview(false)} disabled={isSubmitting}>
@@ -1623,9 +1707,9 @@ export default function JournalEntryForm({
             />
           </div>
           {showSeries && (
-            // Closed list, not free text: the letters carry fixed meanings
-            // (A = redovisning, B = kundfakturor, ...) and a typo here silently
-            // starts a new series with its own number sequence.
+            // A list of single letters A-Z, not free text: a typo in a text
+            // field would silently start a series no picker offers, with its
+            // own number sequence. The named presets come first.
             <div className="w-full">
               <Label className="text-xs text-muted-foreground">{t('series')}</Label>
               <Select
@@ -1663,7 +1747,8 @@ export default function JournalEntryForm({
             <span className="text-muted-foreground">
               {t('fiscal_year')}:{' '}
               <span className="text-foreground">{fiscalYearShortName(selectedPeriodObj.name)}</span>
-              {nextVoucherNumber != null && (
+              {/* Creating, the footer states the number (Skapar verifikat). */}
+              {nextVoucherNumber != null && editEntryId && (
                 <span className="ml-2 font-mono text-foreground">
                   {voucherSeries}{nextVoucherNumber}
                 </span>
@@ -1825,6 +1910,8 @@ export default function JournalEntryForm({
         accounts={accounts}
         catalog={catalog}
         notActivatedLabel={t('account_not_activated')}
+        accountName={(num) => accountNameMap[num]}
+        accountNameInline
         onAccountChange={(index, num) => updateLine(index, 'account_number', num)}
         onAccountCommit={focusDebit}
         accountInputRef={(index, el) => { accountRefs.current[index] = el }}
@@ -1874,13 +1961,15 @@ export default function JournalEntryForm({
             if (bal === null || bal === undefined) {
               return <Skeleton className="ml-auto h-4 w-20" />
             }
+            // No "kr" in rows, and no wrap: a long saldo never makes its row
+            // taller than two short lines.
             const delta = draftDeltas[accountNumber]
-            if (!delta) return formatCurrency(bal)
+            if (!delta) return <span className="whitespace-nowrap">{formatAmount(bal)}</span>
             const after = roundOre(bal + delta)
             return (
-              <span className="inline-flex flex-col items-end leading-tight">
-                <span className="text-xs">{formatCurrency(bal)}</span>
-                <span className="text-foreground">→ {formatCurrency(after)}</span>
+              <span className="inline-flex flex-col items-end whitespace-nowrap leading-tight">
+                <span className="text-xs">{formatAmount(bal)}</span>
+                <span className="text-foreground">→ {formatAmount(after)}</span>
               </span>
             )
           },
@@ -1890,6 +1979,15 @@ export default function JournalEntryForm({
           const vatGroup = lineGroups[index]
           return (
             <>
+              {/* The momskod menu shows on some rows only: first, so the
+                  dimension button and the bin stay in line on every row. */}
+              {vatGroup && vatGroup.rule.mode !== 'none' && (
+                <LineVatCodeMenu
+                  rule={vatGroup.rule}
+                  code={vatGroup.code}
+                  onChange={(code) => updateLineVatCode(index, code)}
+                />
+              )}
               {dimensionsEnabled && (
                 <div
                   className="relative"
@@ -1938,13 +2036,6 @@ export default function JournalEntryForm({
                   )}
                 </div>
               )}
-              {vatGroup && vatGroup.rule.mode !== 'none' && (
-                <LineVatCodeMenu
-                  rule={vatGroup.rule}
-                  code={vatGroup.code}
-                  onChange={(code) => updateLineVatCode(index, code)}
-                />
-              )}
             </>
           )
         }}
@@ -1959,9 +2050,9 @@ export default function JournalEntryForm({
         }}
         totals={{
           label: t('sum'),
-          debit: bookedTotalDebit.toLocaleString('sv-SE', { minimumFractionDigits: 2 }),
-          credit: bookedTotalCredit.toLocaleString('sv-SE', { minimumFractionDigits: 2 }),
-          amountClassName: isBalanced ? 'text-success' : 'text-destructive',
+          debit: shownTotalDebit.toLocaleString('sv-SE', { minimumFractionDigits: 2 }),
+          credit: shownTotalCredit.toLocaleString('sv-SE', { minimumFractionDigits: 2 }),
+          amountClassName: isBalanced ? 'text-success' : undefined,
         }}
         toolbar={
           <>
@@ -1969,15 +2060,12 @@ export default function JournalEntryForm({
               onApply={handleTemplateApply}
               entityType={company?.entity_type}
             />
-            <Button
-              variant="outline"
-              onClick={() => setShowSaveTemplate(true)}
-              disabled={derivedTemplateLines.length < 2}
-              title={derivedTemplateLines.length < 2 ? t('save_template_disabled_hint') : undefined}
-            >
-              <BookmarkIcon className="h-3 w-3" />
-              {t('save_as_template')}
-            </Button>
+            {derivedTemplateLines.length >= 2 && (
+              <Button variant="outline" onClick={() => setShowSaveTemplate(true)}>
+                <BookmarkIcon className="h-3 w-3" />
+                {t('save_as_template')}
+              </Button>
+            )}
           </>
         }
         labels={{
@@ -2000,13 +2088,14 @@ export default function JournalEntryForm({
             files={uploadedFiles}
             onFilesChange={setUploadedFiles}
             dropSurfaceRef={uploadDropSurfaceRef}
+            compact={onPage}
           />
         </div>
       )}
 
-      {!isBalanced && totalDebit > 0 && (
-        <p className="text-sm text-destructive">
-          {t('difference', { amount: formatCurrency(Math.abs(totalDebit - totalCredit)) })}
+      {shownBalance.difference !== 0 && (
+        <p className="text-sm text-foreground/80">
+          {t('difference', { amount: formatCurrency(Math.abs(shownBalance.difference)) })}
         </p>
       )}
 
@@ -2028,11 +2117,11 @@ export default function JournalEntryForm({
             </Button>
           ) : (
             <>
-              {!embedded && (
+              {!embedded && hasContent && (
                 <Button
                   variant="ghost"
                   onClick={() => setShowClearConfirm(true)}
-                  disabled={!hasContent || isSubmitting || isSavingDraft}
+                  disabled={isSubmitting || isSavingDraft}
                   title={t('clear_all_tooltip')}
                 >
                   <BackspaceIcon className="h-4 w-4" />
@@ -2206,8 +2295,11 @@ export default function JournalEntryForm({
         warningText={t('no_doc_dialog_warning')}
         confirmLabel={t('no_doc_confirm')}
       >
-        <div className="text-sm text-muted-foreground">
-          {t('no_doc_body')}
+        <div className="space-y-5">
+          <div className="text-sm text-muted-foreground">
+            {t('no_doc_body')}
+          </div>
+          {noDocChoice}
         </div>
       </ConfirmationDialog>
 

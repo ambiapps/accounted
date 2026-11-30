@@ -22,6 +22,8 @@ import {
   redirectInvoicerOffPage,
 } from './request-context'
 import { HemChecklistSection, HemNoticesSection, HemPanesSection } from './hem-sections'
+import { HemFirstThingSection } from './hem-first-thing-section'
+import { isHemFirstThingEnabled } from '@/lib/onboarding/first-thing-rollout'
 import { PageHeader } from '@/components/ui/page-header'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { getTranslations } from 'next-intl/server'
@@ -191,7 +193,7 @@ export default async function DashboardPage({
 
   // Hem (Att göra V8): the notice line, then the streamed pane, which opens
   // with the date and the headline and carries Kom igång right under it.
-  // Behöver dig, Börja and Gjort are views of the same
+  // Hem lists what needs the person; Börja and Gjort are views of the same
   // page (?vy=), so every count comes from one read.
   const tHem = await getTranslations('hem')
   const hem = (
@@ -221,7 +223,7 @@ export default async function DashboardPage({
 
   // The top bar: the view's title (the menu label), Hem as the parent of the
   // views under it, and the slot the view puts its one primary in.
-  const title = vy === 'behover' ? tHem('need_title') : vy === 'borja' ? tHem('borja_title') : vy === 'gjort' ? tHem('done_title') : tHem('title')
+  const title = vy === 'borja' ? tHem('borja_title') : vy === 'gjort' ? tHem('done_title') : tHem('title')
   const header = (
     <PageHeader
       title={title}
@@ -239,7 +241,20 @@ export default async function DashboardPage({
     <>
       <RefreshWhenRestored renderId={randomUUID()} />
       {header}
-      {hem}
+      {vy === 'hem' && isHemFirstThingEnabled(user.id) ? (
+        <Suspense fallback={<PanesSkeleton view={vy} />}>
+          <HemFirstThingSection
+            companyId={companyId}
+            userId={user.id}
+            now={now}
+            notices={notices}
+            hem={hem}
+            clients={aiConnection.clients}
+          />
+        </Suspense>
+      ) : (
+        hem
+      )}
     </>
   )
 }

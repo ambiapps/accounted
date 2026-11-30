@@ -28,6 +28,7 @@ import { chartVatTreatmentsOf, type ChartVatTreatments } from '../vat-entries'
 import { buildMappingResultFromCategory } from '../category-mapping'
 import { buildMappingResultFromTemplate, findMatchingTemplates, getTemplateById } from '../booking-templates'
 import { roundOre } from '@/lib/money'
+import { FALLBACK_DESCRIPTION } from '@/lib/transactions/external-id'
 import type { TemplateUpsertParams } from '../counterparty-templates'
 import type { CategorizationTemplate, LinePatternEntry } from '@/types'
 import type { SIETransactionLine } from '@/lib/import/types'
@@ -593,6 +594,69 @@ describe('counterparty-templates', () => {
       ])('mappingPatternNamesCounterparty(%j) is %s', (pattern, expected) => {
         expect(mappingPatternNamesCounterparty(pattern)).toBe(expected)
       })
+
+      // The bank feed stores FALLBACK_DESCRIPTION on a row the bank sent no
+      // text for. Every such row carries it, so it names no one: a transfer
+      // between the company's own accounts booked on one of them (D 1930 /
+      // K 1931) was proposed for every later row without text.
+      describe('the title the feed stores on a row without text', () => {
+        const placeholderTemplate = (overrides: Parameters<typeof makeCategorizationTemplate>[0] = {}) =>
+          makeCategorizationTemplate({
+            id: 'tmpl-placeholder',
+            counterparty_name: normalizeCounterpartyName(FALLBACK_DESCRIPTION),
+            counterparty_aliases: [FALLBACK_DESCRIPTION.toLowerCase()],
+            debit_account: '1930',
+            credit_account: '1931',
+            vat_treatment: null,
+            vat_account: null,
+            occurrence_count: 1,
+            confidence: calculateConfidence(1),
+            source: 'user_approved',
+            ...overrides,
+          })
+
+        it.each([
+          [FALLBACK_DESCRIPTION, false],
+          ['OKÄND TRANSAKTION', false],
+          [' okänd transaktion ', false],
+          [normalizeCounterpartyName(FALLBACK_DESCRIPTION), false],
+          ['Okänd transaktion Telia', true],
+        ])('namesCounterparty(%j) is %s', (text, expected) => {
+          expect(namesCounterparty(text)).toBe(expected)
+        })
+
+        it('a template learned under it is not proposed for the next row without text', async () => {
+          const { supabase, enqueue } = createQueuedMockSupabase()
+          enqueue({ data: [placeholderTemplate()] })
+
+          const result = await findCounterpartyTemplate(supabase as never, 'company-1', bankLine(FALLBACK_DESCRIPTION))
+
+          expect(result).toBeNull()
+        })
+
+        it('a counterpart that took it as an alias is not proposed for a row without text either', async () => {
+          const telia = makeCategorizationTemplate({
+            id: 'tmpl-telia',
+            counterparty_aliases: ['telia sverige ab', FALLBACK_DESCRIPTION.toLowerCase()],
+          })
+          const { supabase, enqueue } = createQueuedMockSupabase()
+          enqueue({ data: [telia] })
+
+          const result = await findCounterpartyTemplate(supabase as never, 'company-1', bankLine(FALLBACK_DESCRIPTION))
+
+          expect(result).toBeNull()
+        })
+
+        it('a real counterparty still matches beside such a template', async () => {
+          const telia = makeCategorizationTemplate({ id: 'tmpl-telia' })
+          const { supabase, enqueue } = createQueuedMockSupabase()
+          enqueue({ data: [placeholderTemplate({ occurrence_count: 9 }), telia] })
+
+          const result = await findCounterpartyTemplate(supabase as never, 'company-1', bankLine('Telia Sverige AB'))
+
+          expect(result?.template.id).toBe('tmpl-telia')
+        })
+      })
     })
   })
 
@@ -712,6 +776,7 @@ describe('counterparty-templates', () => {
     /** A client that records every categorization_templates insert; no template exists yet. */
     const recordingClient = () => {
       const inserted: Record<string, unknown>[] = []
+      const updated: Record<string, unknown>[] = []
       const chain = {
         select: () => chain,
         eq: () => chain,
@@ -723,9 +788,13 @@ describe('counterparty-templates', () => {
           inserted.push(payload)
           return { error: null }
         },
+        update: (payload: Record<string, unknown>) => {
+          updated.push(payload)
+          return chain
+        },
       }
       const from = vi.fn(() => chain)
-      return { supabase: { from } as never, from, inserted }
+      return { supabase: { from } as never, from, inserted, updated }
     }
 
     it('learns an EU-services reverse-charge purchase and replays the same lines (round trip)', async () => {
@@ -771,9 +840,11 @@ describe('counterparty-templates', () => {
         'expense_software', tx, true, 'aktiebolag', 'reverse_charge', null, null, 'non_eu_services',
       )
       expect(booked.vat_lines.map((l) => l.account_number)).toContain('4531')
-      const { supabase, from } = recordingClient()
+      const { supabase, inserted, updated } = recordingClient()
+      // The lookup runs (a template it contradicts gives an occurrence back); no template holds the name, so nothing is written.
       await upsertCounterpartyTemplate(supabase, 'company-1', tx, booked, 'user_approved')
-      expect(from).not.toHaveBeenCalled()
+      expect(inserted).toEqual([])
+      expect(updated).toEqual([])
     })
 
     it('still learns a purchase booked straight on a basis account, which the pair replays as booked', async () => {
@@ -858,9 +929,10 @@ describe('counterparty-templates', () => {
       const first = row('2026-09-01')
       const firstBooking = bookFromCatalog(first)
       expect(firstBooking.template_id).toBe('it_saas_non_eu')
-      const { supabase, from } = recordingClient()
+      const { supabase, inserted, updated } = recordingClient()
       await upsertCounterpartyTemplate(supabase, 'company-1', first, firstBooking, 'user_approved')
-      expect(from).not.toHaveBeenCalled()
+      expect(inserted).toEqual([])
+      expect(updated).toEqual([])
 
       const secondBooking = bookFromCatalog(row('2026-10-01'))
       expect(secondBooking.template_id).toBe('it_saas_non_eu')
@@ -1119,6 +1191,37 @@ describe('counterparty-templates', () => {
       )
 
       expect(supabase.from).not.toHaveBeenCalled()
+    })
+
+    it('learns nothing from a row the bank sent no text for (the feed stored FALLBACK_DESCRIPTION)', async () => {
+      const { supabase } = createQueuedMockSupabase()
+      const tx = makeTransaction({
+        merchant_name: null,
+        description: FALLBACK_DESCRIPTION,
+        original_description: FALLBACK_DESCRIPTION,
+      })
+      // An own-account transfer, the booking that taught every later row without text.
+      const transfer = { ...mappingResult, debit_account: '1930', credit_account: '1931' }
+
+      await upsertCounterpartyTemplate(
+        supabase as never, 'user-1', tx, transfer, 'user_approved'
+      )
+
+      expect(supabase.from).not.toHaveBeenCalled()
+    })
+
+    it('still learns a row whose text names its counterparty', async () => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      const tx = makeTransaction({ merchant_name: null, description: 'Telia Sverige AB', original_description: 'Telia Sverige AB' })
+
+      enqueue({ data: null }) // No existing template
+      enqueue({ data: null }) // Insert succeeds
+
+      await upsertCounterpartyTemplate(
+        supabase as never, 'user-1', tx, mappingResult, 'user_approved'
+      )
+
+      expect(supabase.from).toHaveBeenCalledWith('categorization_templates')
     })
 
     // accounted#36: the bank abbreviates the party, so its text shares no
@@ -2598,7 +2701,7 @@ describe('learning-loop repair (issue #865)', () => {
       expect(row.vat_account).toBe('2641')
     })
 
-    it('drops the VAT leg when the observed rate snaps to no legal rate', async () => {
+    it('learns the moms as unknown, never as none, when it is no Swedish rate of the net', async () => {
       const vouchers = Array.from({ length: 3 }, (_, i) =>
         makeSIEVoucher({
           description: 'Utlandet Ltd',
@@ -2620,8 +2723,8 @@ describe('learning-loop repair (issue #865)', () => {
       expect(count).toBe(1)
 
       const row = capturedTemplateRow(inserts)
-      expect(row.vat_treatment).toBeNull()
-      expect(row.vat_account).toBeNull()
+      expect(row.vat_treatment).toBe('unknown')
+      expect(row.vat_account).toBe('2641')
     })
 
     // #997: a replay regenerates the fiktiv moms (learnedReverseChargeLines,
@@ -2973,6 +3076,7 @@ describe('learning-loop repair (issue #865)', () => {
       )
 
       enqueue({ data: [] }) // pre-fetch existing templates
+      enqueue({ data: { vat_registered: true } }) // company_settings
       enqueue({ error: { message: 'null value in column "user_id"' } }) // insert fails
 
       const count = await populateTemplatesFromSieVouchers(supabase as never, 'company-1', vouchers)
