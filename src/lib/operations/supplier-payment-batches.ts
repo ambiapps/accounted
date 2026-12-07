@@ -29,8 +29,10 @@ import {
   payeeOf,
 } from '@/lib/payments/batch-operations'
 import { formatPayeeLabel } from '@/lib/payments/supplier-payee'
+import { maskIban } from '@/lib/payments/account-mask'
 import type { SupplierPaymentBatch } from '@/types'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const FORMAT = z
   .enum(['pain001', 'bg_lb'])
@@ -155,13 +157,6 @@ const EXAMPLE_SUMMARY = {
 // ─────────────────────────────────────────────────────────────────
 // preview
 // ─────────────────────────────────────────────────────────────────
-
-/** Country and check digits plus the last four: enough to recognise the account. */
-export function maskIban(iban: string): string {
-  const compact = iban.replace(/\s/g, '')
-  if (compact.length < 8) return compact ? '****' : ''
-  return `${compact.slice(0, 4)} **** ${compact.slice(-4)}`
-}
 
 export const supplierPaymentBatchesPreview = defineOperation({
   id: 'supplier-payment-batches.preview',
@@ -412,7 +407,9 @@ export const supplierPaymentBatchesCreate = defineOperation({
       pendingType: 'create_supplier_payment_batch',
       title: (input) => {
         const count = Array.isArray(input.items) ? input.items.length : 0
-        return `Ny betalfil: ${count} ${count === 1 ? 'leverantörsfaktura' : 'leverantörsfakturor'}`
+        return count === 1
+          ? stagedTitle('create_supplier_payment_batch_one')`Ny betalfil: ${count} leverantörsfaktura`
+          : stagedTitle('create_supplier_payment_batch')`Ny betalfil: ${count} leverantörsfakturor`
       },
       // The approver approves the payees and amounts the preview showed; the
       // commit refuses (SI_BATCH_PAYEE_CHANGED) if a supplier's payment
@@ -785,7 +782,7 @@ export const supplierPaymentBatchesCancel = defineOperation({
     description:
       'Stage cancelling a betalfil: Accounted stops serving its file and frees its invoices for a new batch. A file already uploaded to the bank is not recalled; stop it in the bank too. Cannot be undone.',
     keywords: ['makulera betalfil', 'avbryt betalfil', 'ta bort betalfil', 'stoppa betalning'],
-    stage: { pendingType: 'cancel_supplier_payment_batch', title: () => 'Makulera betalfil' },
+    stage: { pendingType: 'cancel_supplier_payment_batch', title: () => stagedTitle('cancel_supplier_payment_batch')`Makulera betalfil` },
   },
   run: async (ctx, { supplier_payment_batch_id }, { dryRun }) => {
     const outcome = await cancelPaymentBatch(ctx, supplier_payment_batch_id, { dryRun })

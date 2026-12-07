@@ -44,6 +44,7 @@ import {
   type SeriesContinuation,
 } from '@/lib/invoices/next-number-preview'
 import { creditNoteNeedsJournalEntry } from '@/lib/bookkeeping/booking-mode'
+import { settledByCredits, type OriginalAfterCredits } from '@/lib/bookkeeping/invoice-open-amount'
 import { getCreditNoteSendMode } from '@/lib/invoices/credit-note-send-mode'
 import { canCopyInvoice } from '@/lib/invoices/copy-invoice'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
@@ -62,6 +63,7 @@ import {
 } from '@/lib/invoices/draft-download-decision'
 import type { QuoteStatus } from '@/types'
 import {
+  deliveryHistoryEmptyState,
   findArchivedInvoiceDelivery,
   invoiceDocumentCaveat,
   invoiceRerenderUrl,
@@ -71,8 +73,11 @@ import {
   type InvoicePdfSource,
 } from '@/lib/invoices/invoice-pdf-source'
 import { isPaymentConfirmationEligible } from '@/lib/invoices/payment-confirmation'
-import { isInvoiceResendEligible } from '@/lib/invoices/resend-eligibility'
+import { isFreshCopyEligible, isInvoiceResendEligible } from '@/lib/invoices/resend-eligibility'
+import { hasOwnInvoicePdf } from '@/lib/invoices/own-invoice-pdf'
 import { downloadFile, RENDERED_DOWNLOAD_TIMEOUT_MS } from '@/lib/browser/download-file'
+import { hasRequiredInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
+import { InvoicePaymentDetailsPanel } from '@/components/invoices/InvoicePaymentDetailsPanel'
 import { failureDescription } from '@/lib/browser/action-failure'
 import {
   ArrowDownTrayIcon,
@@ -109,6 +114,7 @@ import RefundCreditNoteDialog from '@/components/invoices/RefundCreditNoteDialog
 import SendInvoiceDialog from '@/components/invoices/SendInvoiceDialog'
 import { InvoiceAttachmentsSection } from '@/components/invoices/InvoiceAttachmentsSection'
 import { InvoiceUnderlagSection } from '@/components/invoices/InvoiceUnderlagSection'
+import { InvoiceDueDate } from '@/components/invoices/InvoiceDueDate'
 import { offersInvoiceAttachments } from '@/lib/invoices/invoice-attachment-limits'
 import QuotePartDialog from '@/components/invoices/QuotePartDialog'
 import UncreditInvoiceDialog from '@/components/invoices/UncreditInvoiceDialog'
@@ -261,6 +267,14 @@ function InvoiceSentDocument({ url, label, openLabel }: { url: string; label: st
   )
 }
 
+/** The code of a route's refusal envelope ({ error: { code } }), if it has one. */
+function refusalCode(body: unknown): string | null {
+  const code = (body as { error?: { code?: unknown } } | null)?.error?.code
+  return typeof code === 'string' ? code : null
+}
+
+const PAYMENT_DETAILS_PANEL_ID = 'invoice-payment-details'
+
 export default function InvoiceDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { canWrite } = useCanWrite()
   const { company, isSandbox, role: companyRole } = useCompany()
@@ -282,6 +296,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   const tReminders = useTranslations('reminders_setup')
   // The editor's sentence for a plan without email_send, so both say the same.
   const tShell = useTranslations('invoice_editor_shell')
+  const tPaymentDetails = useTranslations('invoice_payment_details')
   const locale = useLocale()
   const downloadLocale: ErrorLocale = locale.startsWith('sv') ? 'sv' : 'en'
   const downloadFailureCopy = {
@@ -309,6 +324,10 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // user originally asked for (open in the browser vs save the file), not
   // silently switch mechanism (#1190).
   const [pdfIntent, setPdfIntent] = useState<'download' | 'preview'>('download')
+  // A PDF the route refused for want of payment details: the panel opens
+  // with its fields, and once they are saved the download runs again (a
+  // preview is offered on the saved toast: a new tab needs a click).
+  const [payeeFixFor, setPayeeFixFor] = useState<'download' | 'preview' | null>(null)
   // Payment history backing the new Betalningsstatus card. Fetched alongside
   // the invoice itself so the card stays in sync with paid_amount /
   // remaining_amount on the invoice row.
@@ -367,7 +386,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // its number, so the invoice links it and is not credited again here.
   const [undoneCreditNote, setUndoneCreditNote] = useState<Invoice | null>(null)
   const [showUncreditDialog, setShowUncreditDialog] = useState(false)
-  const [originalInvoice, setOriginalInvoice] = useState<Invoice | null>(null)
+  const [originalInvoice, setOriginalInvoice] = useState<(Invoice & OriginalAfterCredits) | null>(null)
   const [convertedFromInvoice, setConvertedFromInvoice] = useState<Invoice | null>(null)
   // Offert: the invoice created from this quote (converted_from_id points
   // back here), and the accept/decline round trip.
@@ -832,7 +851,9 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
         data.credited_invoice_id
           ? supabase
               .from('invoices')
-              .select('id, invoice_number, status, journal_entry_id, paid_at, paid_amount, total')
+              .select(
+                'id, invoice_number, status, journal_entry_id, paid_at, paid_amount, total, remaining_amount, deduction_total, deduction_reclaimed_total, credit_notes:invoices!credited_invoice_id(status, creation_complete, total, deduction_total)',
+              )
               .eq('id', data.credited_invoice_id)
               .single()
           : Promise.resolve(null),
@@ -873,7 +894,8 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
         setCreditNote(creditNotes.find((c) => c.status !== 'cancelled') ?? null)
         setUndoneCreditNote(creditNotes.find((c) => !!c.credit_undone_at) ?? null)
         if (originalRes?.data) {
-          setOriginalInvoice(originalRes.data as Invoice)
+          // Its credit notes ride along (credit_notes) for settledByCredits.
+          setOriginalInvoice(originalRes.data as unknown as Invoice & OriginalAfterCredits)
         }
         if (convertedRes?.data) {
           setConvertedFromInvoice(convertedRes.data as Invoice)
@@ -1205,6 +1227,14 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
           setPdfArchiveIssue('document')
           return
         }
+        if (
+          result.reason === 'server'
+          && refusalCode(result.body) === 'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING'
+          && fixesPaymentDetailsHere()
+        ) {
+          askPaymentDetails('download')
+          return
+        }
         toast({
           title: t('pdf_download_failed_title'),
           description: failureDescription(result, downloadFailureCopy),
@@ -1252,6 +1282,32 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
       context: 'invoice',
       statusCode: response.status,
     })
+  }
+
+  // Whether the page's payment-details panel can take a refusal for want of
+  // payment details: a draft, opened by someone who may write. A viewer, or
+  // an issued invoice, gets the refusal's own sentence as before: the panel
+  // changes the company's default payee, which is no fix for a sent invoice.
+  function fixesPaymentDetailsHere(): boolean {
+    return canWrite && !!invoice && isEditableInvoiceDraft(invoice)
+  }
+
+  // The PDF route refused for want of payment details: the page's panel
+  // takes it from here, with its fields open, where the person can see it.
+  function askPaymentDetails(intent: 'download' | 'preview') {
+    setPayeeFixFor(intent)
+    window.setTimeout(() => {
+      document.getElementById(PAYMENT_DETAILS_PANEL_ID)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 0)
+  }
+
+  // The panel saved the details and the settings cache is refetched: a
+  // refused download runs again (the person already chose it, the draft
+  // prompt included). A preview waits for the saved toast's own button.
+  async function handlePaymentDetailsSaved() {
+    const intent = payeeFixFor
+    setPayeeFixFor(null)
+    if (intent === 'download') await downloadPDF({ asDraft: true })
   }
 
   async function downloadPDF(options?: { asDraft?: boolean }) {
@@ -1356,14 +1412,16 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
 
   /**
    * Email the invoice to the customer again (crm#1339): the archived PDF they
-   * were first sent, marked as a copy. Confirmed up front; the new send then
-   * shows in the delivery history.
+   * were first sent, or for one never emailed from here the PDF the download
+   * gives, marked as a copy. Confirmed up front; the new send then shows in
+   * the delivery history.
    */
   async function resendInvoice() {
     if (!invoice) return
     try {
       const response = await fetch(`/api/invoices/${invoice.id}/resend`, { method: 'POST' })
       const body = await response.json().catch(() => null) as {
+        data?: { pdf_source?: string }
         error?: { code?: string; message?: string; message_en?: string }
       } | null
       if (!response.ok) {
@@ -1371,7 +1429,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
       }
 
       toast({
-        title: t('resend_sent_title'),
+        title: t(body?.data?.pdf_source === 'rendered' ? 'resend_fresh_sent_title' : 'resend_sent_title'),
         description: t('resend_sent_description', { email: invoice.customer?.email ?? '' }),
       })
       await retryLoadDeliveries()
@@ -1672,6 +1730,11 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
       })
       if (!probe.ok) {
         tab.close()
+        const refusal = await probe.clone().json().catch(() => null)
+        if (refusalCode(refusal) === 'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING' && fixesPaymentDetailsHere()) {
+          askPaymentDetails('preview')
+          return
+        }
         toast({
           title: t('pdf_preview_failed_title'),
           description: await describePdfRouteFailure(probe),
@@ -1885,7 +1948,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   }
 
   if (isLoading) {
-    return <DetailPageSkeleton cards={3} />
+    return <DetailPageSkeleton layout="document" />
   }
 
   // A pager step that failed leaves the previous invoice in state: never show
@@ -1933,9 +1996,13 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // #1693: only a fully paid faktura has a betalningsbekräftelse to offer.
   const canSendPaymentConfirmation = isPaymentConfirmationEligible(invoice)
   // crm#1339: only an unpaid invoice whose emailed file is in the archive can
-  // be sent again; the route reads the same two rules.
+  // be sent again as it was, and an unpaid faktura never emailed from here
+  // (marked sent by hand) with the PDF the download gives; both marked as a
+  // copy. The route reads the same rules; an unreadable history offers neither.
   const resendDelivery = deliveriesUnreadable ? null : findArchivedInvoiceDelivery(deliveries)
-  const canResend = isInvoiceResendEligible(invoice) && resendDelivery !== null
+  const resendFresh =
+    !deliveriesUnreadable && resendDelivery === null && isFreshCopyEligible(invoice, invoice.items, deliveries)
+  const canResend = isInvoiceResendEligible(invoice) && (resendDelivery !== null || resendFresh)
   // Paid header but no payment row (#2213): the row must state where the
   // payment lives instead of implying none happened. When vouchers settled
   // the invoice here without a row, they stand in for the rows.
@@ -1988,7 +2055,8 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
     invoice.status === 'sent' &&
     !!originalInvoice &&
     (
-      originalInvoice.status !== 'credited' ||
+      // Credited, or after a partial credit its open amount written.
+      !settledByCredits(originalInvoice) ||
       (
         creditNoteNeedsJournalEntry(accountingMethod, originalInvoice) &&
         !invoice.journal_entry_id
@@ -2018,11 +2086,17 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // Our own render is the invoice only for a document issued here. A
   // self-billed invoice is the counterparty's document and a registration is
   // the previous system's, so neither is offered as a generated PDF.
-  const offersOwnPdf = !isSelfBilled && !registeredFromBooks
+  const offersOwnPdf = hasOwnInvoicePdf(invoice, invoice.items)
   // A draft (no committed verifikat, not sent, not self-billed) can be edited
   // in place (header + lines) via /invoices/{id}/edit. Sent/paid invoices are
   // immutable (BFL); they are corrected with a credit note instead.
   const isEditableDraft = isEditableInvoiceDraft(invoice)
+  // A draft with nothing to pay to in its currency: the send, the PDF and the
+  // e-faktura all refuse it (hasRequiredInvoicePaymentAccount), so the page
+  // says so first and the panel fixes it in place.
+  const payeeGap =
+    isEditableDraft && !!companySettings && !hasRequiredInvoicePaymentAccount(companySettings, invoice)
+  const showPayeePanel = canWrite && (payeeGap || payeeFixFor !== null)
   const isCopyable = canCopyInvoice(invoice)
   // ROT/RUT (fakturamodellen): the customer owes total minus the deduction and
   // the rest is claimed from Skatteverket. Same helper as the PDF and the
@@ -2232,6 +2306,9 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
   // Correcting the invoice's voucher (storno + rättelse) is a rare repair,
   // so it lives in the header menu rather than as a line in Detaljer.
   const showCorrectionItem = canWrite && !!invoice.journal_entry_id
+  // A new due date on a sent invoice still owed (lib/invoices/due-date-change.ts,
+  // which also refuses an open collection case and a sent Autogiro debit).
+  const dueDateEditable = canWrite && !isInvoicer && isInvoiceOwed(invoice) && !collectionCaseOnTop
   const hasMenu =
     showCorrectionItem ||
     showCollectionItem ||
@@ -2588,7 +2665,7 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
                           <Link href="/settings/billing">
                             <EnvelopeIcon className="mt-0.5 h-4 w-4" />
                             <span className="min-w-0">
-                              <span className="block">{t('resend_action')}</span>
+                              <span className="block">{t(resendFresh ? 'resend_fresh_action' : 'resend_action')}</span>
                               <span className="block text-xs leading-snug text-muted-foreground">
                                 {tShell('email_block_no_email_plan')} {t('email_plan_link')}
                               </span>
@@ -2603,9 +2680,11 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
                         >
                           <EnvelopeIcon className="mt-0.5 h-4 w-4" />
                           <span className="min-w-0">
-                            <span className="block">{t('resend_action')}</span>
+                            <span className="block">{t(resendFresh ? 'resend_fresh_action' : 'resend_action')}</span>
                             <span className="block text-xs leading-snug text-muted-foreground">
-                              {customerHasEmail ? t('resend_hint') : t('resend_no_email')}
+                              {customerHasEmail
+                                ? t(resendFresh ? 'resend_fresh_hint' : 'resend_hint')
+                                : t('resend_no_email')}
                             </span>
                           </span>
                         </DropdownMenuItem>
@@ -2850,6 +2929,23 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
           invoice is what it is. A non-momsregistrerad seller charges nothing
           and has nothing to explain. After a successful check the invoice is
           refetched so the sentence flips to what the lines still carry. */}
+      {showPayeePanel && (
+        <div id={PAYMENT_DETAILS_PANEL_ID} className="print:hidden">
+          <InvoicePaymentDetailsPanel
+            currency={invoice.currency}
+            canEditCompany={companyRole === 'owner' || companyRole === 'admin'}
+            collapsed
+            formOpen={payeeFixFor !== null}
+            onSaved={handlePaymentDetailsSaved}
+            savedAction={
+              payeeFixFor === 'preview'
+                ? { label: tPaymentDetails('preview'), onClick: () => previewPDF({ asDraft: true }) }
+                : undefined
+            }
+          />
+        </div>
+      )}
+
       {isEditableDraft && vatRegistered !== false && customer && (
         <VatTreatmentNotice
           customer={customer}
@@ -2858,8 +2954,9 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
             .map((item) => item.vat_rate ?? 0)}
           onValidated={canWrite ? () => void fetchInvoice() : undefined}
           editHref={canWrite ? `/invoices/${invoice.id}/edit` : undefined}
-          // One ochre sentence per page: a failed refresh or Peppol delivery holds it.
-          tone={peppolAttention || loadFailed ? 'muted' : 'attn'}
+          // One ochre sentence per page: a failed refresh, a Peppol delivery
+          // or missing payment details holds it.
+          tone={peppolAttention || loadFailed || showPayeePanel ? 'muted' : 'attn'}
         />
       )}
 
@@ -3207,7 +3304,13 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
                 </DefRow>
               ) : (
                 <DefRow label={t('due_date_label')}>
-                  <span className="tabular-nums">{formatDate(invoice.due_date)}</span>
+                  <InvoiceDueDate
+                    invoice={invoice}
+                    editable={dueDateEditable}
+                    showHistory={!isInvoicer && invoice.status !== 'draft'}
+                    actionClassName={ROW_ACTION_CLASS}
+                    onSaved={() => void fetchInvoice()}
+                  />
                 </DefRow>
               )}
               {/* Debited by Autogiro (frozen at issue): the invoice told the customer so. */}
@@ -3657,13 +3760,11 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
               deliveries={deliveries}
               pdfThroughInvoiceId={isInvoicer ? invoice.id : undefined}
               mailboxDispatches={mailboxView.dispatches}
-              showLegacyEmptyState={[
-                'sent',
-                'paid',
-                'partially_paid',
-                'overdue',
-                'credited',
-              ].includes(invoice.status)}
+              emptyState={deliveryHistoryEmptyState({
+                status: invoice.status,
+                created_at: invoice.created_at,
+                isCreditNote,
+              })}
             />
           )}
         </div>
@@ -4182,6 +4283,21 @@ export default function InvoiceDetailPage({ params }: { params: Promise<{ id: st
             date: resendDelivery.sent_at ? formatDate(resendDelivery.sent_at) : '',
           })}
           confirmLabel={t('resend_confirm_action')}
+          onConfirm={resendInvoice}
+        />
+      )}
+      {/* Never emailed from here: the PDF is made now, so the dialog says it
+          may differ from the one issued if anything changed since. */}
+      {resendFresh && (
+        <ConfirmDialog
+          open={showResendDialog}
+          onOpenChange={setShowResendDialog}
+          title={t('resend_fresh_confirm_title')}
+          description={t('resend_fresh_confirm_description', {
+            number: invoiceDisplayNumber(invoice as Invoice),
+            email: invoice.customer?.email ?? '',
+          })}
+          confirmLabel={t('resend_fresh_confirm_action')}
           onConfirm={resendInvoice}
         />
       )}

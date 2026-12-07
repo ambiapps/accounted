@@ -36,6 +36,10 @@ import {
   validateScopes,
   type ApiKeyScope,
 } from '@/lib/auth/api-keys'
+import { toError } from '@/lib/errors/to-error'
+import { createLogger } from '@/lib/logger'
+
+const log = createLogger('mcp-oauth/authorize')
 
 /**
  * OAuth 2.0 Authorization Endpoint.
@@ -345,6 +349,7 @@ export async function GET(request: Request) {
     // silent downgrade or widening.
     const lookup = await lookupCompanyRole(supabase, user.id, companyId)
     if (lookup.error) {
+      log.error('company role lookup failed', toError(lookup.error))
       return NextResponse.json(
         { error: 'server_error', error_description: 'Could not resolve your role in the company' },
         { status: 500 }
@@ -365,7 +370,8 @@ export async function GET(request: Request) {
       pickerCompanies = await listUserCompaniesForPicker(supabase, user.id, {
         activeCompanyId: companyId,
       })
-    } catch {
+    } catch (err) {
+      log.error('picker companies read failed', toError(err))
       return NextResponse.json(
         { error: 'server_error', error_description: 'Could not resolve your companies' },
         { status: 500 }
@@ -443,7 +449,7 @@ export async function GET(request: Request) {
   //     decision of 2026-10-03 (issue #3408, option B) took approve out of
   //     that default, so a default connection always leaves the final approval
   //     with a human. Every write is STAGED as an agent proposal that the user
-  //     approves under Att göra › Rutin. A user who wants the agent to
+  //     approves under Att göra › Att godkänna. A user who wants the agent to
   //     approve its own proposals ticks approve themselves, and only then does
   //     the page show the segregation-of-duties sentence and /token record the
   //     acknowledgement. The approve box stays unfolded in the warn box's
@@ -530,7 +536,7 @@ export async function GET(request: Request) {
   const levelLinesHtml = [
     `<li><strong>Läs:</strong> ${agentName} kan läsa och svara på frågor om bokföringen men ändrar inget.</li>`,
     ceilingHasStaging
-      ? `<li><strong>Skriv:</strong> ${agentName} förbereder bokföring som förslag som du godkänner under Att göra &rsaquo; Rutin. Enklare saker, som att ladda upp underlag, görs direkt.</li>`
+      ? `<li><strong>Skriv:</strong> ${agentName} förbereder bokföring som förslag som du godkänner under Att göra &rsaquo; Att godkänna. Enklare saker, som att ladda upp underlag, görs direkt.</li>`
       : '',
     approveOffered
       ? `<li class="warn-choice"><input type="checkbox" id="${scopeInputId('pending_operations:approve')}" name="scopes" value="pending_operations:approve" data-kind="write"><label for="${scopeInputId('pending_operations:approve')}"><strong>Godkänn:</strong> ${agentName} får godkänna sina egna förslag och då bokförs det utan din granskning.</label></li>`

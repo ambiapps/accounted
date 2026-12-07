@@ -21,6 +21,17 @@ import { defaultEntryDate } from '@/lib/webshop-orders/booking-lines'
 const EU_COUNTRY_CODES = new Set(EU_COUNTRIES.map((c) => c.code))
 
 /**
+ * The customer's country: the billing country the store sent with the
+ * billing address (WooCommerce order rows), else the order's country. A
+ * WooCommerce row synced before the billing country was stored holds it in
+ * customer_country; a Shopify row sends no billing address and keeps its
+ * destination country.
+ */
+function customerCountryOf(order: WebshopOrder): string | null {
+  return order.customer_address_country ?? order.customer_country
+}
+
+/**
  * Business orders classify by the order's billing country so downstream VAT
  * treatment (reverse charge for EU, export for non-EU) keys off the right
  * customer_type from the start (Swedish compliance review, PR #1538). A
@@ -29,7 +40,7 @@ const EU_COUNTRY_CODES = new Set(EU_COUNTRIES.map((c) => c.code))
  */
 function customerTypeFromOrder(company: string | null, order: WebshopOrder): CustomerType {
   if (!company) return 'individual'
-  const country = order.customer_country?.toUpperCase()
+  const country = customerCountryOf(order)?.toUpperCase()
   if (!country || country === 'SE') return 'swedish_business'
   return EU_COUNTRY_CODES.has(country) ? 'eu_business' : 'non_eu_business'
 }
@@ -99,6 +110,14 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
       return errorResponseFromCode(order.manually_voided ? 'WEBSHOP_ORDER_VOIDED' : 'WEBSHOP_ORDER_MANUALLY_BOOKED', log, {
         requestId,
         details: { manually_booked_at: order.manually_booked_at },
+      })
+    }
+    // Hidden (Dölj): a person said the order is never booked. Visa igen
+    // undoes it.
+    if (order.hidden_at) {
+      return errorResponseFromCode('WEBSHOP_ORDER_HIDDEN', log, {
+        requestId,
+        details: { hidden_at: order.hidden_at },
       })
     }
     // Refund rows never convert (kreditfaktura is created from the invoice).
@@ -187,6 +206,7 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
         // (Swedish compliance review, PR #1525). The dialog shows it as a
         // review hint.
         const defaultPaymentTerms = await resolveDefaultPaymentTerms(supabase, companyId, undefined)
+        const customerCountry = customerCountryOf(order)
         const { data: created, error: createError } = await supabase
           .from('customers')
           .insert({
@@ -197,8 +217,8 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
             // The billing country the type above was classified from; without
             // it the column default SE would contradict an EU or non-EU type
             // and the customer card could not be saved without a country pick.
-            country: normalizeCountryCode(order.customer_country)
-              ?? (order.customer_country ? order.customer_country.toUpperCase() : 'SE'),
+            country: normalizeCountryCode(customerCountry)
+              ?? (customerCountry ? customerCountry.toUpperCase() : 'SE'),
             contact_person: billingCompany ? billingName : null,
             email: billingEmail,
             // The billing address the store sent with the order (WooCommerce
@@ -365,6 +385,7 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
       .is('invoice_id', null)
       .is('journal_entry_id', null)
       .is('manually_booked_at', null)
+      .is('hidden_at', null)
       .select('id')
     if (linkError || !linked || linked.length === 0) {
       await supabase.from('invoice_items').delete().eq('invoice_id', invoice.id)

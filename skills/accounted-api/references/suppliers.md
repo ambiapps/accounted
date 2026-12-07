@@ -437,7 +437,7 @@ Example response `200`:
 **List bank payment orders (betalningar via banken), newest first.**
 `scope:suppliers:read · risk:low · idempotent`
 
-Returns the company's bank payment orders, newest first, cursor-paginated: status, amount, execution date, the payee as the order carries it (with its check), the reference, the bank's own status, and the supplier invoice each order pays. Filter by one status, by open (everything not yet closed) or by supplier_invoice_id. Pass next_cursor from the answer as cursor to get the next page; it is null on the last page.
+Returns the company's bank payment orders, newest first, cursor-paginated: status, amount, execution date, the payee as the order carries it (with its check), the reference, the bank's own status, and the supplier invoice each order pays. Filter by status (one status, open for everything not yet closed, or all) or by supplier_invoice_id. Pass next_cursor from the answer as cursor to get the next page; it is null on the last page.
 
 **Use when:** Following up bank payments: what is waiting for approval or signing, what the bank holds, what is paid.
 **Do not use for:** Payment files (betalfiler): GET /supplier-payment-batches. Preparing a payment: POST /payment-orders.
@@ -547,12 +547,12 @@ Creates one draft payment order per payable supplier invoice, from one of the co
 - PAYMENT_ORDERS_INELIGIBLE: no invoice in the selection is payable; details.skipped names each reason.
 - An invoice already in an open bank payment or an active betalfil is skipped (already_in_payment, in_payment_file), never paid twice.
 - use_stated_payee_for pays the account the invoice states instead of the supplier card for the listed invoices; the database then marks the order's payee changed and a person confirms it at approval.
-- Only SEK; at most 100 invoices per call; execution_date may not be in the past.
+- SEK invoices; another currency only where availability says cross_border (paid abroad from the SEK account under the bank's exchange quote, one payment per BankID); at most 100 invoices per call; execution_date may not be in the past.
 - Send supplier_invoice_ids or skattekonto, never both.
 - One open payment to Skatteverket per execution_date: an unsigned one takes the amount as an addition (skattekonto.merged_into); a signed one refuses SKATTEKONTO_PAYMENT_ALREADY_IN_PAYMENT, pick another day. VAT and AGI due the same day: source due_date. Paying one alone warns same_due_date_parts.
 - source due_date never nets: a declaration asking for nothing (a refund in ruta 49, already paid) is left out and listed in skattekonto.combined.excluded.
 - SKATTEKONTO_PAYMENT_NOTHING_DUE: the declaration asks for no payment (details.reason refund, zero, already_paid, period_not_ended; for due_date also no_declaration, nothing_payable) or nothing is due on the skattekonto; skattekonto.amount pays in anyway.
-- skattekonto.warnings not_filed: the declaration is not on record as filed; possible_duplicate: a bank payment to the skattekonto of the same amount was executed since the period. Tell the person before they sign.
+- skattekonto.warnings not_filed: the declaration is not on record as filed; possible_duplicate: a bank payment to the skattekonto of the same amount was made since the period, one warning per payment: executed or signed (pays_declaration true), or waiting for a person to approve or sign it (pays_declaration false), with its status and requested_execution_date. Tell the person before they sign: one not signed is signed or cancelled on the Betalningar page instead of paying again. When a possible_duplicate has the payment_order_id of merged_into, this amount was added to a payment that already held the same amount, so it now holds it twice: tell the person, who cancels it there unless both are meant. An addition of another amount (moms and AGI due the same day) is no duplicate.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -595,9 +595,9 @@ Response `200`:
 {
   data: {
     payment_orders: { payment_order_id: string, handle?: string, supplier_invoice_id: string | null, payment_order_batch_id: string | null, status: "draft" | "approved" | "submitted" | "awaiting_signature" | "awaiting_second_signer" | "accepted" | "executed" | "rejected" | "cancelled" | "failed", amount: number, currency: string, requested_execution_date: string, cash_account_id: string, payee: { type: "bankgiro" | "plusgiro" | "bank_account" | "iban", label: string, name: string, source: "invoice" | "supplier" | "skatteverket" | "employee", check: "unchecked" | "known" | "new" | "changed" }, reference: { type: "ocr" | "message", value: string }, end_to_end_id: string, provider_status: string | null, provider_error_code: string | null, outcome_unknown: boolean, bank_confirming: boolean, approved_at: string | null, submitted_at: string | null, signed_at: string | null, executed_at: string | null, cancelled_at: string | null, matched_at: string | null, created_at: string, updated_at: string, supplier_invoice: { supplier_invoice_number: string | null, due_date: string | null, supplier_name: string | null } | null }[],
-    skipped: { supplier_invoice_id: string, reason: "not_payable" | "nothing_remaining" | "credit_note" | "foreign_currency" | "payee_missing" | "payee_invalid" | "reference_missing" | "attest_required" | "payee_unconfirmed" | "payee_rejected" | "not_found" | "in_bank_payment" | "in_payment_file" | "already_in_payment" | "auto_debit" }[],
+    skipped: { supplier_invoice_id: string, reason: "not_payable" | "nothing_remaining" | "credit_note" | "foreign_currency" | "payee_missing" | "payee_invalid" | "reference_missing" | "attest_required" | "payee_unconfirmed" | "payee_rejected" | "not_found" | "in_bank_payment" | "in_payment_file" | "already_in_payment" | "auto_debit" | "payee_abroad_incomplete" | "abroad_over_reporting_limit" | "abroad_rate_missing" }[],
     warnings: { supplier_invoice_id: string, code: "unattested" | "ocr_invalid" | "payee_changed" | "payee_new" | "date_moved", alternative_payee?: string | null, from?: string, to?: string }[],
-    skattekonto?: { source: { kind: "vat_declaration" | "agi", tax_period: string, declared: number, due_date: string | null, filed: boolean, paid_at: string | null } | null, combined?: { due_date: string, total: number, components: { source: "vat_declaration" | "agi", period: string, amount: number }[], excluded: { source: "vat_declaration" | "agi", period: string, declared: number, reason: "refund" | "zero" | "already_paid" | "period_not_ended" }[] } | null, balance: { saldo: number, fetched_at: string | null } | null, warnings: { code: "late" | "date_moved" | "not_filed" | "possible_duplicate" | "same_due_date_parts", due?: string, from?: string, to?: string, payment_order_id?: string, executed_at?: string | null, source?: "vat_declaration" | "agi", period?: string, parts?: { source: "vat_declaration" | "agi", period: string, amount: number }[], total?: number, replaces_draft?: boolean, suggested_source?: { source: "due_date", due_date: string } }[], replaced_draft_ids: string[], merged_into?: { payment_order_id: string, status: string, amount: number, total: number } } | null,
+    skattekonto?: { source: { kind: "vat_declaration" | "agi", tax_period: string, declared: number, due_date: string | null, filed: boolean, paid_at: string | null } | null, combined?: { due_date: string, total: number, components: { source: "vat_declaration" | "agi", period: string, amount: number }[], excluded: { source: "vat_declaration" | "agi", period: string, declared: number, reason: "refund" | "zero" | "already_paid" | "period_not_ended" }[] } | null, balance: { saldo: number, fetched_at: string | null } | null, warnings: { code: "late" | "date_moved" | "not_filed" | "possible_duplicate" | "same_due_date_parts", due?: string, from?: string, to?: string, payment_order_id?: string, executed_at?: string | null, status?: string, requested_execution_date?: string, pays_declaration?: boolean, source?: "vat_declaration" | "agi", period?: string, parts?: { source: "vat_declaration" | "agi", period: string, amount: number }[], total?: number, replaces_draft?: boolean, suggested_source?: { source: "due_date", due_date: string } }[], replaced_draft_ids: string[], merged_into?: { payment_order_id: string, status: string, amount: number, total: number } } | null,
     next: { approve: string, sign_in_app: string }
   },
   meta: {
@@ -914,7 +914,7 @@ Example response `200`:
 **Whether the company can pay through its bank from Accounted, and from which accounts.**
 `scope:suppliers:read · risk:low · idempotent`
 
-Answers available (a payment provider serves this installation, the company is on a paid plan and it is not a sandbox), why not when it is false (reason: no_provider, not_in_pilot, subscription, sandbox), the provider, and the company's bank accounts with payable true or a reason (account_disabled, not_sek, iban_missing, bank_unknown, bank_not_supported: the payment provider does not pay from this bank, Svea Bank today). signer_known says whether the calling person has a BankID login on file, so signing needs no typed personnummer. IBANs are masked.
+Answers available (a payment provider serves this installation, the company is on a paid plan and it is not a sandbox), why not when it is false (reason: no_provider, not_in_pilot, subscription, sandbox), the provider, and the company's bank accounts with payable true or a reason (account_disabled, not_sek, iban_missing, bank_unknown, bank_not_supported: the payment provider does not pay from this bank, Svea Bank and Ålandsbanken today). signer_known says whether the calling person has a BankID login on file, so signing needs no typed personnummer. IBANs are masked.
 
 **Use when:** Before preparing a bank payment: pick a payable cash_account_id.
 **Do not use for:** Payment files, which need no provider (GET /supplier-payment-batches/preview).
@@ -935,7 +935,8 @@ Response `200`:
     reason: "no_provider" | "not_in_pilot" | "subscription" | "sandbox" | null,
     provider: string | null,
     accounts: { cash_account_id: string, name: string | null, ledger_account: string, iban: string | null, bank_name: string | null, payable: boolean, reason: "account_disabled" | "not_sek" | "iban_missing" | "bank_unknown" | "bank_not_supported" | null }[],
-    signer_known: boolean
+    signer_known: boolean,
+    cross_border: boolean
   },
   meta: {
     request_id: string,
@@ -967,7 +968,8 @@ Example response `200`:
         "reason": null
       }
     ],
-    "signer_known": true
+    "signer_known": true,
+    "cross_border": false
   },
   "meta": {
     "request_id": "req_…",
@@ -1561,7 +1563,7 @@ Cursor-paginated supplier-invoice list ordered by created_at DESC, id ASC (newes
 Response `200`:
 ```ts
 {
-  data: { id: string, handle?: string, supplier_id: string, supplier_name: string, arrival_number: number, supplier_invoice_number: string | null, invoice_date: string, due_date: string, status: "registered" | "approved" | "paid" | "partially_paid" | "overdue" | "disputed" | "credited" | "reversed", currency: string, subtotal: number, vat_amount: number, total: number, paid_amount: number, remaining_amount: number, is_credit_note: boolean, is_self_billed: boolean, self_billing_number: number | null, self_billing_agreement_ref: string | null, paid_at: string | null, approved_at: string | null, bank_entered_at: string | null, created_at: string, open_payment: { batch: { id: string, created_at: string } | null, payment_order: { id: string, status: "draft" | "approved" | "submitted" | "awaiting_signature" | "awaiting_second_signer" | "accepted" | "executed" | "rejected" | "cancelled" | "failed", created_at: string, provider_status: string | null, provider_error_code: string | null } | null } | null }[],
+  data: { id: string, handle?: string, supplier_id: string, supplier_name: string, arrival_number: number, supplier_invoice_number: string | null, invoice_date: string, due_date: string, status: "registered" | "approved" | "paid" | "partially_paid" | "overdue" | "disputed" | "credited" | "reversed", currency: string, subtotal: number, vat_amount: number, total: number, paid_amount: number, remaining_amount: number, is_credit_note: boolean, is_self_billed: boolean, self_billing_number: number | null, self_billing_agreement_ref: string | null, paid_at: string | null, approved_at: string | null, bank_entered_at: string | null, created_at: string, open_payment: { batch: { id: string, created_at: string } | null, payment_order: { id: string, status: "draft" | "approved" | "submitted" | "awaiting_signature" | "awaiting_second_signer" | "accepted" | "executed" | "rejected" | "cancelled" | "failed", created_at: string, requested_execution_date: string, provider_status: string | null, provider_error_code: string | null } | null } | null }[],
   meta: {
     request_id: string,
     api_version: string,
@@ -1636,12 +1638,13 @@ Creates a supplier invoice in `registered` status and posts the registration jou
 - Tjänstepension invoices (Avanza etc.): set items[].apply_slp=true on the 741x premium line and the registration JE also books särskild löneskatt (debit 7533 / credit 2514 at 24.26% of the line amount) beyond the payable: 2440 stays at the invoice total. apply_slp on a non-741x account returns 400 SI_CREATE_SLP_INVALID_ACCOUNT.
 - Underlag: upload the invoice PDF with POST /documents first and pass its id as document_id. The document is stored on the invoice and linked to the registration verifikat. A document that is missing, belongs to another company, or is already linked returns 400 SI_CREATE_INVALID_INPUT.
 - Paid privately (eget utlägg): set paid_with_private_funds=true. The invoice is registered as paid and one verifikat books the expense against the payer: the owner (2893 AB, 2018 EF; claimant_name names them) or an employee (employee_id, 2820). payment_date is the out-of-pocket date (defaults to invoice_date). inbox_item_id takes the underlag from an inbox item and is only accepted on this path. With reverse charge the verifikat also books the fiktiv moms and basis pair the registration would, and the payer is owed the net. Not combinable with periodisering.
+- Begränsat avdrag under omvänd skattskyldighet (ML 2023:200 13 kap. 29 §, e.g. blandad verksamhet): items[].reverse_charge_deduction_share (0 to 1) is the share of the line's self-assessed moms deducted on 2645/2647 (ruta 48). The output moms on 2614/2624/2634 (ruta 30-32) and the basis pair stay whole, the rest of the moms is booked as cost on the line's account, and the payable stays the net. Omitted or 1 = all of it. On an invoice without reverse charge, on a line with an amount of 0 or below, or on a line whose account reports ruta 20-24 itself (4535 and the like) it returns 400 SI_CREATE_INVALID_INPUT (details.reason reverse_charge_deduction_share_without_reverse_charge or reverse_charge_deduction_share_row). Moms the supplier charged is limited with items[].vat_amount instead.
 - Reverse charge from a supplier in another EU country books the basis pair as services (4535/4598, momsdeklaration ruta 21) unless reverse_charge_kind says "eu_goods" (4515/4598, ruta 20); the fiktiv moms on 2645/2614 is the same. reverse_charge_kind on an invoice without reverse charge, or from a supplier that is not eu_business, returns 400 SI_CREATE_INVALID_INPUT.
 - Periodisering: items[].accrual_period_start + accrual_period_end (and optionally accrual_balance_account: omitted, 2990 (2960 for 84xx) for a period wholly before the invoice month, else a 17xx förutbetald kostnad by cost account) spread the cost over the period under faktureringsmetoden. A 17xx account for a period wholly before the invoice month returns 400 VALIDATION_ERROR: those months are an upplupen kostnad. Refused under kontantmetoden and with reverse charge. A 29xx accrual_balance_account (e.g. 2990) books an upplupen kostnad: a period wholly before the invoice month (a period reaching that month returns 400 VALIDATION_ERROR: split the line), each month booked on its last day (debit cost / credit 29xx) right after the registration, which debits 29xx on the invoice date. A month that is locked, closed, on or before the company lock date or without a fiscal year refuses the whole registration with 400 SI_ACCRUED_COST_PERIOD_LOCKED (details.blocked); nothing is written.
 - A company that is not VAT-registered cannot book input VAT: a line with vat_rate or vat_amount above 0 returns 400 SI_CREATE_INVALID_INPUT, and an omitted vat_rate defaults to 0. items[].vat_amount overrides line_total × vat_rate (partial deduction, rounding on the supplier's side).
 - VAT is booked per rate the way the invoice states it: on the summed base of each rate (not rounded line by line), or the per-rate figure in vat_breakdown ([{ vat_rate: 0.25, vat_amount: 3864.11 }]) when it lies within half an öre per line of that. The figure is spread over the lines (items[].vat_amount in the response, at most one öre from each line's own rounding) so they sum to it. A figure further off, a rate the lines do not carry or leave out, or a rate with an items[].vat_amount override returns 400 VAT_BREAKDOWN_MISMATCH.
 - due_date is optional: omitted, it is invoice_date plus the supplier's default_payment_terms (30 days when unset).
-- Självfaktura (self-billing, ML 17 kap 15 §): set is_self_billed=true and omit supplier_invoice_number. The company issues the invoice in the supplier's name: the number comes from the company's own series (company_settings.self_billing_prefix, SF-001, SF-002, ...), and the document (with "Självfakturering", the agreement and the acceptance clause) is archived as the underlag; download it with GET /supplier-invoices/{id}/self-billing-pdf. The agreement is self_billing_agreement_ref, defaulting to the supplier's; none gives 400 SI_SELF_BILL_AGREEMENT_MISSING. A supplier or company card missing a name, address, the seller's VAT number or the buyer's org number gives 400 SI_SELF_BILL_PARTY_INCOMPLETE. SEK only, standard Swedish VAT only, no reverse charge, no document_id, inbox_item_id or paid_with_private_funds: 400 SI_SELF_BILL_UNSUPPORTED (details.reason).
+- Självfaktura (self-billing, ML 17 kap 15 §): set is_self_billed=true and omit supplier_invoice_number. The company issues the invoice in the supplier's name: the number comes from the company's own series (company_settings.self_billing_prefix, SF-001, SF-002, ...), and the document (with "Självfakturering", the agreement and the acceptance clause) is archived as the underlag; download it with GET /supplier-invoices/{id}/self-billing-pdf. The agreement is self_billing_agreement_ref, defaulting to the supplier's; none gives 400 SI_SELF_BILL_AGREEMENT_MISSING. A supplier or company card missing a name, address, the seller's VAT number or the buyer's org number gives 400 SI_SELF_BILL_PARTY_INCOMPLETE. SEK only, standard Swedish VAT only, no reverse charge, no document_id, inbox_item_id or paid_with_private_funds: 400 SI_SELF_BILL_UNSUPPORTED (details.reason). To have a person review it before it takes its number, save the same body as a draft with POST /supplier-invoices/self-billing-drafts and issue it later.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1674,7 +1677,7 @@ Request body:
   payment_date?: string,
   default_dimensions?: Record<string, string>,
   vat_breakdown?: { vat_rate: 0 | 0.06 | 0.12 | 0.25, vat_amount: number }[],
-  items: { description: string, amount?: number, account_number: string, vat_rate?: 0 | 0.06 | 0.12 | 0.25, vat_amount?: number, reverse_charge_rate?: number, apply_slp?: boolean, vat_code?: string, quantity?: number, unit?: string, unit_price?: number, accrual_period_start?: string | null, accrual_period_end?: string | null, accrual_balance_account?: string | null, dimensions?: Record<string, string> }[]
+  items: { description: string, amount?: number, account_number: string, vat_rate?: 0 | 0.06 | 0.12 | 0.25, vat_amount?: number, reverse_charge_rate?: number, reverse_charge_deduction_share?: number, apply_slp?: boolean, vat_code?: string, quantity?: number, unit?: string, unit_price?: number, accrual_period_start?: string | null, accrual_period_end?: string | null, accrual_balance_account?: string | null, dimensions?: Record<string, string> }[]
 }
 ```
 
@@ -1870,13 +1873,15 @@ Example response `200`:
 
 Patches a supplier invoice with the supplied fields. Only allowed on `registered` status: once approved, paid, or credited, the record is effectively immutable from the API's perspective. Idempotent (mandatory Idempotency-Key). Dry-runnable.
 
-**Use when:** You need to adjust due_date, or attach a payment reference / notes to a registered SI before approval. Use dry-run to confirm the merged state first.
+**Use when:** You need to adjust due_date, or attach a payment reference / notes to a registered SI before approval, or attach the underlag of an SI that has none (document_id, e.g. an inbox item's document). Use dry-run to confirm the merged state first.
 **Do not use for:** Editing line items (immutable: credit the SI and register a new one). Changing status (use action verbs). Approved/paid/credited SIs (returns 400 SI_NOT_DRAFT). invoice_date / supplier_invoice_number on an SI that already has a registration verifikat (returns 400 SI_EDIT_VERIFIKAT_LOCKED).
 
 **Pitfalls:**
 - Returns 400 SI_NOT_DRAFT when current status !== "registered".
 - invoice_date and supplier_invoice_number are on the posted registration verifikat (entry_date and description). Once registration_journal_entry_id is set, patching them returns 400 SI_EDIT_VERIFIKAT_LOCKED: correct the entry via a rättelse (accounted_correct_entry) or credit the SI and re-register. Resending the unchanged value is accepted.
 - Patching a field never re-posts the registration JE.
+- document_id attaches the underlag of an SI whose document_id is null (registered or moved in without its file): the document_id of an open inbox item. The inbox item leaves the inbox, and the document goes on the SI's verifikat once one is posted (at once in an open period). An SI that has a document answers 409 SI_UNDERLAG_ALREADY_ATTACHED (it is never replaced); a document on a verifikat, another SI or a bank row, a superseded version or one no open inbox item carries answers 409 SI_UNDERLAG_NOT_AVAILABLE with details.reason; an unknown id 404 SI_UNDERLAG_NOT_FOUND.
+- A new due_date does not move an open bank payment of the invoice (Betala via banken): the order keeps its requested_execution_date. When that day is not the new due date, meta.warnings carries SI_PAYMENT_DAY_NOT_MOVED with payment_order_id and requested_execution_date, on the dry run too; to pay on the new date, cancel the order (POST /payment-orders/{id}/cancel) and make a new payment. SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. The due date changes either way.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1893,7 +1898,8 @@ Request body:
   delivery_date?: string | "",
   payment_reference?: string,
   notes?: string,
-  auto_debit?: boolean
+  auto_debit?: boolean,
+  document_id?: string
 }
 ```
 
@@ -1984,13 +1990,13 @@ Example response `200`:
 **Delete an unbooked, unpaid supplier invoice (no verifikat, no payment).**
 `scope:suppliers:write · risk:medium · idempotent · dry-run`
 
-Removes a supplier invoice that never reached the books: status registered, approved or overdue, no registration verifikat, no payment, no accrual schedule and no payment-batch row. Its lines go with it. A booked invoice is never deleted: withdraw it with a credit note (POST /supplier-invoices/{id}/credit), which keeps both verifikat in the audit trail (BFL 5 kap 5 §). Idempotent. Dry-runnable.
+Removes a supplier invoice that never reached the books: status registered, approved or overdue, no registration verifikat, no payment, no accrual schedule, no year-end carry or set-off and no payment-batch row. Its lines go with it. A booked invoice is never deleted: withdraw it with a credit note (POST /supplier-invoices/{id}/credit), which keeps both verifikat in the audit trail (BFL 5 kap 5 §). Idempotent. Dry-runnable.
 
 **Use when:** A supplier invoice was registered by mistake (a duplicate, the wrong company, a quote) under defer_invoice_booking or kontantmetoden, so no verifikat exists yet.
 **Do not use for:** Booked invoices (credit them), credit notes (undo the credit on the original: POST /supplier-invoices/{id}/uncredit) or discarding an inbox item (DELETE /inbox-items/{id}).
 
 **Pitfalls:**
-- An invoice with a registration verifikat, a payment or an accrual schedule answers 400 SI_DELETE_HAS_BOOKING with details.reason (registration_journal_entry, payments, accrual_schedule).
+- An invoice with a registration verifikat, a payment, an accrual schedule, a kontantmetod year-end carry or a set-off (also after their storno) answers 400 SI_DELETE_HAS_BOOKING with details.reason (registration_journal_entry, payments, accrual_schedule, kontantmetod_carry, setoff).
 - A credit note answers 400 SI_DELETE_CREDIT_NOTE; paid, partially paid or credited invoices answer 400 SI_DELETE_INVALID_STATUS.
 - An invoice in a payment batch (even a cancelled one) answers 409 SI_DELETE_IN_PAYMENT_BATCH: the batch rows document the payment instruction.
 - An invoice that bank matching ever suggested or linked a bank transaction for answers 409 SI_DELETE_HAS_MATCH_HISTORY: the payment match log is append-only and keeps its reference.
@@ -3204,6 +3210,431 @@ Example response `200`:
 
 ---
 
+### `GET /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts`
+
+**List the self-billing drafts waiting to be issued.**
+`scope:suppliers:read · risk:low · idempotent`
+
+Returns every self-billing draft (självfaktura prepared without a number) of the company, oldest first: the supplier, the dates, the amounts the registration came to when the draft was saved, and whether an issue is running. A draft holds no number, no verifikat and no document until it is issued.
+
+**Use when:** You prepared self-billing drafts and want to see which still wait to be reviewed and issued.
+**Do not use for:** Issued self-billing invoices: they are supplier invoices with is_self_billed=true (GET /supplier-invoices).
+
+**Pitfalls:**
+- The amounts are as computed when the draft was saved. The preview document (GET /supplier-invoices/self-billing-drafts/{id}/pdf) and the issue compute them again from the stored registration.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+
+Response `200`:
+```ts
+{
+  data: {
+    drafts: { id: string, handle?: string, supplier_id: string, supplier_name: string | null, invoice_date: string, due_date: string, currency: string, subtotal: number, vat_amount: number, total: number, self_billing_agreement_ref: string, issuing: boolean, created_by: string | null, created_at: string }[]
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "drafts": [
+      {
+        "id": "5d1e…",
+        "supplier_id": "a8f1…",
+        "supplier_name": "Exempel Energi AB",
+        "invoice_date": "2026-12-04",
+        "due_date": "2027-01-03",
+        "currency": "SEK",
+        "subtotal": 1000,
+        "vat_amount": 250,
+        "total": 1250,
+        "self_billing_agreement_ref": "Flexavtal 2026",
+        "issuing": false,
+        "created_by": "9c0d…",
+        "created_at": "2026-12-04T09:12:00Z"
+      }
+    ]
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `POST /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts`
+
+**Save a självfaktura as a draft, without a number, for a person to review and issue.**
+`scope:suppliers:register · risk:low · idempotent · dry-run · reversible`
+
+Takes the body POST /supplier-invoices takes for a self-billing invoice (is_self_billed: true, no supplier_invoice_number) and saves it as a draft instead of issuing it. Every rule of the registration is checked now, so a saved draft can be issued as it stands; but no number is drawn from the self-billing series, no verifikat is posted and no document is archived until it is issued (POST /supplier-invoices/self-billing-drafts/{id}/issue). Deleting a draft leaves no gap in the series. Dry-runnable.
+
+**Use when:** A billing system prepares self-billing invoices and a person should review each one (GET .../self-billing-drafts/{id}/pdf, stamped UTKAST) before it is issued.
+**Do not use for:** Issuing a självfaktura at once (POST /supplier-invoices with is_self_billed: true) or registering a supplier's own invoice.
+
+**Pitfalls:**
+- is_self_billed must be true; any other body answers 400 VALIDATION_ERROR.
+- The registration's own refusals answer here too: SI_SELF_BILL_AGREEMENT_MISSING, SI_SELF_BILL_PARTY_INCOMPLETE, SI_SELF_BILL_UNSUPPORTED, PERIOD_LOCKED and the rest of POST /supplier-invoices.
+- A suppliers:register key may save and delete drafts; issuing one needs suppliers:write.
+- The invoice date is the draft's invoice_date: the issue keeps it, so save the draft with the date it should be issued on.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+
+Request body:
+```ts
+{
+  supplier_id: string,
+  document_id?: string,
+  supplier_invoice_number?: string,
+  is_self_billed?: boolean,
+  self_billing_agreement_ref?: string,
+  invoice_date: string,
+  due_date?: string,
+  delivery_date?: string | "",
+  currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD",
+  exchange_rate?: number,
+  vat_treatment?: "standard_25" | "reduced_12" | "reduced_6" | "reverse_charge" | "export" | "exempt",
+  reverse_charge?: boolean,
+  reverse_charge_kind?: "eu_goods" | "eu_services",
+  payment_reference?: string,
+  notes?: string,
+  ore_rounding?: boolean,
+  paid_with_private_funds?: boolean,
+  employee_id?: string | null,
+  claimant_name?: string,
+  inbox_item_id?: string | null,
+  payment_date?: string,
+  default_dimensions?: Record<string, string>,
+  vat_breakdown?: { vat_rate: 0 | 0.06 | 0.12 | 0.25, vat_amount: number }[],
+  items: { description: string, amount?: number, account_number: string, vat_rate?: 0 | 0.06 | 0.12 | 0.25, vat_amount?: number, reverse_charge_rate?: number, reverse_charge_deduction_share?: number, apply_slp?: boolean, vat_code?: string, quantity?: number, unit?: string, unit_price?: number, accrual_period_start?: string | null, accrual_period_end?: string | null, accrual_balance_account?: string | null, dimensions?: Record<string, string> }[]
+}
+```
+
+Example request:
+```json
+{
+  "supplier_id": "a8f1…",
+  "is_self_billed": true,
+  "invoice_date": "2026-12-04",
+  "items": [
+    {
+      "description": "Lokalhyra december",
+      "amount": 1000,
+      "account_number": "5010",
+      "vat_rate": 0.25
+    }
+  ]
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    id: string,
+    handle?: string,
+    supplier_id: string,
+    supplier_name: string | null,
+    invoice_date: string,
+    due_date: string,
+    currency: string,
+    subtotal: number,
+    vat_amount: number,
+    total: number,
+    self_billing_agreement_ref: string,
+    issuing: boolean,
+    created_by: string | null,
+    created_at: string
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "id": "5d1e…",
+    "supplier_id": "a8f1…",
+    "supplier_name": "Exempel Energi AB",
+    "invoice_date": "2026-12-04",
+    "due_date": "2027-01-03",
+    "currency": "SEK",
+    "subtotal": 1000,
+    "vat_amount": 250,
+    "total": 1250,
+    "self_billing_agreement_ref": "Flexavtal 2026",
+    "issuing": false,
+    "created_by": "9c0d…",
+    "created_at": "2026-12-04T09:12:00Z"
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `GET /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts/{id}`
+
+**Read one self-billing draft with the registration it holds.**
+`scope:suppliers:read · risk:low · idempotent`
+
+Returns the draft and, as `registration`, the body it was saved with: the same body POST /supplier-invoices takes for a self-billing invoice, which issuing registers.
+
+**Use when:** You need the lines or fields a draft was saved with.
+**Do not use for:** An issued self-billing invoice (GET /supplier-invoices/{id}).
+
+**Pitfalls:**
+- An issued or deleted draft answers 404 SI_SELF_BILL_DRAFT_NOT_FOUND: issuing removes the draft.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+
+Response `200`:
+```ts
+{
+  data: {
+    id: string,
+    handle?: string,
+    supplier_id: string,
+    supplier_name: string | null,
+    invoice_date: string,
+    due_date: string,
+    currency: string,
+    subtotal: number,
+    vat_amount: number,
+    total: number,
+    self_billing_agreement_ref: string,
+    issuing: boolean,
+    created_by: string | null,
+    created_at: string,
+    registration: Record<string, unknown>
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "id": "5d1e…",
+    "supplier_id": "a8f1…",
+    "supplier_name": "Exempel Energi AB",
+    "invoice_date": "2026-12-04",
+    "due_date": "2027-01-03",
+    "currency": "SEK",
+    "subtotal": 1000,
+    "vat_amount": 250,
+    "total": 1250,
+    "self_billing_agreement_ref": "Flexavtal 2026",
+    "issuing": false,
+    "created_by": "9c0d…",
+    "created_at": "2026-12-04T09:12:00Z",
+    "registration": {
+      "supplier_id": "a8f1…",
+      "is_self_billed": true,
+      "invoice_date": "2026-12-04",
+      "items": [
+        {
+          "description": "Lokalhyra december",
+          "amount": 1000,
+          "account_number": "5010",
+          "vat_rate": 0.25
+        }
+      ]
+    }
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `DELETE /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts/{id}`
+
+**Delete a self-billing draft. No number was drawn, so the series keeps no gap.**
+`scope:suppliers:register · risk:low · idempotent · dry-run`
+
+Removes a draft that has not been issued. Nothing was numbered, posted or archived for it. Idempotent. Dry-runnable.
+
+**Use when:** A draft is wrong: delete it and save a corrected one.
+**Do not use for:** An issued self-billing invoice: correct it with a credit note (POST /supplier-invoices/{id}/credit).
+
+**Pitfalls:**
+- A draft being issued right now answers 409 SI_SELF_BILL_DRAFT_BUSY.
+- An issued or already deleted draft answers 404 SI_SELF_BILL_DRAFT_NOT_FOUND.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+
+Response `200`:
+```ts
+{
+  data: { id: string, handle?: string, deleted: true },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "id": "5d1e…",
+    "deleted": true
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `POST /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts/{id}/issue`
+
+**Issue a self-billing draft: it takes its number from the series and is registered as a supplier invoice.**
+`scope:suppliers:write · risk:medium · idempotent · dry-run`
+
+Registers the draft exactly as POST /supplier-invoices registers a self-billing invoice: the number from the company's self-billing series (SF-001, SF-002, ...), the parties frozen as they are now, the registration verifikat (faktureringsmetoden) and the document archived as its underlag. The draft is then removed. Two issues of one draft never make two invoices: a second call while one runs answers 409 SI_SELF_BILL_DRAFT_BUSY, and a draft issued already answers that invoice with already_issued: true. Dry-runnable.
+
+**Use when:** A person has reviewed the draft (its preview document) and it should be issued.
+**Do not use for:** Changing a draft: delete it and save a corrected one.
+
+**Pitfalls:**
+- Needs suppliers:write: issuing draws the number and posts the verifikat.
+- Every refusal of POST /supplier-invoices applies as of now (a locked period, a supplier card missing an address or VAT number): the draft stays and can be issued once it is fixed.
+- The invoice date is the draft's invoice_date.
+- An issued self-billing invoice is never deleted; correct it with a credit note.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+
+Response `200`:
+```ts
+{
+  data: {
+    draft_id: string,
+    supplier_invoice_id: string,
+    supplier_invoice_number: string | null,
+    self_billing_number: number | null,
+    status: string,
+    document_id: string | null,
+    registration_journal_entry_id: string | null,
+    already_issued: boolean
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "draft_id": "5d1e…",
+    "supplier_invoice_id": "0e9c…",
+    "supplier_invoice_number": "SF-007",
+    "self_billing_number": 7,
+    "status": "registered",
+    "document_id": "3b4c…",
+    "registration_journal_entry_id": "7b3a…",
+    "already_issued": false
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `GET /api/v1/companies/{companyId}/supplier-invoices/self-billing-drafts/{id}/pdf`
+
+**Download the preview of a self-billing draft (stamped UTKAST).**
+`scope:suppliers:read · risk:low · idempotent`
+
+Returns the draft as application/pdf: the självfaktura as it would print if it were issued now, with the parties as they are today, stamped UTKAST and with "Tilldelas vid utfärdande" where the number from the self-billing series will go.
+
+**Use when:** A person reviews a self-billing draft before it is issued.
+**Do not use for:** The document of an issued self-billing invoice: GET /supplier-invoices/{id}/self-billing-pdf.
+
+**Pitfalls:**
+- The registration is checked as it would be on issue: a draft that could not be issued now (a locked period, a supplier card missing its address or VAT number) answers that refusal instead of a document.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+
+Response `200` (`application/pdf`).
+
+---
+
 ### `GET /api/v1/companies/{companyId}/supplier-payment-batches`
 
 **List supplier payment batches (betalfiler), newest first, with settlement progress.**
@@ -3837,6 +4268,7 @@ Request body:
   bank_account?: string,
   iban?: string,
   bic?: string,
+  bank_name?: string | null,
   clearing_number?: string,
   account_number?: string,
   default_expense_account?: string,
@@ -3887,6 +4319,7 @@ Response `200`:
     account_number: string | null,
     iban: string | null,
     bic: string | null,
+    bank_name: string | null,
     default_expense_account: string | null,
     default_payment_terms: number,
     default_currency: string,
@@ -3934,6 +4367,7 @@ Example response `200`:
     "account_number": null,
     "iban": null,
     "bic": null,
+    "bank_name": null,
     "default_expense_account": "5410",
     "default_payment_terms": 14,
     "default_currency": "SEK",
@@ -3997,6 +4431,7 @@ Response `200`:
     bank_account: string | null,
     iban: string | null,
     bic: string | null,
+    bank_name: string | null,
     clearing_number: string | null,
     account_number: string | null,
     default_expense_account: string | null,
@@ -4095,6 +4530,7 @@ Request body:
   bank_account?: string,
   iban?: string,
   bic?: string,
+  bank_name?: string | null,
   clearing_number?: string,
   account_number?: string,
   default_expense_account?: string | null,
@@ -4140,6 +4576,7 @@ Response `200`:
     account_number: string | null,
     iban: string | null,
     bic: string | null,
+    bank_name: string | null,
     default_expense_account: string | null,
     default_payment_terms: number,
     default_currency: string,
@@ -4187,6 +4624,7 @@ Example response `200`:
     "account_number": null,
     "iban": null,
     "bic": null,
+    "bank_name": null,
     "default_expense_account": "5410",
     "default_payment_terms": 14,
     "default_currency": "SEK",
@@ -4257,7 +4695,7 @@ Bulk-create endpoint mirroring /customers/bulk-create. Each supplier is validate
 Request body:
 ```ts
 {
-  suppliers: { name: string, supplier_type?: "swedish_business" | "eu_business" | "non_eu_business", email?: string, phone?: string, address_line1?: string, address_line2?: string, postal_code?: string, city?: string, country?: string, org_number?: string, vat_number?: string, bankgiro?: string, plusgiro?: string, bank_account?: string, iban?: string, bic?: string, clearing_number?: string, account_number?: string, default_expense_account?: string, default_payment_terms?: number, default_currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | null, self_billing_agreement_ref?: string, auto_debit?: boolean, default_dimensions?: Record<string, string>, notes?: string }[],
+  suppliers: { name: string, supplier_type?: "swedish_business" | "eu_business" | "non_eu_business", email?: string, phone?: string, address_line1?: string, address_line2?: string, postal_code?: string, city?: string, country?: string, org_number?: string, vat_number?: string, bankgiro?: string, plusgiro?: string, bank_account?: string, iban?: string, bic?: string, bank_name?: string | null, clearing_number?: string, account_number?: string, default_expense_account?: string, default_payment_terms?: number, default_currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | null, self_billing_agreement_ref?: string, auto_debit?: boolean, default_dimensions?: Record<string, string>, notes?: string }[],
   all_or_nothing?: boolean
 }
 ```

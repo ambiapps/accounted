@@ -40,11 +40,15 @@
  *    itself is not per-receipt: a Fortnox 401 that a real token refresh
  *    cannot outlive, or a Bokio token it no longer accepts, stops the sweep
  *    once (ProviderConnectionRefusedError) instead of failing every file left.
+ *    Nor is a write the database refuses the session in this company
+ *    (refusedByCompanyContext): the slice ends before that file instead.
  *
  * Driven from its own /import-documents route rather than the migration's
  * critical path: provider document APIs are rate-limited and a full sweep can
- * issue hundreds of download calls. Fortnox requires archive and connectfile
- * scopes; existing consents must reconnect before this import can run.
+ * issue hundreds of download calls. Fortnox's voucher and supplier-invoice
+ * files need the archive and connectfile scopes, which only the underlag
+ * reconnect asks for; without them the customer invoice copies (below) still
+ * come, and the files they hold back are reported.
  *
  * Fortnox keeps underlag in two places: on the verifikat (voucher file
  * connections) and on the supplier invoice (supplier-invoice file
@@ -129,6 +133,7 @@ import {
   fetchFortnoxSupplierInvoiceBookingVoucher,
   fetchFortnoxSupplierInvoiceFileConnections,
   type FortnoxBookingVoucher,
+  type FortnoxFileConnection,
   type FortnoxFinancialYear,
 } from '@/lib/providers/fortnox/attachments'
 import { VismaApiError, VismaClient } from '@/lib/providers/visma/client'
@@ -167,6 +172,7 @@ import { isPeriodLocked } from '@/lib/documents/underlag-import'
 import { createLogger } from '@/lib/logger'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import { recordDocumentArrival } from '@/lib/intake/arrivals'
+import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
 import { continuationCursor, type DocumentImportRunSummary } from './document-import-run'
 import {
   COPY_REFUSAL_RETRY_AFTER_MS,
@@ -323,6 +329,13 @@ export interface ImportDocumentsResult {
   /** Last handled attachment id; pass back as `cursor` to continue. Null when complete. */
   nextCursor: string | null
   /**
+   * The slice stopped at a write the database refused the session in this
+   * company (refusedByCompanyContext), typically because the active company
+   * was switched in another tab. The refused file is neither scanned nor
+   * failed, and `nextCursor` stays before it. Absent otherwise.
+   */
+  companyContextRefused?: boolean
+  /**
    * The customer invoice copies among the counts above (Fortnox), so the UI
    * can say where they went. Absent from providers without the source.
    */
@@ -379,8 +392,10 @@ export interface UnreachableAttachmentSource {
   /**
    * supplier_invoice_files: files Fortnox keeps on supplier invoices (not on
    * the verifikat). customer_invoice_files: the customer invoices' own PDFs.
+   * voucher_files: the files on the verifikat themselves; reported only when
+   * the customer invoice copies came without them.
    */
-  source: 'supplier_invoice_files' | 'customer_invoice_files'
+  source: 'supplier_invoice_files' | 'customer_invoice_files' | 'voucher_files'
   /** The scope the refused call needs. */
   scope: FortnoxDocumentScope
   /**
@@ -836,15 +851,24 @@ function fortnoxSource(
     async list() {
       let voucherAttachments: ProviderAttachment[]
       const voucherFileKeys = new Set<string>()
+      // Fortnox's refusal of the voucher files (Koppla fil), kept for the
+      // customer invoice copies below instead of thrown at once.
+      let voucherFilesRefusal: unknown = undefined
       try {
         const financialYears = await fetchFortnoxFinancialYears(client, accessToken())
-        const connections = await fetchFortnoxFileConnections(
-          client,
-          accessToken(),
-          financialYears.map((year) => year.id),
-        )
         financialYearById = new Map(financialYears.map((year) => [year.id, year]))
         cashYearIds = new Set(financialYears.filter((year) => year.accountingMethod === 'CASH').map((year) => year.id))
+        let connections: FortnoxFileConnection[] = []
+        try {
+          connections = await fetchFortnoxFileConnections(
+            client,
+            accessToken(),
+            financialYears.map((year) => year.id),
+          )
+        } catch (error) {
+          if (!isFortnoxPermissionError(error)) throw error
+          voucherFilesRefusal = error
+        }
 
         voucherAttachments = connections.map((connection): ProviderAttachment => {
           voucherFileKeys.add(fortnoxFileVoucherKey(connection.fileId, connection))
@@ -861,6 +885,32 @@ function fortnoxSource(
           throw new FortnoxDocumentScopesRequiredError(error)
         }
         throw error
+      }
+
+      if (voucherFilesRefusal !== undefined) {
+        // The customer invoice copies need only the invoice scope every
+        // connection has, so a connection without Arkiv and Koppla fil (every
+        // ordinary connect: those two are asked for only by the underlag
+        // reconnect) still brings them, and the refusal is reported for the
+        // files it holds back. The supplier-invoice files are not asked:
+        // their register is Koppla fil too and would be refused the same way.
+        // With no copy to bring, the reconnect is the only way on, as before.
+        const customerInvoiceCopies = await customerInvoiceAttachments()
+        if (customerInvoiceCopies.attachments.length === 0) {
+          throw new FortnoxDocumentScopesRequiredError(voucherFilesRefusal)
+        }
+        log.warn('fortnox refused the voucher files: the customer invoice copies come without them', {
+          providerStatus: voucherFilesRefusal instanceof FortnoxApiError ? voucherFilesRefusal.statusCode : undefined,
+          providerCode: fortnoxApiErrorCode(voucherFilesRefusal) ?? null,
+          providerMessage: fortnoxErrorMessage(voucherFilesRefusal),
+        })
+        return {
+          attachments: customerInvoiceCopies.attachments,
+          unreachable: [
+            unreachableFrom('connectfile', voucherFilesRefusal, 'voucher_files'),
+            ...customerInvoiceCopies.unreachable,
+          ],
+        }
       }
 
       const [supplierInvoiceFiles, customerInvoiceCopies] = await Promise.all([
@@ -1375,16 +1425,17 @@ export async function importProviderDocuments(
    * One customer invoice's own PDF: onto the invoice as its archived copy,
    * and onto the verifikat that booked it when exactly one can be named.
    */
-  // 'cut' when the hard stop cut this copy in flight and the slice stops
-  // before it (cutInFlight in the loop below): the next slice retries it.
+  // 'cut' when the slice stops before this copy (stopsBefore in the loop
+  // below: the hard stop cut it in flight, or the database refused the
+  // session's write in this company): the next slice retries it.
   const importCustomerInvoiceCopy = async (
     attachment: ProviderAttachment,
     copy: CustomerInvoiceCopy,
-    cutInFlight: (error: unknown) => boolean,
+    stopsBefore: (error: unknown) => boolean,
   ): Promise<'cut' | void> => {
     copyCounts.scanned++
     const cut = (error: unknown): boolean => {
-      if (!cutInFlight(error)) return false
+      if (!stopsBefore(error)) return false
       copyCounts.scanned--
       return true
     }
@@ -1605,8 +1656,26 @@ export async function importProviderDocuments(
       result.nextCursor = attachments[index - 1].id
       return true
     }
+    // The database refused the session's write in this company
+    // (refusedByCompanyContext): not this file's failure, and every file
+    // after it would be refused alike. The slice stops before it, the first
+    // of its slice too, and the route answers the page as the tab guard does.
+    const companyContextRefused = (error: unknown): boolean => {
+      if (!refusedByCompanyContext(error)) return false
+      result.scanned--
+      result.partial = true
+      result.nextCursor = index > startIndex ? attachments[index - 1].id : startCursor
+      result.companyContextRefused = true
+      log.warn('document import stopped: the database refused the session a write in this company', {
+        companyId,
+        uploadId: attachment.id,
+        reason: error instanceof Error ? error.message : 'unknown',
+      })
+      return true
+    }
+    const stopsBefore = (error: unknown): boolean => cutInFlight(error) || companyContextRefused(error)
     if (attachment.customerInvoice) {
-      if ((await importCustomerInvoiceCopy(attachment, attachment.customerInvoice, cutInFlight)) === 'cut') break
+      if ((await importCustomerInvoiceCopy(attachment, attachment.customerInvoice, stopsBefore)) === 'cut') break
       continue
     }
     const isSupplierInvoiceFile = attachment.supplierInvoiceNumber != null
@@ -1760,7 +1829,7 @@ export async function importProviderDocuments(
     try {
       await withUnauthorizedRefresh(importAttachment)
     } catch (error) {
-      if (cutInFlight(error)) break
+      if (stopsBefore(error)) break
       if (stopsTheSweep(error)) throw error
       if (provider === 'fortnox' && isFortnoxPermissionError(error)) {
         // A supplier-invoice file is an addition to the voucher files: a

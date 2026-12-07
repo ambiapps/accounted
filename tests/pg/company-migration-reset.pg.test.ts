@@ -362,6 +362,66 @@ describe('company migration reset RPCs (pg)', () => {
       count: 1,
     })
 
+    // A live spend connection (20261127161600) folds into the same blocker; an
+    // ended one and an abandoned consent attempt do not count, one still
+    // within the consent window does, and so does one a few minutes past it
+    // (a return that started inside the window may still be finishing), and
+    // an ended one whose end at Connect is still owed (it keeps its handle).
+    const stateHash = "md5(random()::text) || md5(random()::text)"
+    const cards = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, connection_handle, status)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'spend_' || repeat('h', 40), 'active')`,
+      [cards.companyId],
+    )
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, status, ended_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'disconnected', now())`,
+      [cards.companyId],
+    )
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'other-cards', 'Other', 'oauth', 'connecting', ${stateHash}, now() - interval '1 hour')`,
+      [cards.companyId],
+    )
+    expect((await preview(cards.userId, cards.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const consenting = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'connecting', ${stateHash}, now() + interval '10 minutes')`,
+      [consenting.companyId],
+    )
+    expect((await preview(consenting.userId, consenting.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const finishing = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'connecting', ${stateHash}, now() - interval '2 minutes')`,
+      [finishing.companyId],
+    )
+    expect((await preview(finishing.userId, finishing.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const owed = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, connection_handle, status, ended_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'spend_' || repeat('h', 40), 'disconnected', now())`,
+      [owed.companyId],
+    )
+    expect((await preview(owed.userId, owed.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+
     const busy = await seedCompany()
     await getPool().query(
       `INSERT INTO public.operations (company_id, user_id, operation_type, status)
@@ -414,6 +474,33 @@ describe('company migration reset RPCs (pg)', () => {
       code: 'sandbox_company',
       count: 1,
     })
+  })
+
+  it('counts a live ombud connection as an integration, and one the company disconnected not at all', async () => {
+    const ombud = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.skatteverket_company_connections
+         (company_id, environment, org_number, status, lasombud_status, moms_ombud_status)
+       VALUES ($1, 'production', '165560000000', 'verified', 'granted', 'granted')`,
+      [ombud.companyId],
+    )
+    const live = await preview(ombud.userId, ombud.companyId)
+    expect(live.eligibility?.eligible).toBe(false)
+    expect(live.eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+
+    // What the settings card's Koppla från writes (markConnectionRevoked).
+    await getPool().query(
+      `UPDATE public.skatteverket_company_connections
+          SET status = 'revoked', lasombud_status = 'unknown', moms_ombud_status = 'unknown'
+        WHERE company_id = $1`,
+      [ombud.companyId],
+    )
+    const ended = await preview(ombud.userId, ombud.companyId)
+    expect(ended.eligibility?.blockers).toEqual([])
+    expect(ended.eligibility?.eligible).toBe(true)
   })
 
   // The preview lists blockers in a fixed order and the UI renders them in

@@ -68,6 +68,92 @@ beforeEach(() => {
   ctx = { supabase: db.supabase as never, companyId: COMPANY, userId: 'user-1', log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never }
 })
 
+describe('preparePaymentOrders: a payment abroad', () => {
+  const ABROAD_CARD = {
+    ...SUPPLIER,
+    id: 'sup-2',
+    name: 'Beispiel GmbH',
+    bankgiro: null,
+    iban: 'DE89370400440532013000',
+    bic: 'COBADEFFXXX',
+    bank_name: 'Commerzbank',
+    address_line1: 'Hauptstrasse 1',
+    address_line2: null,
+    postal_code: '10115',
+    city: 'Berlin',
+    country: 'DE',
+  }
+  const eur = invoice('e', { supplier_id: 'sup-2', currency: 'EUR', remaining_amount: 130, exchange_rate: 11.3, payment_reference: 'RF18539007547034' })
+
+  it('drafts an invoice in another currency to the IBAN abroad where the pilot names the company', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', COMPANY)
+    db.setTable('suppliers', { data: [ABROAD_CARD] })
+    db.setTable('supplier_invoices', { data: [eur] })
+    db.setTable('rpc:create_payment_orders', { data: { ok: true, orders: [{ id: 'order-e', supplier_invoice_id: 'e' }] } })
+
+    const result = await preparePaymentOrders(ctx, { supplierInvoiceIds: ['e'], cashAccountId: 'acct-1', today: '2026-09-30' })
+
+    expect(result.ok).toBe(true)
+    const [args] = db.findCall('rpc:create_payment_orders', 'rpc') as [{ p_orders: Array<Record<string, unknown>> }]
+    expect(args.p_orders[0]).toMatchObject({
+      supplier_invoice_id: 'e',
+      amount: 130,
+      currency: 'EUR',
+      payee_type: 'iban',
+      payee_iban: 'DE89370400440532013000',
+      payee_bic: 'COBADEFFXXX',
+      payee_bankgiro: null,
+      payee_source: 'supplier',
+      reference_type: 'message',
+      reference: 'RF18539007547034',
+    })
+    vi.unstubAllEnvs()
+  })
+
+  it('states no total in the dry run when a payment abroad sits beside kronor ones, and the total in one currency', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', COMPANY)
+    db.setTable('suppliers', { data: [SUPPLIER, ABROAD_CARD] })
+    const dryRun = async (invoices: Array<ReturnType<typeof invoice>>) => {
+      db.setTable('supplier_invoices', { data: invoices })
+      const result = await preparePaymentOrders(ctx, {
+        supplierInvoiceIds: invoices.map((row) => row.id),
+        cashAccountId: 'acct-1',
+        today: '2026-09-30',
+        dryRun: true,
+      })
+      if (!result.ok || !result.dryRun) throw new Error(`unexpected: ${JSON.stringify(result)}`)
+      return result.preview as { lines: Array<{ supplier_invoice_id: string; amount: number; currency: string }>; total_amount: number | null; currency: string }
+    }
+
+    // 737.50 kr and 130 EUR: 867.50 is an amount in neither currency.
+    const mixed = await dryRun([invoice('a'), eur])
+    expect(mixed.lines.map((line) => [line.supplier_invoice_id, line.amount, line.currency])).toEqual([
+      ['a', 737.5, 'SEK'],
+      ['e', 130, 'EUR'],
+    ])
+    expect(mixed.total_amount).toBeNull()
+
+    expect(await dryRun([invoice('a'), invoice('b', { remaining_amount: 1200.25 })])).toMatchObject({ total_amount: 1937.75, currency: 'SEK' })
+    const second = invoice('f', { supplier_id: 'sup-2', currency: 'EUR', remaining_amount: 70.1, exchange_rate: 11.3, payment_reference: 'RF18539007547034' })
+    expect(await dryRun([eur, second])).toMatchObject({
+      total_amount: 200.1,
+      currency: 'EUR',
+    })
+    vi.unstubAllEnvs()
+  })
+
+  it('leaves it foreign_currency outside the pilot', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', '')
+    db.setTable('suppliers', { data: [ABROAD_CARD] })
+    db.setTable('supplier_invoices', { data: [eur] })
+
+    const result = await preparePaymentOrders(ctx, { supplierInvoiceIds: ['e'], cashAccountId: 'acct-1', today: '2026-09-30' })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_ORDERS_INELIGIBLE', details: { skipped: [{ supplier_invoice_id: 'e', reason: 'foreign_currency' }] } })
+    vi.unstubAllEnvs()
+  })
+})
+
 describe('preparePaymentOrders', () => {
   it('builds one draft per payable invoice with the payment-file rules and skips the rest', async () => {
     db.setTable('supplier_invoices', {

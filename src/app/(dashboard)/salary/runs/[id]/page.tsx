@@ -6,7 +6,7 @@ import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { usePathname, useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
-import { StepBar } from '@/components/ui/step-bar'
+import { StepBar, StepBarSkeleton } from '@/components/ui/step-bar'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -51,9 +51,16 @@ import { RunCalculationDetails } from '@/components/salary/run/RunCalculationDet
 import { RunJournalPreview, type PreviewData } from '@/components/salary/run/RunJournalPreview'
 import { RunFoldSection } from '@/components/salary/run/RunFoldSection'
 import { ForaReportDialog } from '@/components/salary/run/ForaReportDialog'
+import { ApprovePaydayDialog } from '@/components/salary/run/ApprovePaydayDialog'
 import { UsageLimitDialog } from '@/components/settings/UsageLimitDialog'
 import { formatRunAmount, periodLabelOf, type RunDetail } from '@/components/salary/run/types'
-import { isPaymentDateAhead, needsFuturePayoutConfirm } from '@/lib/salary/payout-date'
+import {
+  isPaymentDateAhead,
+  needsFuturePayoutConfirm,
+  needsPassedPayoutConfirm,
+  suggestedPayoutDate,
+} from '@/lib/salary/payout-date'
+import { todayIsoStockholm } from '@/lib/dates/iso'
 import { formatDate } from '@/lib/utils'
 import { useCapability } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
@@ -112,6 +119,9 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // Non-null while the "Godkänn ändå?" dialog is open: holds the missing
   // bank-detail reasons returned by the approve route (overridable block).
   const [approveOverride, setApproveOverride] = useState<string[] | null>(null)
+  // Non-null while Godkänn's payment-date question is open (the date is today
+  // or has passed): the day it was asked and the date it proposes.
+  const [paydayPrompt, setPaydayPrompt] = useState<{ today: string; suggested: string } | null>(null)
   const [preferredPaymentFormat, setPreferredPaymentFormat] = useState<'bg_lb' | 'pain001'>('pain001')
   // undefined = settings not loaded yet, null = confirmed missing. The panel
   // only warns on null, so a failed settings fetch never shows a false alarm.
@@ -937,6 +947,7 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           <Skeleton className="rounded-lg h-48" />
           <Skeleton className="rounded-lg h-64 hidden lg:block" />
         </div>
+        <StepBarSkeleton />
       </LateReveal>
     )
   }
@@ -1019,6 +1030,71 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
     handleAction('review')
   }
 
+  // Godkänn on or after the payment date: the net pay cannot leave the bank
+  // that day, and the date decides the verifikat date and the AGI month.
+  // Ask first, with the next banking day proposed (needsPassedPayoutConfirm);
+  // the person keeps the date or moves it, the date never moves by itself.
+  function handleApprove() {
+    if (!run) return
+    if (needsPassedPayoutConfirm(run.payment_date, noPayout)) {
+      const today = todayIsoStockholm()
+      setPaydayPrompt({ today, suggested: suggestedPayoutDate(today) })
+      return
+    }
+    void doApprove(false)
+  }
+
+  // Moving the date of a run in review: the date changes only in draft and
+  // skatteavdrag follows it, so the run goes back to draft, takes the date,
+  // is calculated again and returns to review, where Godkänn waits again
+  // with the new figures on screen. A step that fails stops the walk and
+  // shows the run as it then is.
+  async function moveDateBeforeApproval(date: string) {
+    setActionLoading('payday_move')
+    async function stoppedAt(res: Response): Promise<boolean> {
+      if (res.ok) return false
+      const result = await res.json().catch(() => ({}))
+      toast({
+        title: t('toast_status_failed'),
+        description: getErrorMessage(result, { context: 'salary', statusCode: res.status }),
+        variant: 'destructive',
+      })
+      return true
+    }
+    const post = (step: string) => fetch(`/api/salary/runs/${id}/${step}`, { method: 'POST' })
+    try {
+      if (await stoppedAt(await post('revert'))) return
+      const patched = await fetch(`/api/salary/runs/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payment_date: date }),
+      })
+      if (await stoppedAt(patched)) return
+      const calculated = await post('calculate')
+      if (await stoppedAt(calculated)) return
+      const payload = await calculated.json().catch(() => ({}))
+      const warnings = (payload.warnings as string[] | undefined) ?? []
+      if (await stoppedAt(await post('review'))) return
+      toast({
+        title: t('toast_payday_moved', { date: formatDate(date) }),
+        description: t('toast_payday_moved_hint'),
+      })
+      for (const warning of warnings) {
+        toast({ title: t('toast_calculation_warning'), description: warning })
+      }
+    } catch (err) {
+      toast({
+        title: t('toast_status_failed'),
+        description: err instanceof Error ? getErrorMessage(err) : t('unknown_error'),
+        variant: 'destructive',
+      })
+    } finally {
+      setPaydayPrompt(null)
+      await loadRun()
+      setActionLoading(null)
+    }
+  }
+
   // Markera som betald records that the net pay has left the bank; it posts
   // nothing, but Bokför then books the payout on the payment date. With that
   // date still ahead it is rarely true yet, so ask first (crm#1216). The
@@ -1077,11 +1153,15 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // Betala via banken is the way to pay an approved run where bank payments
   // are on and none is live yet: the header's button, the payment file folded
   // under the section as the other way. Markera som betald moves to the menu.
-  const canPayViaBank = canWrite && bankPayments.available === true && run.status === 'approved' && !noPayout
+  // A booked run may not have paid out yet either (booked before payday): the
+  // section offers it there, and the dialog asks the person to confirm the
+  // pay has not left another way.
+  const canPayViaBank =
+    canWrite && bankPayments.available === true && (run.status === 'approved' || run.status === 'booked') && !noPayout
   // Until both answers are in, the way to pay is unknown: no pay button and no
   // payment panels yet, rather than the file first and then folded away.
   const bankPaymentsKnown = bankPayments.available !== null && bankPayments.orders !== null
-  const payViaBankFirst = canPayViaBank && bankPaymentsKnown && !inBankPayment
+  const payViaBankFirst = canPayViaBank && run.status === 'approved' && bankPaymentsKnown && !inBankPayment
 
   // Skicka lönebesked: by email at once, or the channel dialog when a mailbox
   // (Kivra, Billo) can carry them.
@@ -1138,7 +1218,7 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           }
       : run.status === 'review'
         ? isCalculated
-          ? { key: 'approve', label: t('action_approve'), onClick: () => doApprove(false) }
+          ? { key: 'approve', label: t('action_approve'), onClick: handleApprove }
           : // Godkänn would be refused: offer the step that makes it possible.
             {
               key: 'calculate',
@@ -1215,7 +1295,13 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   // something to pay out (a zero-payout run generates no file rows).
   const payPanels = ['approved', 'paid', 'booked'].includes(run.status) && !noPayout && bankPaymentsKnown && (
     <>
-      <SalaryBankPaymentSection payments={bankPayments} canPay={canPayViaBank} onPay={() => setPayDialogOpen(true)}>
+      <SalaryBankPaymentSection
+        payments={bankPayments}
+        canPay={canPayViaBank}
+        // A booked run's header button is the AGI: the section carries the pay button.
+        payButton={run.status === 'booked'}
+        onPay={() => setPayDialogOpen(true)}
+      >
         {payViaBankFirst && paymentFile}
       </SalaryBankPaymentSection>
       {!payViaBankFirst && paymentFile}
@@ -1415,6 +1501,22 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {paydayPrompt && (
+        <ApprovePaydayDialog
+          open
+          run={run}
+          today={paydayPrompt.today}
+          suggestedDate={paydayPrompt.suggested}
+          moving={actionLoading === 'payday_move'}
+          onKeep={() => {
+            setPaydayPrompt(null)
+            void doApprove(false)
+          }}
+          onMove={(date) => void moveDateBeforeApproval(date)}
+          onClose={() => setPaydayPrompt(null)}
+        />
+      )}
 
       <DestructiveConfirmDialog {...dialogProps} />
 

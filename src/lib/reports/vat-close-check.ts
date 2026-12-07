@@ -15,7 +15,7 @@
  */
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { type EntryLinesQuery, fetchLinesByEntryIds } from '@/lib/bookkeeping/entry-lines'
+import { fetchLinesByEntryIds } from '@/lib/bookkeeping/entry-lines'
 import { fiscalYearLockedToCalendar, isEntityType } from '@/lib/company/entity-type'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
@@ -24,16 +24,17 @@ import { DEFAULT_SETTLEMENT_ACCOUNT, resolveCashAccountScope } from '@/lib/recon
 import { MISSING_UNDERLAG_ERRANDS } from '@/lib/composition/missing-underlag-errands'
 import type { VerifikatErrandRow } from '@/lib/reports/missing-underlag-errands'
 import { findRcBasisGaps, type RcBasisGap } from '@/lib/reports/rc-basis-gaps'
-import { computeVatDeclaration, type MomsredovisningDetection, rcInputTotalsFromDeclaration, VAT_SETTLEMENT_NET_ACCOUNTS, type VatPeriodSource, type VatSettlementShapedEntry } from '@/lib/reports/vat-declaration'
+import { computeVatDeclaration, isMomsAccount, type MomsredovisningDetection, rcInputTotalsFromDeclaration, VAT_SETTLEMENT_NET_ACCOUNTS, type VatPeriodSource, type VatSettlementShapedEntry } from '@/lib/reports/vat-declaration'
 import { revenueAccountWithoutRutaFinding, vatAccountWithoutRutaFinding, runVatDeclarationChecks, selfAssessedVatWithoutAnyInputVat, type VatCheckReviewMark, type VatDeclarationCheck, type VatDeclarationCheckStatus } from '@/lib/reports/vat-declaration-checks'
 import { listVatCheckReviews } from '@/lib/vat/check-review-store'
 import { fetchKontantmetodCutoffVatFacts } from '@/lib/vat/kontantmetod-cutoff-vat-facts'
+import { helarsmomsDecisionsNote } from '@/lib/reports/vat-skatteverket-decisions'
 import { applyVatCheckReviews, isReviewableVatCheck, type VatCheckReview, type VatCheckReviewInputs } from '@/lib/vat/check-reviews'
 import { isFilingBlocked, type RcBasisGapScan, withRcBasisGapFindings } from '@/lib/reports/vat-filing-gate'
 import { buildFiledAmounts } from '@/lib/reports/vat-manual-filing'
 import { findUnattributedEuSales, type PsWarning } from '@/lib/reports/periodisk-sammanstallning'
 import { euTradeInRutor, formatEuTradeBoxes, helarsmomsHasEuTrade } from '@/lib/reports/eu-trade'
-import { roundOre } from '@/lib/money'
+import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { formatCurrency } from '@/lib/utils'
 import { computeSettlementAccountDrift, type SettlementAccountAging, type SettlementAccountDrift } from '@/lib/reports/vat-settlement-account-drift'
 import { buildRangeDataStatus, type ReportDataStatusResult } from '@/lib/reports/data-status'
@@ -126,7 +127,8 @@ interface VatExcludedSettlementEntry {
    * `tagged`: source_type vat_settlement. `net_account_shape`: a declaration
    * account and a 2650/1650 line, not a sale or a purchase with a same-side
    * 2650/1650 line. `tax_account_shape`: only 26xx, the
-   * skattekonto 1630 and 3740. The shapes are decided in SQL
+   * skattekonto 1630 and 3740. `moms_clearing_shape`: only 26xx and 3740,
+   * output VAT cleared against input VAT. The shapes are decided in SQL
    * (get_vat_declaration_totals); see listExcludedSettlementEntries.
    */
   detected_by: MomsredovisningDetection
@@ -136,7 +138,8 @@ const EXCLUDED_SETTLEMENT_ENTRIES_CAP = 20
 
 const EXCLUDED_SETTLEMENT_ENTRIES_NOTE =
   'Dessa verifikat är klassade som momsredovisning (taggade vat_settlement, eller igenkända på formen: ' +
-  'ett momskonto mot 2650/1650, eller enbart 26xx mot skattekontot 1630) och ingår därför inte i rutorna. ' +
+  'ett momskonto mot 2650/1650, enbart 26xx mot skattekontot 1630, eller enbart 26xx där utgående moms ' +
+  'nollställs mot ingående) och ingår därför inte i rutorna. ' +
   'Skiljer sig en ruta från huvudboken är det här förklaringen finns.'
 
 /**
@@ -145,9 +148,11 @@ const EXCLUDED_SETTLEMENT_ENTRIES_NOTE =
  * what explains the gap (#2805). The RPC decides; this only labels:
  *
  *   - the shape-detected entries are the RPC's own settlement_shaped_entries.
- *     Its two shapes are disjoint on a 2650/1650 line (the net-account shape
- *     requires one, the skattekonto shape forbids one), so that line alone
- *     tells which shape matched, with no second copy of the predicate;
+ *     Its shapes are disjoint on their lines (the net-account shape requires
+ *     a 2650/1650 line and the others forbid one; the skattekonto shape
+ *     requires a line outside 26xx and 3740 and the clearing shape forbids
+ *     one), so those lines alone tell which shape matched, with no second
+ *     copy of the predicate;
  *   - the tagged entries (source_type vat_settlement) are filtered inside the
  *     RPC without being listed, so they are read here by their tag.
  *
@@ -160,7 +165,7 @@ async function listExcludedSettlementEntries(
   end: string,
   shapedEntries: VatSettlementShapedEntry[],
 ): Promise<VatExcludedSettlementEntry[]> {
-  const [tagged, netLines] = await Promise.all([
+  const [tagged, shapeLines] = await Promise.all([
     fetchAllRows<{
       id: string
       entry_date: string
@@ -179,14 +184,21 @@ async function listExcludedSettlementEntries(
         .order('id', { ascending: true })
         .range(from, to),
     ),
-    fetchLinesByEntryIds<{ id: string; journal_entry_id: string }>(
+    fetchLinesByEntryIds<{ id: string; journal_entry_id: string; account_number: string }>(
       supabase,
       shapedEntries.map((e) => e.id),
-      'id, journal_entry_id',
-      (q: EntryLinesQuery) => q.in('account_number', VAT_SETTLEMENT_NET_ACCOUNTS),
+      'id, journal_entry_id, account_number',
     ),
   ])
-  const hasNetAccountLine = new Set(netLines.map((l) => l.journal_entry_id))
+  const netAccounts = new Set(VAT_SETTLEMENT_NET_ACCOUNTS)
+  const hasNetAccountLine = new Set(
+    shapeLines.filter((l) => netAccounts.has(l.account_number)).map((l) => l.journal_entry_id),
+  )
+  const hasNonMomsLine = new Set(
+    shapeLines
+      .filter((l) => !isMomsAccount(l.account_number) && l.account_number !== ORE_ROUNDING_ACCOUNT)
+      .map((l) => l.journal_entry_id),
+  )
 
   const entries: VatExcludedSettlementEntry[] = [
     ...tagged.map((e) => ({
@@ -203,7 +215,9 @@ async function listExcludedSettlementEntries(
       source_type: e.source_type,
       detected_by: hasNetAccountLine.has(e.id)
         ? ('net_account_shape' as const)
-        : ('tax_account_shape' as const),
+        : hasNonMomsLine.has(e.id)
+          ? ('tax_account_shape' as const)
+          : ('moms_clearing_shape' as const),
     })),
   ]
   return entries.sort((a, b) =>
@@ -327,11 +341,14 @@ async function computeVatReportWithRutor(
   const warnings: string[] = []
   const totalReverseChargeOutput = ruta30 + ruta31 + ruta32
   const totalReverseChargeInput = calculatedInput2645 + calculatedInput2647
-  if (totalReverseChargeOutput > 0 && totalReverseChargeInput === 0) {
+  // Not when a purchase of the period states a deduction share: then the
+  // missing input moms is the company's own statement (rcDeductionShareStated).
+  if (totalReverseChargeOutput > 0 && totalReverseChargeInput === 0 && declaration.rcDeductionShareStated !== true) {
     warnings.push(
       'Omvänd betalningsskyldighet: utgående moms har bokförts (rutor 30/31/32) men ingen ' +
       'beräknad ingående moms (varken 2645 EU eller 2647 inhemsk). Kontrollera att den ' +
-      'motsvarande ingående bokningen finns: båda sidor krävs enligt ML 2023:200.'
+      'ingående bokningen finns: den moms du själv beräknat får dras av helt eller delvis ' +
+      'efter avdragsrätten (ML 2023:200 13 kap.).'
     )
   }
   // Class 3 balances the declaration puts in no ruta (#3387): the same
@@ -354,6 +371,11 @@ async function computeVatReportWithRutor(
       'Siffrorna gäller bara de datumen.'
     : null
   if (notDeclarationPeriod) warnings.push(notDeclarationPeriod)
+  // A helårsmoms period of a räkenskapsår Skatteverket decided in shorter
+  // periods up to a switch: where it starts and why, as the Moms page says it.
+  if (declaration.helarsmomsDecisions) {
+    warnings.push(helarsmomsDecisionsNote(declaration.helarsmomsDecisions, endDate))
+  }
 
   const report: VatReportResult = {
     period: { type: periodType, year, period, start: startDate, end: endDate },
@@ -387,7 +409,7 @@ async function computeVatReportWithRutor(
 }
 
 /** The company's moms_period, as a sentence reads it. */
-const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
+export const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
   monthly: 'per månad',
   quarterly: 'per kvartal',
   yearly: 'per helår (räkenskapsår)',
@@ -396,9 +418,10 @@ const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
 /**
  * The company's moms_period: the cadence it declares VAT in. Null when it is
  * not set or cannot be read; a period is then not called a non-declaration
- * period.
+ * period, and the agent's filing door (gnubok_vat_declaration_submit) has
+ * nothing to hold a period of another cadence against.
  */
-async function readMomsPeriod(supabase: SupabaseClient, companyId: string): Promise<MomsPeriod | null> {
+export async function readMomsPeriod(supabase: SupabaseClient, companyId: string): Promise<MomsPeriod | null> {
   const { data, error } = await supabase
     .from('company_settings')
     .select('moms_period')
@@ -1507,10 +1530,12 @@ export async function computeVatCloseCheck(
   } = await vatFilingVerdictWithReviews(supabase, companyId, declaration)
 
   // Zero deductible input VAT against self-assessed utgående moms is
-  // unambiguous: rutor 30-32 (omvänd skattskyldighet, 2614/2624/2634) and
-  // rutor 60-62 (import since 2015, 2615/2625/2635) each require the matching
-  // ingående moms on 2645/2647 (ML 2023:200); with ruta 48 at zero there is no
-  // partial-deduction story that explains it.
+  // unambiguous unless the period states a limited deduction: rutor 30-32
+  // (omvänd skattskyldighet, 2614/2624/2634) and rutor 60-62 (import since
+  // 2015, 2615/2625/2635) carry the matching ingående moms on 2645/2647 at
+  // full avdragsrätt (ML 2023:200), and with ruta 48 at zero there is no
+  // partial-deduction story, except a reverse-charge purchase of the period
+  // that states a deduction share (declaration.rcDeductionShareStated).
   //
   // The shared RC_INPUT_VAT_MISMATCH now isolates the RC share exactly (it reads
   // the declaration's 2645/2647 pair, rcInputAccountTotals) and still stays a WARNING,
@@ -1525,12 +1550,13 @@ export async function computeVatCloseCheck(
   const eps = 0.5
   const rcOutput = declarationRutor.ruta30 + declarationRutor.ruta31 + declarationRutor.ruta32
   const noInputVatAtAll = selfAssessedVatWithoutAnyInputVat(declarationRutor)
+  const rcShareStated = declaration.rcDeductionShareStated === true
 
   for (const check of declarationChecks) {
     if (check.review) continue
     const escalated =
       check.status === 'ERROR' ||
-      (check.code === 'RC_INPUT_VAT_MISMATCH' && noInputVatAtAll) ||
+      (check.code === 'RC_INPUT_VAT_MISMATCH' && noInputVatAtAll && !rcShareStated) ||
       // Kontantmetoden's year-end cut-off not booked (or not checkable):
       // filed now, the moms on invoices unpaid at balansdagen is missing from
       // this period. A WARNING to the filing gate (product decision

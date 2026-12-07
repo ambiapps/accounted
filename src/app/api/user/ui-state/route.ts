@@ -5,6 +5,13 @@ import type { UserUiState } from '@/types'
 import { SKIPPABLE_SETUP_STEPS } from '@/lib/onboarding/checklist'
 import { NAV_FAVORITES_CAP } from '@/lib/navigation/favorites'
 import { START_PAGE_IDS } from '@/lib/company/start-page'
+import { DOCUMENT_SPLIT_MAX, DOCUMENT_SPLIT_MIN } from '@/lib/documents/viewer/split'
+import { BOOKS_MOVE_STEPS } from '@/lib/onboarding-books/move-stop'
+import { MIGRATION_PROVIDER_IDS } from '@/lib/providers/catalog'
+import { toError } from '@/lib/errors/to-error'
+import { createLogger } from '@/lib/logger'
+
+const log = createLogger('user/ui-state')
 
 // Partial update: the client sends only the keys it changed. Strict schemas
 // so typos fail loudly instead of accumulating junk in the jsonb bag.
@@ -56,6 +63,23 @@ const BodySchema = z
     setup_skipped: z
       .record(z.string().uuid(), z.array(z.enum(SKIPPABLE_SETUP_STEPS)).max(SKIPPABLE_SETUP_STEPS.length))
       .optional(),
+    // Where the move of the books waits, per company: companyId -> the
+    // books act's step and the old system (lib/onboarding-books/move-stop).
+    // Merged per key like trial_expired_ack; null clears that company's.
+    books_move: z
+      .record(
+        z.string().uuid(),
+        z
+          .object({
+            step: z.enum(BOOKS_MOVE_STEPS),
+            provider: z.enum(MIGRATION_PROVIDER_IDS).nullable(),
+            // The bank was taken first from this step (lib/onboarding-books/move-stop).
+            bank_first: z.literal(true).optional(),
+          })
+          .strict()
+          .nullable(),
+      )
+      .optional(),
     // Hem's first-thing block closed, per company: companyId -> ISO
     // timestamp of the close. Merged per key like trial_expired_ack.
     first_thing_closed: z
@@ -64,6 +88,12 @@ const BodySchema = z
     // Hem's question walk gone through, per company: companyId -> ISO
     // timestamp. Merged per key like first_thing_closed.
     hem_questions_passed: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
+    // Hem's ask whether the agent may ask the company, put off by this
+    // person ("Inte nu"), per company: companyId -> ISO timestamp. Merged per
+    // key like first_thing_closed. The company's answer is not touched.
+    agent_questions_not_now: z
       .record(z.string().uuid(), z.string().datetime())
       .optional(),
     // One-time Discord invite card: when it was closed or used. Plain
@@ -96,8 +126,17 @@ const BodySchema = z
     // page a sign-in or a company switch lands on. Merged per key like
     // first_thing_closed, so choosing for one company keeps the others.
     start_page: z.record(z.string().uuid(), z.enum(START_PAGE_IDS)).optional(),
+    // The underlag's share of the width beside a booking form
+    // (lib/documents/viewer/split.ts). Plain top-level value, replaced by
+    // the spread; null goes back to the automatic layout.
+    document_split: z.number().min(DOCUMENT_SPLIT_MIN).max(DOCUMENT_SPLIT_MAX).nullable().optional(),
   })
   .strict()
+
+/** A per-company record without the companies a patch cleared (null). */
+function withoutCleared<T>(record: Record<string, T | null>): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== null)) as Record<string, T>
+}
 
 // User-scoped preference endpoint: no company context exists or is needed,
 // so requireAuth() directly (same opt-out as /api/user/locale). RLS scopes
@@ -141,11 +180,17 @@ export async function POST(request: Request) {
     ...(patch.trial_expired_ack
       ? { trial_expired_ack: { ...current.trial_expired_ack, ...patch.trial_expired_ack } }
       : {}),
+    ...(patch.books_move
+      ? { books_move: withoutCleared({ ...current.books_move, ...patch.books_move }) }
+      : {}),
     ...(patch.first_thing_closed
       ? { first_thing_closed: { ...current.first_thing_closed, ...patch.first_thing_closed } }
       : {}),
     ...(patch.hem_questions_passed
       ? { hem_questions_passed: { ...current.hem_questions_passed, ...patch.hem_questions_passed } }
+      : {}),
+    ...(patch.agent_questions_not_now
+      ? { agent_questions_not_now: { ...current.agent_questions_not_now, ...patch.agent_questions_not_now } }
       : {}),
     ...(patch.setup_skipped
       ? { setup_skipped: { ...current.setup_skipped, ...patch.setup_skipped } }
@@ -160,6 +205,7 @@ export async function POST(request: Request) {
     .upsert({ user_id: user.id, ui_state: next }, { onConflict: 'user_id' })
 
   if (upsertError) {
+    log.error('ui state save failed', toError(upsertError))
     return NextResponse.json({ error: 'Could not save UI preferences' }, { status: 500 })
   }
 

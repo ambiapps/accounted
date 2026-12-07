@@ -61,8 +61,9 @@ import type { z } from 'zod'
 import type { BulkBookSchema } from '@/lib/api/schemas'
 import type { Logger } from '@/lib/logger'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
-import type { BookingTemplateLibraryLine, Transaction } from '@/types'
-import { applyTemplate, libraryLinesForCompanySkattekonto } from '@/lib/bookkeeping/template-library'
+import type { BookingTemplateAmountMode, BookingTemplateLibraryLine, Transaction } from '@/types'
+import { applyTemplate, isPerLineTemplate, libraryLinesForCompanySkattekonto, templateLineLabel } from '@/lib/bookkeeping/template-library'
+import { chartAccountNamesLoader } from '@/lib/bookkeeping/chart-vat-treatments'
 import { bankNetAccountTest, isCashLedger } from '@/lib/bookkeeping/bank-leg'
 import { refuseImportVatWithoutBase } from '@/lib/bookkeeping/import-vat-base'
 import { isGeneratedVatAccount } from '@/lib/bookkeeping/vat-entries'
@@ -95,6 +96,7 @@ import {
   detectBookingDuplicate,
   type BookedDuplicateCandidate,
 } from '@/lib/transactions/booking-duplicate-detection'
+import { bookingTargetOf } from '@/lib/transactions/booking-target'
 import { bankLegConsumedMessage } from '@/lib/transactions/voucher-bank-leg'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
@@ -159,6 +161,7 @@ type SelectedTx = Pick<
   | 'bank_connection_id'
   | 'provider_transaction_id'
   | 'bank_file_import_id'
+  | 'balance_after'
 > & { is_ignored?: boolean | null; transaction_voucher_links?: Array<{ journal_entry_id: string }> | null }
 
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
@@ -182,7 +185,7 @@ export async function bulkBookTransactions(
   // the amounts, every branch the currencies.
   const { data: txs, error: txError } = await supabase
     .from('transactions')
-    .select('id, amount, currency, description, merchant_name, original_description, date, amount_sek, exchange_rate, cash_account_id, journal_entry_id, is_ignored, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, transaction_voucher_links(journal_entry_id)')
+    .select('id, amount, currency, description, merchant_name, original_description, date, amount_sek, exchange_rate, cash_account_id, journal_entry_id, is_ignored, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after, transaction_voucher_links(journal_entry_id)')
     .in('id', body.tx_ids)
     .eq('company_id', companyId)
 
@@ -315,13 +318,14 @@ export async function bulkBookTransactions(
   } else if (body.template_id && body.mode && body.entry_description) {
     const { data: template, error: templateError } = await supabase
       .from('booking_template_library')
-      .select('id, name, lines, is_active, is_system, company_id, team_id')
+      .select('id, name, lines, amount_mode, is_active, is_system, company_id, team_id')
       .eq('id', body.template_id)
       .single()
 
     if (templateError || !template) return { ok: false, code: 'BULK_BOOK_TEMPLATE_NOT_FOUND' }
     const tpl = template as {
       lines: BookingTemplateLibraryLine[] | null
+      amount_mode?: BookingTemplateAmountMode | null
       is_active: boolean
       is_system: boolean | null
       company_id: string | null
@@ -333,6 +337,9 @@ export async function bulkBookTransactions(
     if (!tpl.is_active) {
       return { ok: false, code: 'BULK_BOOK_TEMPLATE_NOT_FOUND', details: { reason: 'template_inactive' } }
     }
+    // A per-line template has no shares to split the rows' total by: its
+    // amounts are typed line by line, one verifikat at a time.
+    if (isPerLineTemplate(tpl)) return { ok: false, code: 'BULK_BOOK_TEMPLATE_PER_LINE' }
 
     // A system template's 1630 is the skattekonto: it books the company's
     // skattekonto account, 2012 for an enskild firma that runs it there
@@ -341,6 +348,16 @@ export async function bulkBookTransactions(
     const templateLines = tpl.is_system
       ? await libraryLinesForCompanySkattekonto(ctx.supabase, ctx.companyId, rawLines)
       : rawLines
+    // A line saved without text books its account's name from the chart
+    // (templateLineLabel). Read only when such a line exists; a failed read
+    // books those lines without text rather than refusing the booking.
+    const unlabeled = templateLines.filter((l) => !templateLineLabel(l)).map((l) => l.account)
+    let accountNames: ReadonlyMap<string, string> = new Map()
+    try {
+      accountNames = await chartAccountNamesLoader(supabase, companyId)(unlabeled)
+    } catch (err) {
+      opLog.warn('chart account names for template lines without text failed', { error: err })
+    }
     const totalAbs = roundOre(txTyped.reduce((s, t) => s + Math.abs(t.amount), 0))
     const lines: ComputedLine[] = []
     let sortOrder = 0
@@ -349,7 +366,7 @@ export async function bulkBookTransactions(
     // settlement (bank) and moms lines stay untagged (crm#1313). A tag the
     // template sets on a business line wins over the header default, per key.
     const applied = (amount: number) =>
-      applyTemplate(templateLines, amount).map((formLine, i) => ({
+      applyTemplate(templateLines, amount, (account) => accountNames.get(account)).map((formLine, i) => ({
         formLine,
         dimensions: mergeDimensionBags(
           templateLines[i]?.type === 'business' ? body.default_dimensions : undefined,
@@ -1072,7 +1089,7 @@ export type BulkBookDuplicateTx = Pick<
   'id' | 'amount' | 'currency' | 'date' | 'amount_sek' | 'exchange_rate' | 'cash_account_id'
 > &
   /** Provider identity: optional, a row without it is compared on content only. */
-  Partial<Pick<Transaction, 'external_id' | 'import_source' | 'bank_connection_id' | 'provider_transaction_id' | 'bank_file_import_id'>>
+  Partial<Pick<Transaction, 'external_id' | 'import_source' | 'bank_connection_id' | 'provider_transaction_id' | 'bank_file_import_id' | 'balance_after'>>
 
 export type BulkBookDuplicateGuardResult =
   /** verdicts: how the guard let each row through, for its decision's checks (empty on a dry-run force). */
@@ -1118,27 +1135,10 @@ export async function runBulkBookDuplicateGuard(
     excludeJournalEntryIds: opts.existingJournalEntryId ? [opts.existingJournalEntryId] : [],
   }
   const detectForTx = (tx: BulkBookDuplicateTx) =>
-    detectBookingDuplicate(
-      supabase,
-      companyId,
-      {
-        id: tx.id,
-        date: tx.date,
-        amount: tx.amount,
-        currency: tx.currency ?? null,
-        amount_sek: tx.amount_sek ?? null,
-        exchange_rate: tx.exchange_rate ?? null,
-        cash_account_id: tx.cash_account_id ?? null,
-        // Two entries of one feed the ids tell apart are never twins
-        // (crm#1271; crm#1312: a second Swish batch of the same price).
-        external_id: tx.external_id ?? null,
-        import_source: tx.import_source ?? null,
-        bank_connection_id: tx.bank_connection_id ?? null,
-        provider_transaction_id: tx.provider_transaction_id ?? null,
-        bank_file_import_id: tx.bank_file_import_id ?? null,
-      },
-      exclusions,
-    )
+    // Two entries of one feed the ids tell apart, or two rows the bank's
+    // balances after them tell apart, are never twins (crm#1271; crm#1312: a
+    // second Swish batch of the same price).
+    detectBookingDuplicate(supabase, companyId, bookingTargetOf(tx), exclusions)
   const verdicts = new Map<string, DuplicateVerdict>()
   if (!opts.force) {
     for (const txId of opts.txIds) {

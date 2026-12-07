@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type {
+  HelarsmomsDecisions,
   VatDeclaration,
   VatDeclarationRutor,
   VatPeriodType,
@@ -20,8 +21,10 @@ import {
 import { createLogger } from '@/lib/logger'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { calculatePeriodDates, fiscalPeriodForVatYear } from './period-dates'
+import { buildFiledAmounts } from './vat-manual-filing'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { isInterimBalanceAccount } from '@/lib/bookkeeping/accruals/account-suggestions'
+import { readVatDecisions, redovisningsperiodOf, yearAfterDecidedPeriods } from './vat-skatteverket-decisions'
 
 const log = createLogger('reports/vat-declaration')
 
@@ -125,10 +128,24 @@ export const RC_INPUT_VAT_ACCOUNTS = ['2645', '2647'] as const
  * year: it has no verifikat (each one belongs to a fiscal period), so the
  * figures are zero whatever the range.
  *
+ * A helårsmoms period starts later than its räkenskapsår when Skatteverket's
+ * decisions show the year was declared in shorter periods up to a switch
+ * (placeYearByDecisions below): every reader of the period, the declaration
+ * and the momsredovisning first, then gets the same months.
+ *
  * `source` names the branch that answered, so a caller that puts the range on
  * the wire can tell a resolved räkenskapsår from that calendar year.
  */
 export type VatPeriodSource = 'fiscal_period' | 'calendar' | 'calendar_fallback'
+
+/** A VAT period's dates, which branch produced them, and for helårsmoms how decisions placed them. */
+export interface ResolvedVatPeriod {
+  start: string
+  end: string
+  source: VatPeriodSource
+  /** Set when Skatteverket decided an earlier period of the räkenskapsår on its own (HelarsmomsDecisions). */
+  helarsmomsDecisions?: HelarsmomsDecisions
+}
 
 /** The refusal for a helårsmoms year no recorded räkenskapsår ends in. */
 function noFiscalYearEndsIn(
@@ -158,7 +175,7 @@ export async function resolvePeriodDates(
   year: number,
   period: number,
   fiscalPeriodId?: string
-): Promise<{ start: string; end: string; source: VatPeriodSource }> {
+): Promise<ResolvedVatPeriod> {
   if (periodType === 'yearly') {
     if (fiscalPeriodId) {
       const { data: fp } = await supabase
@@ -168,7 +185,7 @@ export async function resolvePeriodDates(
         .eq('company_id', companyId)
         .maybeSingle()
       if (fp?.period_start && fp?.period_end) {
-        return { start: fp.period_start, end: fp.period_end, source: 'fiscal_period' }
+        return placeYearByDecisions(supabase, companyId, fp)
       }
     }
     // No fiscal period given (or not one of the company's): the räkenskapsår
@@ -190,7 +207,7 @@ export async function resolvePeriodDates(
       .sort((a, b) => (a.period_end < b.period_end ? 1 : a.period_end > b.period_end ? -1 : 0))
     const fp = fiscalPeriodForVatYear(candidates, year, todayIsoStockholm()) ?? candidates[0]
     if (fp?.period_start && fp?.period_end) {
-      return { start: fp.period_start, end: fp.period_end, source: 'fiscal_period' }
+      return placeYearByDecisions(supabase, companyId, fp)
     }
     if (recorded.length > 0) throw noFiscalYearEndsIn(year, recorded)
   }
@@ -199,6 +216,51 @@ export async function resolvePeriodDates(
     // Monthly and quarterly ARE calendar periods by law; only the yearly
     // branch landing here means the company has no räkenskapsår recorded.
     source: periodType === 'yearly' ? 'calendar_fallback' : 'calendar',
+  }
+}
+
+/**
+ * A helårsmoms period over its räkenskapsår, or over the months after the
+ * last period Skatteverket decided on its own inside it.
+ *
+ * A change of redovisningsperiod to a beskattningsår applies after the end of
+ * the beskattningsår in which Skatteverket was told (SFL 26 kap. 16 §), so a
+ * company that moves from kvartalsmoms to helårsmoms declares that
+ * räkenskapsår in quarters and the period ending with it covers only the
+ * months after the last one. The books cannot tell that year from a
+ * helårsmoms year; the decisions the Skatteverket connection stored can
+ * (lib/reports/vat-skatteverket-decisions.ts). Over the whole räkenskapsår the
+ * period counted the quarters already declared a second time.
+ *
+ * The period starts after the last separately decided period only when
+ * Skatteverket's decision for the period ending with the räkenskapsår equals
+ * the books' net as filed for the months after it: that amount is what shows
+ * the decision covered those months and not the year. Otherwise, or with no
+ * such decision stored, the period stays the whole räkenskapsår and
+ * `helarsmomsDecisions` says why, for the Moms page and the agent report. A
+ * year without a separately decided period is untouched.
+ */
+async function placeYearByDecisions(
+  supabase: SupabaseClient,
+  companyId: string,
+  year: { period_start: string; period_end: string },
+): Promise<ResolvedVatPeriod> {
+  const whole: ResolvedVatPeriod = { start: year.period_start, end: year.period_end, source: 'fiscal_period' }
+  const decisions = await readVatDecisions(
+    supabase, companyId, redovisningsperiodOf(year.period_start), redovisningsperiodOf(year.period_end),
+  )
+  const placed = yearAfterDecidedPeriods(year, decisions)
+  if (!placed) return whole
+  let remainderNet: number | null = null
+  if (placed.yearEndDecidedNet !== null) {
+    const ledger = await loadVatDeclarationLedger(supabase, companyId, placed.remainderStart, year.period_end)
+    remainderNet = buildFiledAmounts(ledger.rutor).net
+  }
+  const applied = remainderNet !== null && remainderNet === placed.yearEndDecidedNet
+  return {
+    ...whole,
+    start: applied ? placed.remainderStart : year.period_start,
+    helarsmomsDecisions: { applied, fiscalYearStart: year.period_start, ...placed, remainderNet },
   }
 }
 
@@ -225,14 +287,18 @@ export function isMomsAccount(account: string): boolean {
  *   - `tagged`: source_type 'vat_settlement';
  *   - `net_account_shape`: a declaration account AND a 2650/1650 line, not
  *     a sale or a purchase with a same-side 2650/1650 line;
- *   - `tax_account_shape`: a pure 26xx / skattekonto (/ 3740) verifikat.
+ *   - `tax_account_shape`: a pure 26xx / skattekonto (/ 3740) verifikat;
+ *   - `moms_clearing_shape`: a pure 26xx (/ 3740) verifikat that clears
+ *     output VAT in debit against input VAT in credit, a momsredovisning
+ *     that nets to zero (a storno the other way round).
  * The classification itself is get_vat_declaration_totals' (migration
- * 20260920182259); no TypeScript copy decides a posted verifikat. The one
+ * 20260920182259, shapes in vat_declaration_special_entries, newest in
+ * 20261130120000); no TypeScript copy decides a posted verifikat. The one
  * restatement, momsredovisningShapeOfLines in lib/vat/voucher-vat-impact.ts, answers
  * for a voucher not posted yet (the staged create_voucher preview, crm#1447):
  * a change to the shapes in SQL changes it too.
  */
-export type MomsredovisningDetection = 'tagged' | 'net_account_shape' | 'tax_account_shape'
+export type MomsredovisningDetection = 'tagged' | 'net_account_shape' | 'tax_account_shape' | 'moms_clearing_shape'
 
 /** A momsredovisning entry detected by shape rather than source_type. */
 export interface VatSettlementShapedEntry {
@@ -303,7 +369,7 @@ interface VatTotalsRpcPayload {
  * out the rutor the moment the settlement is booked, turning the report, its
  * exports, and a later Skatteverket submission into an empty declaration
  * (#984). Intent is not recorded on manual and imported verifikat, so beyond
- * the tag it is inferred from shape. Three detection paths, all in the SQL:
+ * the tag it is inferred from shape. Four detection paths, all in the SQL:
  *
  *   - tagged: source_type 'vat_settlement' (the app's own settlement flow),
  *     filtered in the query;
@@ -327,6 +393,14 @@ interface VatTotalsRpcPayload {
  *     skattekonto, not a sale or a purchase. Purity is what keeps business
  *     verifikat in: 1630 D / 3980 K (a bidrag) and 5410 D / 2641 D / 1630 K
  *     still count.
+ *   - moms clearing shape: no 2650/1650 or skattekonto line,
+ *     nothing but 26xx and 3740, and an output VAT line in debit against an
+ *     input VAT line in credit. A period whose output VAT equals its input
+ *     VAT is settled without a 2650 amount, and the SIE import drops the zero
+ *     2650 line the source system wrote. The direction keeps business
+ *     verifikat in: reverse-charge or import VAT booked on its own (2645 D /
+ *     2614 K) charges VAT and still counts. A storno is read the other way
+ *     round, so the annulled pair stays out together.
  *
  * Opening balances (crm#1333). For a company that keeps books, VAT belongs
  * to the period in which it is booked or should have been booked under god
@@ -873,6 +947,60 @@ function isMissingTable(error: { code?: string } | null | undefined): boolean {
  * table yet (the deployment ran ahead of its migration) holds no decisions:
  * no rows, with a warning; any other failure throws.
  */
+/**
+ * Whether a reverse-charge supplier invoice of the period (dated in it, or
+ * paid in it under kontantmetoden) has a row that deducts only part of its
+ * self-assessed moms (reverse_charge_deduction_share, ML 2023:200 13 kap.
+ * 29 §). Then the output moms in rutor 30-32 is above the input moms on
+ * 2645/2647 by design, and the checks do not read that as moms forgotten
+ * (VatDeclaration.rcDeductionShareStated). Read only when rutor 30-32 exceed
+ * that input, over the period's reverse-charge invoices alone. A failed read
+ * answers false: the checks then judge the period as they did before shares
+ * existed.
+ */
+export async function fetchRcDeductionShareStated(
+  supabase: SupabaseClient,
+  companyId: string,
+  start: string,
+  end: string,
+): Promise<boolean> {
+  type Row = { id: string; supplier_invoice_items: Array<{ reverse_charge_deduction_share: number | string | null }> | null }
+  const states = (rows: Row[]) => rows.some((row) => (row.supplier_invoice_items ?? []).some((item) => item.reverse_charge_deduction_share != null))
+  try {
+    // Dated in the period (the registration), or paid in it (kontantmetoden).
+    const dated = await fetchAllRows<Row>(({ from, to }) =>
+      supabase
+        .from('supplier_invoices')
+        .select('id, supplier_invoice_items(reverse_charge_deduction_share)')
+        .eq('company_id', companyId)
+        .eq('reverse_charge', true)
+        .gte('invoice_date', start)
+        .lte('invoice_date', end)
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    if (states(dated)) return true
+    const paid = await fetchAllRows<Row>(({ from, to }) =>
+      supabase
+        .from('supplier_invoices')
+        .select('id, supplier_invoice_items(reverse_charge_deduction_share)')
+        .eq('company_id', companyId)
+        .eq('reverse_charge', true)
+        .gte('paid_at', start)
+        .lte('paid_at', `${end}T23:59:59.999Z`)
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    return states(paid)
+  } catch (err) {
+    log.warn('reverse-charge deduction share read failed; the checks judge the period without it', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return false
+  }
+}
+
 export async function fetchCustomerLossVatAdjustment(
   supabase: SupabaseClient,
   companyId: string,
@@ -1026,8 +1154,9 @@ export async function computeVatDeclaration(
   options: { fiscalPeriodId?: string } = {}
 ): Promise<ComputedVatDeclaration> {
   // For yearly VAT this resolves to the räkenskapsår bounds (when a fiscal
-  // period is supplied), not the calendar year: see resolvePeriodDates.
-  const { start, end, source: periodSource } = await resolvePeriodDates(
+  // period is supplied), not the calendar year, or to its months after the
+  // periods Skatteverket decided on their own: see resolvePeriodDates.
+  const { start, end, source: periodSource, helarsmomsDecisions } = await resolvePeriodDates(
     supabase, companyId, periodType, year, period, options.fiscalPeriodId
   )
 
@@ -1040,6 +1169,13 @@ export async function computeVatDeclaration(
   // Kundförlust: rutorna 05 to 08 follow the output VAT a write-off or a
   // recovery moved (see customerLossVatAdjustment).
   const customerLoss = await fetchCustomerLossVatAdjustment(supabase, companyId, start, end)
+  // Whether a reverse-charge purchase of the period states a deduction
+  // share: read only when the output moms in rutor 30-32 is above the input
+  // moms on 2645/2647, the one case it can explain.
+  const rcInputBalance = Object.values(rcInputTotals(totals)).reduce((sum, t) => sum + t.debit - t.credit, 0)
+  const rcDeductionShareStated = rutor.ruta30 + rutor.ruta31 + rutor.ruta32 > rcInputBalance + 0.5
+    ? await fetchRcDeductionShareStated(supabase, companyId, start, end)
+    : false
   applyCustomerLossVatAdjustment(rutor, customerLoss)
 
   // Compute per-rate base amounts from individual revenue accounts. The
@@ -1105,6 +1241,9 @@ export async function computeVatDeclaration(
     // the sharp RC_INPUT_VAT_MISMATCH comparison instead of the ruta 48
     // fallback: see VatDeclaration.rcInputAccountTotals.
     rcInputAccountTotals: rcInputTotals(totals),
+    // A stated limited deduction on a reverse-charge purchase of the period:
+    // see VatDeclaration.rcDeductionShareStated.
+    ...(rcDeductionShareStated ? { rcDeductionShareStated: true } : {}),
     // Per-momssats RC basis balances (44xx/45xx), the downgrade evidence for
     // the per-voucher gap tiering: see VatDeclaration.rcBasisByRate.
     rcBasisByRate: rcBasisTotalsByRate(totals, dynamicVatAccounts),
@@ -1114,6 +1253,9 @@ export async function computeVatDeclaration(
     // Moms accounts whose balance reaches no ruta, for VAT_ACCOUNT_WITHOUT_RUTA:
     // see VatDeclaration.vatAccountsWithoutRuta.
     vatAccountsWithoutRuta: vatAccountsWithoutRuta(totals, dynamicVatAccounts),
+    // Where Skatteverket's decisions placed a helårsmoms period, and why: see
+    // VatDeclaration.helarsmomsDecisions.
+    ...(helarsmomsDecisions ? { helarsmomsDecisions } : {}),
     invoiceCount,
     transactionCount,
     breakdown: {

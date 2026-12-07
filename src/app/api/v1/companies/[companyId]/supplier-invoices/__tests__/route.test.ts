@@ -376,6 +376,7 @@ describe('GET supplier invoices: open_payment, read as the app reads it (crm#128
             supplier_invoice_id: SI_ID,
             status: 'submitted',
             created_at: '2026-10-01T08:52:46Z',
+            requested_execution_date: '2026-10-03',
             supplier_invoice_payment_id: null,
             provider_status: 'RCVD',
             provider_error_code: null,
@@ -397,7 +398,14 @@ describe('GET supplier invoices: open_payment, read as the app reads it (crm#128
       remaining_amount: 1250,
       open_payment: {
         batch: null,
-        payment_order: { id: ORDER_ID, status: 'submitted', created_at: '2026-10-01T08:52:46Z', provider_status: 'RCVD', provider_error_code: null },
+        payment_order: {
+          id: ORDER_ID,
+          status: 'submitted',
+          created_at: '2026-10-01T08:52:46Z',
+          requested_execution_date: '2026-10-03',
+          provider_status: 'RCVD',
+          provider_error_code: null,
+        },
       },
     })
     expect(body.data[1]).toMatchObject({ id: JE_ID, open_payment: null })
@@ -2163,11 +2171,12 @@ describe('PATCH /api/v1/companies/:companyId/supplier-invoices/:id', () => {
 
   // The rules moved into lib/supplier-invoices/update-header.ts (crm#1848);
   // the four below pin what this endpoint answered before the move.
-  function patchSI(rows: unknown, body: Record<string, unknown>, query = '') {
+  function patchSI(rows: unknown, body: Record<string, unknown>, query = '', others: Record<string, TableResp> = {}) {
     const mock = supabaseFor({
       company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
       supplier_invoices: rows as TableResp | TableResp[],
       idempotency_keys: { data: null, error: null },
+      ...others,
     })
     mockServiceClient.mockReturnValue(mock.supabase)
     const response = updateSI(
@@ -2188,6 +2197,44 @@ describe('PATCH /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     expect(body.data.dry_run).toBe(true)
     expect(body.data.preview).toEqual({ ...SAMPLE_SI, due_date: '2026-07-31' })
     expect(mock.payloads('supplier_invoices', 'update')).toEqual([])
+  })
+
+  it('a new due date beside an open bank payment says its payment day in meta.warnings, dry run and write alike', async () => {
+    const ORDER_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const others = {
+      supplier_payment_batch_items: { data: [], error: null },
+      payment_orders: {
+        data: [
+          {
+            id: ORDER_ID,
+            supplier_invoice_id: SI_ID,
+            status: 'accepted',
+            created_at: '2026-06-01T09:00:00Z',
+            requested_execution_date: '2026-07-20',
+            supplier_invoice_payment_id: null,
+            provider_status: 'ACSP',
+            provider_error_code: null,
+          },
+        ],
+        error: null,
+      },
+    }
+    for (const query of ['?dry_run=true', '']) {
+      const { mock, response } = patchSI({ data: SAMPLE_SI, error: null }, { due_date: '2026-06-30' }, query, others)
+      const res = await response
+      expect(res.status).toBe(200)
+      const body = await res.json()
+      expect(body.meta.warnings).toEqual([
+        expect.objectContaining({ code: 'SI_PAYMENT_DAY_NOT_MOVED', payment_order_id: ORDER_ID, requested_execution_date: '2026-07-20' }),
+      ])
+      if (query) {
+        // The preview stays the merged record alone.
+        expect(body.data.preview).toEqual({ ...SAMPLE_SI, due_date: '2026-06-30' })
+        expect(mock.payloads('supplier_invoices', 'update')).toEqual([])
+      } else {
+        expect(mock.payloads('supplier_invoices', 'update')).toEqual([{ due_date: '2026-06-30' }])
+      }
+    }
   })
 
   it('leaves the status label alone when the due date moves into the past', async () => {
@@ -2231,6 +2278,28 @@ describe('PATCH /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     expect(emptyRes.status).toBe(400)
     expect((await emptyRes.json()).error.code).toBe('VALIDATION_ERROR')
     expect(empty.mock.payloads('supplier_invoices', 'update')).toEqual([])
+  })
+
+  it('takes document_id, and never replaces the underlag an SI has (409 SI_UNDERLAG_ALREADY_ATTACHED)', async () => {
+    const attached = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const db = supabaseFor({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      supplier_invoices: { data: { ...SAMPLE_SI, document_id: attached }, error: null },
+      idempotency_keys: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(db.supabase)
+    const res = await updateSI(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/supplier-invoices/${SI_ID}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ document_id: 'ffffffff-ffff-4fff-8fff-ffffffffffff' }),
+      }),
+      detailParams(COMPANY_ID, SI_ID),
+    )
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('SI_UNDERLAG_ALREADY_ATTACHED')
+    expect(body.error.details.document_id).toBe(attached)
+    expect(db.payloads('supplier_invoices', 'update')).toEqual([])
   })
 
   it('rejects unknown body keys (V4.5 strict schema)', async () => {

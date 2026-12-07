@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createInvoiceJournalEntry } from '@/lib/bookkeeping/invoice-entries'
 import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
+import { NON_ISSUED_INVOICE_STATUSES } from '@/lib/bookkeeping/matchable-statuses'
 import {
   ACCRUAL_RELEASE_FAILED_WARNING,
   createSchedulesForCustomerInvoice,
@@ -11,7 +12,7 @@ import { emitInvoiceSent } from '@/lib/invoices/invoice-sent-event'
 import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ensure-invoice-number'
 import type { CustomIssuanceLine } from '@/lib/invoices/issuance-custom-lines'
 import { paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
-import { paidAtIssueAccountRefusal } from '@/lib/invoices/paid-at-issue-accounts'
+import { paidAtIssueAccountRefusal, paidAtIssueOrderSeries } from '@/lib/invoices/paid-at-issue-accounts'
 import { settleInvoicePayment } from '@/lib/invoices/settle-invoice-payment'
 import { recordManualInvoiceDelivery } from '@/lib/invoices/invoice-deliveries'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
@@ -91,6 +92,42 @@ export function issuable(
  */
 export function emailRefusal(invoice: Pick<Invoice, 'document_type'>): IssueRefusal | null {
   return invoice.document_type === 'delivery_note' ? { code: 'INVOICE_SEND_DELIVERY_NOTE' } : null
+}
+
+/**
+ * Which refusal a credit note gets at a door that issues ordinary invoices
+ * (the agent's send and mark-sent): a credit note has its own issue step.
+ */
+export function creditNoteDoorRefusal(
+  invoice: Pick<Invoice, 'status' | 'credited_invoice_id'>,
+): IssueRefusal {
+  // A cancelled credit note is not a valid document: no PDF goes to anyone.
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (invoice.status !== 'draft') return { code: 'INVOICE_SEND_CREDIT_NOTE_ISSUED' }
+  return {
+    code: invoice.credited_invoice_id ? 'INVOICE_SEND_CREDIT_NOTE_DRAFT' : 'INVOICE_CREDIT_NOTE_NOT_ISSUABLE',
+  }
+}
+
+/**
+ * Which refusal the agent's email send (gnubok_send_invoice) gives this
+ * document: the code its staging and its approval (commitSendInvoice) both
+ * refuse with, so the agent hears it before a person approves, not after.
+ * That send emails and issues a draft. A credit note has its own step, a
+ * följesedel is marked sent (emailRefusal), an issued invoice is issued
+ * already, and a cancelled one is no faktura.
+ */
+export function emailSendRefusal(
+  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'total'>,
+): IssueRefusal | null {
+  if (isCreditNoteDocument(invoice)) return creditNoteDoorRefusal(invoice)
+  const notEmailed = emailRefusal(invoice)
+  if (notEmailed) return notEmailed
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (!(NON_ISSUED_INVOICE_STATUSES as readonly string[]).includes(invoice.status)) {
+    return { code: 'INVOICE_ALREADY_SENT', details: { currentStatus: invoice.status } }
+  }
+  return null
 }
 
 /**
@@ -209,6 +246,8 @@ export async function archiveIssuedInvoicePdf(args: {
     // underlag carries the same QR code as the document the customer holds
     // (and the preview): it used to archive no payment-link code at all.
     const { buffer: pdfBuffer } = await renderInvoicePdfBuffer({
+      supabase,
+      companyId,
       invoice: renderableInvoice,
       customer: invoice.customer as Customer,
       items,
@@ -506,6 +545,9 @@ async function settleAtIssue(
 
   let settled: Awaited<ReturnType<typeof settleInvoicePayment>>
   try {
+    // Made from a webshop order: the series its store books the order's
+    // payment method in, the one Bokför would use.
+    const voucherSeries = await paidAtIssueOrderSeries(supabase, companyId, invoice.id)
     settled = await settleInvoicePayment(supabase, companyId, userId, {
       invoice: { ...(invoice as Invoice), status: 'sent' },
       paymentAmountInInvoiceCurrency: remaining,
@@ -515,6 +557,7 @@ async function settleAtIssue(
       settlementAccountNumber,
       paymentSource: 'manual',
       recognizeSaleAtPayment: true,
+      ...(voucherSeries ? { voucherSeries } : {}),
     })
   } catch (err) {
     log.error('kontantfaktura: settlement at issue threw', err as Error)

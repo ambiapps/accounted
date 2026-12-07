@@ -3,6 +3,13 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 
 const switchStateMock = vi.hoisted(() => vi.fn())
+// The company runs its skattekonto in the books (the default): the choice is
+// read through its own module, tested in lib/skatteverket/__tests__.
+const inBooks = vi.hoisted(() => ({ value: true }))
+vi.mock('@/lib/company/skattekonto-in-books', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/company/skattekonto-in-books')>()),
+  readSkattekontoInBooksOrDefault: async () => inBooks.value,
+}))
 vi.mock('@/lib/bank-feed/switch-campaign', () => ({
   switchStateFor: (...args: unknown[]) => switchStateMock(...args),
 }))
@@ -142,6 +149,8 @@ describe('countFoundPairs', () => {
     expect(findCalls('open_bank_rows', 'in')).toEqual([['id', ['tx-1', 'tx-2']]])
     expect(findCalls('open_bank_rows', 'is')).toContainEqual(['document_id', null])
     expect(findCalls('invoice_inbox_items', 'is')).toContainEqual(['matched_transaction_id', null])
+    // A proposal on the amount alone (mojlig) is never shown on its bank row, so it is not counted as one.
+    expect(findCalls('invoice_inbox_items', 'in')).toContainEqual(['bank_match_evidence_level', ['exakt', 'stark', 'trolig']])
   })
 
   it('reads no bank rows when nothing was matched', async () => {
@@ -291,6 +300,17 @@ describe('countUnbookedSkattekontoRows', () => {
   it('soft-fails to 0 on query error', async () => {
     enqueue({ error: { message: 'boom' } })
     await expect(countUnbookedSkattekontoRows(supabase, COMPANY)).resolves.toBe(0)
+  })
+
+  it('counts nothing for a company that keeps its skattekonto outside the books', async () => {
+    enqueue({ count: 3 })
+    inBooks.value = false
+    try {
+      await expect(countUnbookedSkattekontoRows(supabase, COMPANY)).resolves.toBe(0)
+      expect(mockSupabase.rpc).not.toHaveBeenCalled()
+    } finally {
+      inBooks.value = true
+    }
   })
 
   it('reads no IB when there is no open row', async () => {

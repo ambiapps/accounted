@@ -15,7 +15,8 @@ import { ToastAction } from '@/components/ui/toast'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
 import { CreateDrawer } from '@/components/ui/create-drawer'
@@ -31,7 +32,7 @@ import {
   isSkattekontoLedgerAccount,
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
-import { isOpenSkattekontoRow } from '@/lib/skatteverket/skattekonto-open-rows'
+import { isOpenSkattekontoRow, skattekontoRowsInBooks } from '@/lib/skatteverket/skattekonto-open-rows'
 import { CategoryPopover } from '@/components/transactions/CategoryPopover'
 import { cashAccountKontoLabel, cashAccountLogoUrl } from '@/lib/cash-accounts/labels'
 import type { RowProposal } from '@/components/transactions/TransactionInboxCard'
@@ -118,6 +119,7 @@ import { refreshWorklistBadges } from '@/lib/hooks/use-worklist-badges'
 import { subscribeAsUser } from '@/lib/supabase/realtime-subscribe'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { ACTIVE_COMPANY_CHANGED, noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { getCountryName } from '@/lib/vat/country-codes'
 import { resolveDetachErrorMessage } from '@/components/transactions/detach-underlag'
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
@@ -143,6 +145,7 @@ function revalidateUnderlag(transactionId: string): Promise<unknown> {
 const ASSISTANT_WARM_LIMIT = 8
 const ASSISTANT_WARM_WINDOW = 30
 import { isImportedTransaction } from '@/lib/transactions/origin'
+import { HISTORY_FILTER_PARAM, historyFilterFromParam } from '@/lib/transactions/history-filter'
 import { computeJeUnderlagStatus, type JeUnderlagStatus } from '@/lib/transactions/underlag-status'
 import { getInvoiceReferencesForJournalEntries } from '@/lib/core/bookkeeping/journal-entry-references'
 import { withLivePointer } from '@/lib/transactions/is-booked'
@@ -346,6 +349,12 @@ export default function TransactionsPage() {
     [companyId],
   )
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all')
+  // A link to Alla on one chip (?view=history&filter=ignored: Att bokföra's
+  // "Visa ignorerade" after rows were marked) opens on that chip.
+  const urlHistoryFilter = searchParams.get('view') === 'history' ? historyFilterFromParam(searchParams.get(HISTORY_FILTER_PARAM)) : null
+  useEffect(() => {
+    if (urlHistoryFilter) setHistoryFilter(urlHistoryFilter)
+  }, [urlHistoryFilter])
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [isCreating, setIsCreating] = useState(false)
   const [templateSuggestions, setTemplateSuggestions] = useState<Record<string, SuggestedTemplate[]>>({})
@@ -401,6 +410,8 @@ export default function TransactionsPage() {
   // "Andra rader" hand-off: the computed proposal lines from QuickReviewDialog,
   // prefilled into TransactionBookingDialog for per-line editing.
   const [bookingDialogProposalLines, setBookingDialogProposalLines] = useState<ProposalLine[] | null>(null)
+  // The payout record handed over with a proposal's lines; read only beside them.
+  const [bookingDialogClearingRef, setBookingDialogClearingRef] = useState<{ proposer: string; ref: string } | null>(null)
   // Radtext for the business lines when the review hands its proposal over.
   const [bookingDialogLineDescription, setBookingDialogLineDescription] = useState<string | null>(null)
   // Account picked from the template picker's "Konton" search results:
@@ -1174,7 +1185,9 @@ export default function TransactionsPage() {
       }
       const json = await res.json()
       if (skvFetchSeqRef.current !== seq) return
-      const booked = (json.data?.booked ?? []) as SkattekontoTransactionWithSuggestion[]
+      // A skattekonto kept outside the books has no row here at all: its rows
+      // are the owner's, not the company's transactions (skattekontoRowsInBooks).
+      const booked = skattekontoRowsInBooks<SkattekontoTransactionWithSuggestion>(json.data)
       if (isSkattekontoLedgerAccount(json.data?.skattekonto_account)) setSkvAccount(json.data.skattekonto_account)
       setSkvOpeningDate(typeof json.data?.opening_balance_date === 'string' ? json.data.opening_balance_date : null)
       // Keep all booked SKV rows in state: inbox view filters to the open
@@ -1497,7 +1510,9 @@ export default function TransactionsPage() {
             .select('journal_entry_id')
             .in('journal_entry_id', chunk)
             .eq('company_id', companyId)
-            .eq('is_current_version', true),
+            .eq('is_current_version', true)
+            // A struck link is not the verifikat's underlag (lib/documents/strike-link.ts).
+            .is('link_struck_at', null),
           supabase
             .from('supplier_invoices')
             .select(
@@ -1996,6 +2011,8 @@ export default function TransactionsPage() {
     templateId?: string
     /** A learned counterpart rule: the server books its stored lines. */
     counterpartyTemplateId?: string
+    /** A clearing record (a payout): the server books the record's own lines. */
+    clearingRef?: { proposer: string; ref: string }
     /** The suggestion the booking started from, recorded in suggestion_log. */
     proposalId?: string
     /** false: the row's one click; true: booked from Granska bokföring. Sent as review_shown. */
@@ -2035,7 +2052,7 @@ export default function TransactionsPage() {
     // state: a silent row the duplicate guard flagged, parked for the batch's
     // single confirmation and therefore neither booked nor failed.
   }): Promise<BatchCategorizeOutcome> {
-    const { id, isBusiness, category, vatTreatment, reverseChargeKind, accountOverride, templateId, counterpartyTemplateId, proposalId, reviewShown, inBulk, onReviewRequired, inboxItemId, dimensions, vatAmount, confirmNoMatch, confirmForeignSellerVat, confirmFiledVatPeriod, force, expectedDuplicateJournalEntryId, silent, narration } = args
+    const { id, isBusiness, category, vatTreatment, reverseChargeKind, accountOverride, templateId, counterpartyTemplateId, clearingRef, proposalId, reviewShown, inBulk, onReviewRequired, inboxItemId, dimensions, vatAmount, confirmNoMatch, confirmForeignSellerVat, confirmFiledVatPeriod, force, expectedDuplicateJournalEntryId, silent, narration } = args
     try {
       setProcessingId(id)
       const response = await fetch(`/api/transactions/${id}/categorize`, {
@@ -2049,6 +2066,7 @@ export default function TransactionsPage() {
           account_override: accountOverride,
           template_id: templateId,
           ...(counterpartyTemplateId ? { counterparty_template_id: counterpartyTemplateId } : {}),
+          ...(clearingRef ? { clearing_ref: clearingRef } : {}),
           ...(proposalId ? { proposal_id: proposalId } : {}),
           ...(reviewShown !== undefined ? { review_shown: reviewShown } : {}),
           ...(inBulk ? { in_bulk: true } : {}),
@@ -2935,6 +2953,19 @@ export default function TransactionsPage() {
           }
           confirmed += (payload.data?.confirmed ?? []).length
           skipped += (payload.data?.skipped ?? []).length
+          // The server stopped part-way at a company switch in another tab:
+          // the rows it did not reach were not linked and the next chunk is
+          // not sent. The tab guard checks which company is active and
+          // raises its dialog.
+          if (payload.data?.stopped === ACTIVE_COMPANY_CHANGED) {
+            noteActiveCompanyChanged(payload.data.stopped)
+            toast({
+              title: t('review_confirm_failed'),
+              description: getErrorMessage({ error: { code: ACTIVE_COMPANY_CHANGED } }, { context: 'transaction' }),
+              variant: 'destructive',
+            })
+            return
+          }
         }
         toast({
           title: t('review_confirm_done_title', { count: confirmed }),
@@ -4337,6 +4368,7 @@ export default function TransactionsPage() {
       accountOverride: body.account_override,
       templateId: body.template_id,
       counterpartyTemplateId: body.counterparty_template_id,
+      clearingRef: body.clearing_ref,
       proposalId: body.proposal_id,
       reviewShown: extras.reviewShown,
       onReviewRequired: extras.onReviewRequired,
@@ -4409,12 +4441,17 @@ export default function TransactionsPage() {
   // from quickReview state: an in-dialog SEK-rate backfill lives only on the
   // enriched row, and the booking dialog stamps the settlement leg's FX
   // metadata from that row's exchange_rate.
-  function handleEditProposedLines(lines: ProposalLine[], transaction: TransactionWithInvoice) {
+  function handleEditProposedLines(
+    lines: ProposalLine[],
+    transaction: TransactionWithInvoice,
+    clearingRef: { proposer: string; ref: string } | null,
+  ) {
     setQuickReviewOpen(false)
     setBookingDialogTransaction(transaction)
     setBookingDialogTemplate(null)
     setBookingDialogAccount(null)
     setBookingDialogProposalLines(lines)
+    setBookingDialogClearingRef(clearingRef)
     // The review's own words for what this is: the edit view opens with the
     // business line already saying it, instead of an empty Radtext.
     setBookingDialogLineDescription(quickReview?.proposal.name_sv ?? null)
@@ -4655,17 +4692,14 @@ export default function TransactionsPage() {
       {isLoading ? (
         // Same shape as loading.tsx and the list it resolves into: borderless
         // one-line 44px rows, not a boxed card with two-line rows.
-        <LateReveal>
-          {[1, 2, 3].map((i) => (
-            <div key={i} className="flex h-11 items-center justify-between gap-4 border-b-hairline">
-              <Skeleton className="h-3.5 w-48" />
-              <div className="flex items-center gap-6">
-                <Skeleton className="h-3.5 w-20" />
-                <Skeleton className="h-3.5 w-16" />
-              </div>
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={3}
+          columns={[
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-20', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailure && transactions.length === 0 ? (
         <LoadError title={t('load_failed_title')} onRetry={() => void fetchTransactions(true, true)} />
       ) : mode === 'review' ? (
@@ -5092,6 +5126,7 @@ export default function TransactionsPage() {
           preselectedTemplate={bookingDialogTemplate}
           proposalLines={bookingDialogProposalLines}
           proposalLineDescription={bookingDialogLineDescription}
+          proposalClearingRef={bookingDialogProposalLines ? bookingDialogClearingRef : null}
           preselectedAccount={bookingDialogAccount}
           onBooked={handleTransactionBooked}
           onUnderlagChange={handleUnderlagChanged}

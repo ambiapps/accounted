@@ -11,6 +11,7 @@ import {
 } from '@/lib/invoices/recurring-schedule-service'
 import { createQueuedMockSupabase, makeCustomer, makeCompanySettings } from '@/tests/helpers'
 import { eventBus } from '@/lib/events'
+import { SMALL_BUSINESS_EXEMPTION_NOTICE_SV } from '@/lib/invoices/vat-rules'
 import { InvoiceNumberSeriesBehindError } from '@/lib/invoices/ensure-invoice-number'
 import {
   DimensionValidationError,
@@ -1730,12 +1731,15 @@ describe('executeRecurringSchedule VAT registration gate (issue #1719)', () => {
     } as unknown as Parameters<typeof executeRecurringSchedule>[1]
   }
 
-  function enqueueCreatePath(vatRegistered: boolean | null) {
+  function enqueueCreatePath(vatRegistered: boolean | null, smallBusinessExemption = false) {
     enqueue({ data: customer, error: null }) // customers select
     enqueue({
       data: vatRegistered === null ? null : { vat_registered: vatRegistered },
       error: null,
     }) // company_settings VAT gate
+    if (vatRegistered === false) {
+      enqueue({ data: { vat_small_business_exemption: smallBusinessExemption }, error: null }) // momsbefriad
+    }
     enqueue({ data: { id: 'inv-1', invoice_number: null, document_type: 'invoice' }, error: null }) // invoices insert
     enqueue({ data: null, error: null }) // invoice_items insert
     enqueue({
@@ -1769,6 +1773,30 @@ describe('executeRecurringSchedule VAT registration gate (issue #1719)', () => {
       expect(row.vat_rate).toBe(0)
       expect(row.vat_amount).toBe(0)
     }
+  })
+
+  it('stamps the 18 kap. 4 § notice when the company applies the small-business exemption', async () => {
+    enqueueCreatePath(false, true)
+
+    await executeRecurringSchedule(client, makeSchedule(), today, { suppressAutoSend: true })
+
+    expect(inserted['invoices'][0]).toMatchObject({
+      vat_amount: 0,
+      vat_treatment: 'exempt',
+      moms_ruta: null,
+      reverse_charge_text: SMALL_BUSINESS_EXEMPTION_NOTICE_SV,
+    })
+  })
+
+  it('spawns nothing when the exemption cannot be read: with auto_send it would go out without its notice', async () => {
+    enqueue({ data: customer, error: null }) // customers select
+    enqueue({ data: { vat_registered: false }, error: null }) // company_settings VAT gate
+    enqueue({ data: null, error: { code: '08006', message: 'connection failure' } }) // momsbefriad
+
+    await expect(executeRecurringSchedule(client, makeSchedule(), today, { suppressAutoSend: true })).rejects.toThrow(
+      'Small-business exemption read failed',
+    )
+    expect(inserted['invoices'] ?? []).toHaveLength(0)
   })
 
   it('keeps VAT for a registered company', async () => {
@@ -2043,6 +2071,57 @@ describe('executeRecurringSchedule article links (accounted#52)', () => {
     await executeRecurringSchedule(client, makeSchedule([{ article_id: 'art-1' }]), today)
 
     expect(insertedLines()[0]).toMatchObject({ article_id: 'art-1', vat_rate: 0, vat_amount: 0 })
+  })
+
+  // ML 6 kap. 58-59 §§: services only. A goods article's line keeps its
+  // domestic rate, a service line takes 0 % (export, ruta 40).
+  const abroadCustomer = makeCustomer({
+    id: 'cust-1',
+    customer_type: 'individual',
+    country: 'US',
+    org_number: null,
+    vat_number: null,
+    vat_number_validated: false,
+    services_supplied_abroad: true,
+  })
+
+  it('gives a goods article line its rate and a service line 0 % for a customer whose services are supplied abroad', async () => {
+    enqueue({ data: abroadCustomer, error: null })
+    enqueue({
+      data: [
+        // 12 %, not the 25 % fallback: the goods article's own rate is adopted.
+        { id: 'art-goods', article_number: null, revenue_account: null, vat_rate: 12, type: 'vara' },
+        { id: 'art-service', article_number: null, revenue_account: null, vat_rate: 25, type: 'tjanst' },
+      ],
+      error: null,
+    })
+    enqueueTail(abroadCustomer)
+
+    await executeRecurringSchedule(
+      client,
+      makeSchedule([{ article_id: 'art-goods' }, { article_id: 'art-service' }, { description: 'Rådgivning' }]),
+      today,
+    )
+
+    expect(insertedLines().map((line) => line.vat_rate)).toEqual([12, 0, 0])
+    const header = findCalls('invoices', 'insert')[0][0] as Record<string, unknown>
+    expect(header).toMatchObject({ vat_treatment: 'export', moms_ruta: '40' })
+    expect(String(header.reverse_charge_text)).toContain('ML 6 kap. 58-59 §§')
+  })
+
+  it('heads a goods-only run as a Swedish sale, without the 58-59 §§ notice', async () => {
+    enqueue({ data: abroadCustomer, error: null })
+    enqueue({ data: [{ id: 'art-goods', article_number: null, revenue_account: null, vat_rate: 6, type: 'vara' }], error: null })
+    enqueueTail(abroadCustomer)
+
+    await executeRecurringSchedule(client, makeSchedule([{ article_id: 'art-goods' }]), today)
+
+    expect(insertedLines()[0]).toMatchObject({ vat_rate: 6, vat_amount: 60 })
+    expect(findCalls('invoices', 'insert')[0][0]).toMatchObject({
+      vat_treatment: 'standard_25',
+      moms_ruta: '05',
+      reverse_charge_text: null,
+    })
   })
 
   it('books by VAT treatment when the article account is inactive, or balance-sheet on a VAT line', async () => {
