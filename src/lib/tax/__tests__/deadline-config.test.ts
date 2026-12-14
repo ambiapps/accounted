@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { TAX_DEADLINE_CONFIGS, getAgiPaymentDueDate } from '../deadline-config'
-import type { CompanySettingsForDeadlines } from '../deadline-config'
+import { TAX_DEADLINE_CONFIGS, getAgiPaymentDueDate, getApplicableDeadlineConfigs, getKontrolluppgifterLastDay, groupedBeskattningsarEndMonth } from '../deadline-config'
+import type { CompanySettingsForDeadlines, DeadlineInstance } from '../deadline-config'
+import { adjustDeadlineToNextBankingDay } from '../swedish-holidays'
+import { formatDateISO } from '@/lib/calendar/utils'
+import { ENTITY_TYPES } from '@/lib/company/entity-type'
 
 function getConfig(type: string) {
   return TAX_DEADLINE_CONFIGS.find((c) => c.type === type)!
@@ -327,6 +330,22 @@ describe('kontrolluppgifter: 31 January (SFL 24 kap. 1 §)', () => {
   })
 })
 
+describe('getKontrolluppgifterLastDay: the kontrolluppgifter row date on a banking day (lag 1930:173 2 §)', () => {
+  it('moves a Saturday or Sunday to the Monday and keeps a weekday', () => {
+    expect(getKontrolluppgifterLastDay(2026)).toBe('2027-02-01') // Sunday 31 January 2027
+    expect(getKontrolluppgifterLastDay(2025)).toBe('2026-02-02') // Saturday 31 January 2026
+    expect(getKontrolluppgifterLastDay(2023)).toBe('2024-01-31') // Wednesday
+  })
+
+  it('is the day the generator moves the kontrolluppgifter row to', () => {
+    for (const incomeYear of [2023, 2024, 2025, 2026, 2027, 2028]) {
+      const [row] = getConfig('kontrolluppgifter').generateDates(incomeYear + 1, makeSettings({ kontrolluppgifter_enabled: true }))
+      const moved = adjustDeadlineToNextBankingDay(new Date(row.year, row.month, row.day))
+      expect(getKontrolluppgifterLastDay(incomeYear), `${incomeYear}`).toBe(formatDateISO(moved))
+    }
+  })
+})
+
 describe('rot_rut_begaran: 31 January after the payment year (Lag 2009:194 8 §)', () => {
   const config = getConfig('rot_rut_begaran')
 
@@ -397,6 +416,10 @@ describe('long-tail opt-in deadlines', () => {
     ])
   })
 
+  it('OSS: the reminder says the VAT is paid in euro by the same day (ML 22 kap. 44 §)', () => {
+    expect(getConfig('oss_quarterly').description).toMatch(/betalning av momsen i euro senast samma dag/)
+  })
+
   it('IOSS: opt-in alone controls the deadline (Art. 369s does not require Swedish VAT registration)', () => {
     const config = getConfig('ioss_monthly')
     expect(config.condition(makeSettings({ ioss_enabled: true, vat_registered: false }))).toBe(true)
@@ -421,16 +444,42 @@ describe('long-tail opt-in deadlines', () => {
     expect(dates[0]).toMatchObject({ day: 14, month: 1, year: 2030, period: '2030-01' })
   })
 
-  it('punktskatt: ordinary skattedeklaration schedule (12th, 17th in Jan/Aug)', () => {
+  it('punktskatt, VAT-registered at or below 40 MSEK: the 12th of the second month, 17th in Jan/Aug (SFL 26 kap. 26 §)', () => {
+    const config = getConfig('punktskatt_monthly')
+    const dates = config.generateDates(2026, makeSettings({ punktskatt_enabled: true, vat_registered: true }))
+    expect(dates).toHaveLength(12)
+    // The 26 § column "Punktskattedeklaration för redovisningsperioden":
+    // "januari ... 12 mars", "juni ... 17 augusti", "november ... 17 januari",
+    // "december ... 12 februari".
+    expect(dates[0]).toMatchObject({ day: 12, month: 2, year: 2026, period: '2026-01' })
+    expect(dates[5]).toMatchObject({ day: 17, month: 7, year: 2026, period: '2026-06' })
+    expect(dates[10]).toMatchObject({ day: 17, month: 0, year: 2027, period: '2026-11' })
+    expect(dates[11]).toMatchObject({ day: 12, month: 1, year: 2027, period: '2026-12' })
+    // The same column a monthly momsdeklaration follows (26 kap. 27 §).
+    expect(dates).toEqual(getConfig('moms_monthly').generateDates(2026, makeSettings({ moms_period: 'monthly' })))
+  })
+
+  it('punktskatt, VAT-registered above 40 MSEK: the 26th of the following month (SFL 26 kap. 30 §)', () => {
+    const config = getConfig('punktskatt_monthly')
+    const dates = config.generateDates(2026, makeSettings({
+      punktskatt_enabled: true,
+      vat_registered: true,
+      vat_taxable_base_over_40m: true,
+    }))
+    expect(dates[0]).toMatchObject({ day: 26, month: 1, year: 2026, period: '2026-01' })
+    expect(dates[11]).toMatchObject({ day: 26, month: 0, year: 2027, period: '2026-12' })
+  })
+
+  it('punktskatt without VAT: the 12th of the following month, 17th in Jan/Aug (SFL 26 kap. 32 §)', () => {
     const config = getConfig('punktskatt_monthly')
     expect(config.condition(makeSettings({ punktskatt_enabled: true, vat_registered: false }))).toBe(true)
-    const dates = config.generateDates(2030, makeSettings({ punktskatt_enabled: true }))
+    const dates = config.generateDates(2030, makeSettings({ punktskatt_enabled: true, vat_registered: false }))
     expect(dates[0]).toMatchObject({ day: 12, month: 1, year: 2030, period: '2030-01' })
     expect(dates[6]).toMatchObject({ day: 17, month: 7, year: 2030, period: '2030-07' })
     expect(dates[11]).toMatchObject({ day: 17, month: 0, year: 2031, period: '2030-12' })
   })
 
-  it('fyllnadsinbetalning: 12th of 2nd month over 30k, 3rd of 5th month for the rest (SFL 62:8, 65 kap.)', () => {
+  it('fyllnadsinbetalning: 12th of 2nd month over 30k, 3rd of 5th month for the rest (SFL 65 kap. 4 och 6 §§)', () => {
     const config = getConfig('fyllnadsinbetalning')
     // Calendar FY 2030: 12 Feb 2031 and 3 May 2031.
     const dates = config.generateDates(2031, makeSettings({ fyllnadsinbetalning_enabled: true }))
@@ -449,6 +498,81 @@ describe('long-tail opt-in deadlines', () => {
     expect(broken.map(({ day, month, year }) => ({ day, month, year }))).toEqual([
       { day: 12, month: 7, year: 2030 },
       { day: 3, month: 10, year: 2030 },
+    ])
+  })
+})
+
+describe('fyllnadsinbetalning for a broken räkenskapsår: the grouped beskattningsår (SFL 3 kap. 5 §)', () => {
+  const config = getConfig('fyllnadsinbetalning')
+
+  /** The dates one räkenskapsår gets, moved to a banking day as the generator does. */
+  function datesFor(endMonth: number, endYear: number, entity: CompanySettingsForDeadlines['entity_type'] = 'aktiebolag') {
+    const settings = makeSettings({
+      entity_type: entity,
+      fyllnadsinbetalning_enabled: true,
+      fiscal_year_start_month: endMonth === 12 ? 1 : endMonth + 1,
+    })
+    const label = endMonth === 12 ? `${endYear}` : `${endYear - 1}/${endYear}`
+    return [endYear, endYear + 1]
+      .flatMap((year) => config.generateDates(year, settings))
+      .filter((instance: DeadlineInstance) => instance.period.startsWith(`${label}-`))
+      .map((instance) => ({
+        period: instance.period,
+        due: formatDateISO(adjustDeadlineToNextBankingDay(new Date(instance.year, instance.month, instance.day))),
+      }))
+  }
+
+  it('matches Skatteverket\'s published table for every räkenskapsår ending outside April, June, August and December', () => {
+    // "Datum då skatten ska vara betald för att undvika kostnadsränta"
+    // (skatteverket.se, Deklarera åt ett aktiebolag eller en ekonomisk
+    // förening, and Ränta på skattekontot: "För företag med brutet
+    // räkenskapsår gäller datumen i tabellerna"):
+    //   Maj-juni 2026            12 augusti 2026   3 november 2026
+    //   Juli-augusti 2026        12 oktober 2026   4 januari 2027
+    //   September-december 2026  12 februari 2027  3 maj 2027
+    //   Januari-april 2027       14 juni 2027      3 september 2027
+    const published: Array<[endMonth: number, endYear: number, over30k: string, rest: string]> = [
+      [5, 2026, '2026-08-12', '2026-11-03'],
+      [7, 2026, '2026-10-12', '2027-01-04'],
+      [9, 2026, '2027-02-12', '2027-05-03'],
+      [10, 2026, '2027-02-12', '2027-05-03'],
+      [11, 2026, '2027-02-12', '2027-05-03'],
+      [1, 2027, '2027-06-14', '2027-09-03'],
+      [2, 2027, '2027-06-14', '2027-09-03'],
+      [3, 2027, '2027-06-14', '2027-09-03'],
+    ]
+    for (const [endMonth, endYear, over30k, rest] of published) {
+      const label = `${endYear - 1}/${endYear}`
+      expect(datesFor(endMonth, endYear), `räkenskapsår ending ${endYear}-${endMonth}`).toEqual([
+        { period: `${label}-over30k`, due: over30k },
+        { period: `${label}-rest`, due: rest },
+      ])
+    }
+  })
+
+  it('keeps the dates of a räkenskapsår that already ends in April, June, August or December', () => {
+    expect(datesFor(4, 2027).map(({ due }) => due)).toEqual(['2027-06-14', '2027-09-03'])
+    expect(datesFor(6, 2026).map(({ due }) => due)).toEqual(['2026-08-12', '2026-11-03'])
+    expect(datesFor(8, 2026).map(({ due }) => due)).toEqual(['2026-10-12', '2027-01-04'])
+    expect(datesFor(12, 2026).map(({ due }) => due)).toEqual(['2027-02-12', '2027-05-03'])
+  })
+
+  it('groups every juridisk person alike (the ideell förening page publishes the same table)', () => {
+    for (const entity of ['ekonomisk_forening', 'ideell_forening', 'bostadsrattsforening'] as const) {
+      expect(datesFor(9, 2026, entity), entity).toEqual(datesFor(9, 2026, 'aktiebolag'))
+    }
+    expect(datesFor(9, 2026, 'ideell_forening').map(({ due }) => due)).toEqual(['2027-02-12', '2027-05-03'])
+  })
+})
+
+describe('groupedBeskattningsarEndMonth (SFL 3 kap. 5 §)', () => {
+  it('maps each räkenskapsår end month to the end of its beskattningsår, as SKV 408 page 20 lists them', () => {
+    // SKV 408 utgåva 13, "Ränteberäkning vid brutet räkenskapsår": 1 februari-31
+    // januari to 1 april-31 mars count as 1 maj-30 april, 1 juni-31 maj as
+    // 1 juli-30 juni, 1 augusti-31 juli as 1 september-31 augusti, and
+    // 1 oktober-30 september to 1 december-30 november as 1 januari-31 december.
+    expect(Array.from({ length: 12 }, (_, i) => groupedBeskattningsarEndMonth(i + 1))).toEqual([
+      4, 4, 4, 4, 6, 6, 8, 8, 12, 12, 12, 12,
     ])
   })
 })
@@ -569,7 +693,7 @@ describe('arsstamma: 6 months after FY end (ABL 7:10)', () => {
   })
 })
 
-describe('arsredovisning: 7 months after FY end (ÅRL 8:3)', () => {
+describe('arsredovisning: 7 months after FY end (ÅRL 8 kap. 6 §)', () => {
   const config = getConfig('arsredovisning')
 
   it('FY end Dec (calendar year) → Jul 31 next year', () => {
@@ -641,7 +765,7 @@ describe('ekonomisk förening: juridisk person deadlines with the association wo
     expect(forening.titleTemplate).toContain('Inkomstdeklaration 2')
   })
 
-  it('sends årsredovisning and revisionsberättelse to Bolagsverket seven months after year end (ÅRL 8 kap. 3 §)', () => {
+  it('sends årsredovisning and revisionsberättelse to Bolagsverket seven months after year end (ÅRL 8 kap. 3 and 6 §§)', () => {
     const ab = getConfig('arsredovisning')
     const forening = getConfig('arsredovisning_ekonomisk_forening')
     expect(ab.condition(ekf())).toBe(false)
@@ -651,7 +775,9 @@ describe('ekonomisk förening: juridisk person deadlines with the association wo
       ab.generateDates(2027, makeSettings({ entity_type: 'aktiebolag', fiscal_year_start_month: 7 })),
     )
     expect(forening.titleTemplate).toContain('revisionsberättelse')
-    expect(forening.description).toContain('ÅRL 8 kap. 3 §')
+    // The month after the stämma is 8 kap. 3 §; the seven months is the förseningsavgift of 8 kap. 6 §.
+    expect(forening.description).toContain('senast en månad efter att föreningsstämman fastställt balans- och resultaträkningen')
+    expect(forening.description).toContain('(ÅRL 8 kap. 3 och 6 §§)')
   })
 
   it('starts the Bolagsverket filing duty with fiscal years beginning 1 January 2025', () => {
@@ -680,6 +806,12 @@ describe('ekonomisk förening: juridisk person deadlines with the association wo
     expect(forening.description).toContain('EFL 6 kap. 9 §')
   })
 
+  it('gives an ekonomisk förening one INK2 row, the one the product prepares', () => {
+    const ink2 = getApplicableDeadlineConfigs(ekf()).filter((c) => c.type === 'inkomstdeklaration_ekonomisk_forening')
+    expect(ink2).toHaveLength(1)
+    expect(ink2[0].titleTemplate).toBe('Inkomstdeklaration 2 {periodLabel}')
+  })
+
   it('never offers the enskild firma or ideell förening rules to an ekonomisk förening', () => {
     expect(getConfig('inkomstdeklaration_ef').condition(ekf())).toBe(false)
     // Helårsmoms follows the juridisk person schedule (SFL 26 kap. 33 §).
@@ -687,6 +819,97 @@ describe('ekonomisk förening: juridisk person deadlines with the association wo
     expect(yearly.generateDates(2027, ekf({ moms_period: 'yearly', vat_filing_method: 'paper' }))[0]).toMatchObject(
       yearly.generateDates(2027, makeSettings({ entity_type: 'aktiebolag', moms_period: 'yearly', vat_filing_method: 'paper' }))[0],
     )
+  })
+})
+
+describe('bostadsrättsförening: an ekonomisk förening (BRL 1 kap. 1 §) with the same statutory deadlines', () => {
+  const brf = (over: Partial<Parameters<typeof makeSettings>[0]> = {}) =>
+    makeSettings({ entity_type: 'bostadsrattsforening', ...over })
+  const typesFor = (settings: CompanySettingsForDeadlines) =>
+    getApplicableDeadlineConfigs(settings).map((c) => c.type)
+
+  it('files INK2 on the ekonomisk förening schedule, prepared outside Accounted', () => {
+    // "Alla bostadsrättsföreningar ska lämna in Inkomstdeklaration 2."
+    // (skatteverket.se, Deklarera åt en bostadsrättsförening)
+    const ink2 = getApplicableDeadlineConfigs(brf()).filter((c) => c.type === 'inkomstdeklaration_ekonomisk_forening')
+    expect(ink2).toHaveLength(1)
+    expect(ink2[0].titleTemplate).toBe('Inkomstdeklaration 2 {periodLabel} (upprättas utanför Accounted)')
+    expect(ink2[0].description).toContain('upprättas utanför Accounted')
+    expect(ink2[0].linkedReportType).toBeNull()
+    expect(ink2[0].priority).toBe('critical')
+    const forening = getConfig('inkomstdeklaration_ekonomisk_forening')
+    for (const month of [1, 5, 7, 9]) {
+      expect(ink2[0].generateDates(2027, brf({ fiscal_year_start_month: month }))).toEqual(
+        forening.generateDates(2027, makeSettings({ entity_type: 'ekonomisk_forening', fiscal_year_start_month: month })),
+      )
+    }
+    // Calendar year 2026: 1 August 2027 (moved to Monday 2 August by the generator).
+    expect(ink2[0].generateDates(2027, brf())).toEqual([
+      expect.objectContaining({ day: 1, month: 7, year: 2027, period: '2026' }),
+    ])
+  })
+
+  it('files årsredovisning and revisionsberättelse with Bolagsverket and holds the föreningsstämma like an ekonomisk förening', () => {
+    const types = typesFor(brf())
+    expect(types).toEqual(expect.arrayContaining(['arsredovisning_ekonomisk_forening', 'foreningsstamma']))
+    for (const type of ['arsredovisning_ekonomisk_forening', 'foreningsstamma'] as const) {
+      const config = getConfig(type)
+      for (const year of [2026, 2027]) {
+        expect(config.generateDates(year, brf({ fiscal_year_start_month: 7 })), `${type} ${year}`).toEqual(
+          config.generateDates(year, makeSettings({ entity_type: 'ekonomisk_forening', fiscal_year_start_month: 7 })),
+        )
+      }
+    }
+    expect(getConfig('foreningsstamma').generateDates(2027, brf())[0]).toMatchObject({ day: 30, month: 5, year: 2027, period: '2026' })
+    expect(getConfig('arsredovisning_ekonomisk_forening').generateDates(2027, brf())[0]).toMatchObject({ day: 31, month: 6, year: 2027, period: '2026' })
+  })
+
+  it('gets none of the aktiebolag, enskild firma or ideell förening rows', () => {
+    const types = typesFor(brf())
+    for (const type of ['inkomstdeklaration_ab', 'arsredovisning', 'arsstamma', 'inkomstdeklaration_ef', 'inkomstdeklaration_ideell_forening']) {
+      expect(types, type).not.toContain(type)
+    }
+  })
+
+  // The BRF INK2 row shares its type with the ekonomisk förening row on
+  // purpose: redate_fiscal_period, delete_empty_fiscal_period, the
+  // årsredovisning flow's INK2 lookup and the calendar export name the type,
+  // so a row of another type would fall out of all of them. Two configs of
+  // one type are safe only while no company gets both.
+  it('shares its type with the ekonomisk förening INK2 row, and no form gets both', () => {
+    const counts = new Map<string, number>()
+    for (const config of TAX_DEADLINE_CONFIGS) counts.set(config.type, (counts.get(config.type) ?? 0) + 1)
+    expect([...counts].filter(([, n]) => n > 1).map(([type]) => type)).toEqual(['inkomstdeklaration_ekonomisk_forening'])
+
+    for (const entity of ENTITY_TYPES) {
+      const types = typesFor(
+        makeSettings({
+          entity_type: entity,
+          moms_period: 'monthly',
+          pays_salaries: true,
+          employer_registered: true,
+          vat_has_eu_trade: true,
+          periodisk_sammanstallning_enabled: true,
+          kontrolluppgifter_enabled: true,
+          rot_rut_enabled: true,
+          oss_enabled: true,
+          ioss_enabled: true,
+          intrastat_enabled: true,
+          punktskatt_enabled: true,
+          fyllnadsinbetalning_enabled: true,
+        }),
+      )
+      expect(types.length, entity).toBe(new Set(types).size)
+    }
+  })
+
+  it('leaves the aktiebolag, enskild firma and ideell förening without the förening rows', () => {
+    for (const entity of ['aktiebolag', 'enskild_firma', 'ideell_forening'] as const) {
+      const types = typesFor(makeSettings({ entity_type: entity }))
+      for (const type of ['inkomstdeklaration_ekonomisk_forening', 'arsredovisning_ekonomisk_forening', 'foreningsstamma']) {
+        expect(types, `${entity}: ${type}`).not.toContain(type)
+      }
+    }
   })
 })
 

@@ -47,6 +47,34 @@ export const DOCUMENT_IMPORT_RUN_KEY = 'document_import_run'
 
 const MAX_UNMATCHED_SAMPLES = 20
 
+/** The most failed files a slice, a run or the page names; the count goes on past it. */
+export const MAX_FAILED_SAMPLES = 100
+
+/** One file counted in `failed`: what it belongs to, in the provider's own numbering. */
+export interface FailedUnderlagSample {
+  /** The provider attachment id. */
+  uploadId: string
+  /**
+   * voucher: a file on a verifikat (also a supplier invoice's file, by the
+   * verifikat that booked it). supplier_invoice: a supplier invoice's file
+   * whose verifikat could not be read. customer_invoice: a customer
+   * invoice's own PDF.
+   */
+  kind: 'voucher' | 'supplier_invoice' | 'customer_invoice'
+  /** The verifikat's series and number, or the invoice number, as the provider shows it. */
+  label: string
+  /** The verifikat's date (YYYY-MM-DD) when known, else ''. */
+  date: string
+  /** The verifikat here the file was meant for, when known. */
+  journalEntryId: string | null
+  /**
+   * A customer invoice copy the provider will not hand out
+   * (customer-invoice-copy-refusals.ts): asking again does not bring it, so
+   * the page says to keep it from the provider. Absent on every other file.
+   */
+  refused?: true
+}
+
 /** Who answered the latest slice: the tab's chain, or the server's continuation. */
 export type DocumentImportRunDriver = 'browser' | 'server'
 
@@ -74,6 +102,12 @@ export interface DocumentImportRunSummary {
   lockedPeriods: string[]
   /** The first unmatched files, for support to name the verifikat. */
   unmatchedSamples: ImportDocumentsResult['unmatchedSamples']
+  /**
+   * The files behind `failed`, up to MAX_FAILED_SAMPLES, so the page names
+   * which verifikat or invoice still lacks its file. Absent on summaries
+   * stored before it existed.
+   */
+  failedSamples?: FailedUnderlagSample[]
   unreachableSources: UnreachableAttachmentSource[]
   /** Where the next slice of an unfinished run continues; null once complete. */
   nextCursor: string | null
@@ -215,6 +249,7 @@ export function foldDocumentImportSlice(
       0,
       MAX_UNMATCHED_SAMPLES,
     ),
+    failedSamples: [...(base?.failedSamples ?? []), ...slice.failedSamples].slice(0, MAX_FAILED_SAMPLES),
     unreachableSources: [...unreachableByScope.values()],
     nextCursor: slice.partial ? slice.nextCursor : null,
     // A slice that answered got through: the connection works again.
@@ -254,6 +289,7 @@ export function markDocumentImportNeedsReconnect(
     locked: 0,
     lockedPeriods: [],
     unmatchedSamples: [],
+    failedSamples: [],
     unreachableSources: [],
     nextCursor: null,
     needsReconnect: true,
@@ -282,6 +318,7 @@ function isDocumentImportRunSummary(value: unknown): value is DocumentImportRunS
     COUNT_FIELDS.every((field) => typeof summary[field] === 'number') &&
     Array.isArray(summary.lockedPeriods) &&
     Array.isArray(summary.unmatchedSamples) &&
+    (summary.failedSamples === undefined || Array.isArray(summary.failedSamples)) &&
     Array.isArray(summary.unreachableSources) &&
     (summary.nextCursor === null || typeof summary.nextCursor === 'string') &&
     optional(summary.needsReconnect, 'boolean') &&
@@ -428,21 +465,6 @@ export function queuedDocumentImportRun(provider: string, consentId: string, at:
   }
 }
 
-/**
- * Whether the server starts a run for a register job that finished, given the
- * run the company keeps: none was ever kept, or the kept one finished and
- * started before the job did, so it could not see what the job brought in.
- * An unfinished run belongs to its driver or the continuation, and one that
- * waits for a reconnect to a person.
- */
-export function documentImportServerMayStart(
-  kept: DocumentImportRunSummary | null,
-  job: { created_at: string },
-): boolean {
-  if (!kept) return true
-  return kept.complete && Date.parse(kept.startedAt) < Date.parse(job.created_at)
-}
-
 const leaseHeld = (summary: DocumentImportRunSummary, now: number) =>
   summary.lease !== undefined && Date.parse(summary.lease.until) > now
 
@@ -457,6 +479,29 @@ function serverMayContinue(summary: DocumentImportRunSummary, now: number): bool
     silentFor(summary, now) <= DOCUMENT_IMPORT_SERVER_WINDOW_MS &&
     (summary.serverFailures ?? 0) < DOCUMENT_IMPORT_SERVER_MAX_FAILURES
   )
+}
+
+/**
+ * Whether the server starts a run for a register job that finished, given the
+ * run the company keeps: none was ever kept, or the kept one started before
+ * the job did, so it could not see what the job brought in, and nobody
+ * carries it on. That is a finished run, and an unfinished one the server let
+ * go of for good: a ledger import after it started made it outdated, its
+ * connection was replaced, its attempts kept failing, or it was left past the
+ * window. Such a run used to hold every later start back, so a company that
+ * imported its years in several rounds kept the first round's few files.
+ *
+ * An unfinished run the server still carries on belongs to its driver or the
+ * continuation, and one that waits for a reconnect to a person.
+ */
+export function documentImportServerMayStart(
+  kept: DocumentImportRunSummary | null,
+  job: { created_at: string },
+  now: number,
+): boolean {
+  if (!kept) return true
+  if (kept.needsReconnect === true || serverMayContinue(kept, now)) return false
+  return Date.parse(kept.startedAt) < Date.parse(job.created_at)
 }
 
 /** The server carries the run on if it stops moving: the page can say so. */

@@ -68,7 +68,8 @@ import {
 } from '@/components/icons'
 import { cn, formatAmount, formatDate, formatCurrency } from '@/lib/utils'
 import { formatVoucher, voucherSeriesLabel } from '@/lib/bookkeeping/voucher-series-resolver'
-import { fiscalYearShortName, resolveCurrentPeriodId } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { resolveCurrentPeriodId } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { FiscalYearEmpty, useEmptyYearOffer } from '@/components/common/FiscalYearEmpty'
 import { planLedgerProbe } from '@/lib/bookkeeping/ledger-probe'
 import { isBoundedVerifikatScope } from '@/lib/bookkeeping/verifikat-search'
 import { useSeriesFilterLetters } from '@/components/bookkeeping/use-series-filter-letters'
@@ -113,6 +114,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { UnderlagHoverPreview } from '@/components/documents/UnderlagHoverPreview'
 import { refreshVoucherSeriesLine } from '@/components/bookkeeping/use-voucher-series-line'
+import { draftVoucherPreviewer } from '@/lib/bookkeeping/draft-voucher-preview'
 import { useAttribution } from '@/lib/attribution/use-attribution'
 import {
   VOUCHER_WHO_FILTERS,
@@ -161,7 +163,7 @@ interface SortKey {
 }
 
 // Per-company persistence of the sort order. Mirrors the localStorage
-// convention used by FiscalYearSelector ('Accounted:fiscal-year:<companyId>').
+// convention used by the app-wide year ('Accounted:<name>:<companyId>').
 // The stored value is the serialized stack (see serializeSortStack).
 const SORT_STORAGE_KEY_PREFIX = 'Accounted:journal-sort:'
 const MAX_SORT_KEYS = 3
@@ -349,6 +351,10 @@ export default function JournalEntryList({
   const [whoFilter, setWhoFilter] = useState<VoucherWhoFilter | null>(initialQuery.who)
   // Each reversed row's reversing verifikat, from the list response.
   const [reversedBy, setReversedBy] = useState<Record<string, ReversingVoucher>>({})
+  // The verifikat a booked transition to K3 was posted with, when the list
+  // holds it (the list response's k3_transition_voucher_id): its row offers
+  // no line or date rättelse in an open period, only its text and Återför.
+  const [k3TransitionVoucherId, setK3TransitionVoucherId] = useState<string | null>(null)
   const { format: attribute } = useAttribution()
   // On a phone the picker says "Alla", so the view, the picker and Filtrera share a row.
   // Unexplained voucher gaps the VoucherGapNotice attn line is showing. The
@@ -425,6 +431,7 @@ export default function JournalEntryList({
     : fiscalScope.periodId
   // Hold the first fetch until the scope is known; an all-years visit knows it at once.
   const periodHydrated = visitScope?.periodId === null || fiscalScope.ready
+  const emptyYear = useEmptyYearOffer(periodId)
   const [filterOpen, setFilterOpen] = useState(false)
   const [dateFrom, setDateFrom] = useState(initialQuery.dateFrom)
   const [dateTo, setDateTo] = useState(initialQuery.dateTo)
@@ -467,7 +474,8 @@ export default function JournalEntryList({
   // keeps a pure storno pair, so the series stays gapless (#3149); 'hide'
   // drops every storno and reversed original (PH 231); 'all' shows the chain.
   const [correctionView, setCorrectionView] = useState<'all' | 'collapse' | 'hide'>(initialQuery.correctionView)
-  const [draftCount, setDraftCount] = useState(0)
+  // null until the count is read: the Utkast segment then shows no number.
+  const [draftCount, setDraftCount] = useState<number | null>(null)
   // All-years emptiness, resolved only when the scoped list comes back empty:
   // the pristine start card must key on "this ledger has never had an entry",
   // not "the selected fiscal year is empty" (the default year selection used
@@ -659,6 +667,7 @@ export default function JournalEntryList({
     const carriedExempt: Record<string, string | null> = {}
     const carriedReversedBy: Record<string, ReversingVoucher> = {}
     const carriedFirstDocument: Record<string, string> = {}
+    let carriedK3TransitionVoucher: string | null = null
     let countsCarried = true
     const fetchChunk = async (offset: number, limit: number) => {
       const chunkParams = new URLSearchParams(params)
@@ -667,8 +676,10 @@ export default function JournalEntryList({
       chunkParams.set('include_counts', 'true')
       const res = await fetch(`/api/bookkeeping/journal-entries?${chunkParams}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const { data, count, attachment_counts, invoice_references, no_doc_required, reversed_by, first_document } = await res.json()
+      const { data, count, attachment_counts, invoice_references, no_doc_required, reversed_by, first_document, k3_transition_voucher_id } =
+        await res.json()
       if (reversed_by && typeof reversed_by === 'object') Object.assign(carriedReversedBy, reversed_by)
+      if (typeof k3_transition_voucher_id === 'string') carriedK3TransitionVoucher = k3_transition_voucher_id
       if (first_document && typeof first_document === 'object') Object.assign(carriedFirstDocument, first_document)
       if (attachment_counts && invoice_references && no_doc_required) {
         Object.assign(carriedCounts, attachment_counts as Record<string, number>)
@@ -695,6 +706,7 @@ export default function JournalEntryList({
       setLoadFailed(false)
       setEntries(loadedEntries)
       setReversedBy(carriedReversedBy)
+      setK3TransitionVoucherId(carriedK3TransitionVoucher)
       setFirstDocument(carriedFirstDocument)
       setCount(total || 0)
       setMissingCount(showMissingOnly && listMode === 'committed' ? total || 0 : null)
@@ -882,19 +894,13 @@ export default function JournalEntryList({
     if (mode === 'drafts') setShowMissingOnly(false)
   }
 
-  // Open the confirm dialog and fetch the predicted voucher number. The
-  // prediction is indicative (numbers are assigned atomically at commit,
-  // and a draft in another period/series may land elsewhere); the success
-  // toast always shows the real one.
+  // Open the confirm dialog and fetch the predicted voucher number, in the
+  // draft's own period and series. The prediction is indicative (numbers are
+  // assigned atomically at commit); the success toast always shows the real one.
+  const [previewDraftVoucher] = useState(() => draftVoucherPreviewer(setCommitVoucherPreview))
   const openCommitConfirm = (entry: JournalEntry) => {
     setCommitTarget(entry)
-    setCommitVoucherPreview(null)
-    fetch('/api/bookkeeping/voucher-sequences/next')
-      .then((r) => r.json())
-      .then(({ data }) => {
-        if (data?.next != null) setCommitVoucherPreview(`${data.series}${data.next}`)
-      })
-      .catch(() => {})
+    previewDraftVoucher(entry)
   }
 
   // The commit meets the booking-time voucher warnings (useCommitDraft).
@@ -1291,7 +1297,7 @@ export default function JournalEntryList({
   // the whole component: every other empty state (a draft exists, or we're in
   // the drafts view) must fall through to the main render below so the
   // Verifikat/Utkast toggle stays reachable.
-  if (!loading && entries.length === 0 && !loadFailed && !search && dialogFilterCount === 0 && whoFilter === null && ledgerHasAnyEntry === false && listMode === 'committed' && draftCount === 0) {
+  if (!loading && entries.length === 0 && !loadFailed && !search && dialogFilterCount === 0 && whoFilter === null && ledgerHasAnyEntry === false && listMode === 'committed' && (draftCount ?? 0) === 0) {
     if (pristineSlot) {
       return <>{pristineSlot}</>
     }
@@ -1327,7 +1333,7 @@ export default function JournalEntryList({
           onChange={switchMode}
           options={[
             { value: 'committed', label: t('mode_vouchers') },
-            { value: 'drafts', label: t('mode_drafts'), count: draftCount },
+            { value: 'drafts', label: t('mode_drafts'), count: draftCount ?? undefined },
           ]}
         />
         {/* Who booked: the quick filter after the view. A picker, not a
@@ -1710,33 +1716,24 @@ export default function JournalEntryList({
             {t('filter_clear_all')}
           </button>
         </p>
-      ) : filteredEntries.length === 0 && listMode === 'committed' && periodId && ledgerHasAnyEntry === true ? (
+      ) : filteredEntries.length === 0 && listMode === 'committed' && emptyYear && ledgerHasAnyEntry === true ? (
         // The chosen räkenskapsår is empty but other years hold verifikat:
-        // say which year, with the way to all years, instead of the
-        // first-time copy (the year is app-wide context, not a filter).
+        // say which year, with the way to the current year and to all years,
+        // instead of the first-time copy (the year is app-wide context, not a
+        // filter).
         <DataList
           className={cn('stagger-enter', loading && 'opacity-60')}
           aria-busy={loading || undefined}
         >
-          <DataListEmpty
+          <FiscalYearEmpty
+            offer={emptyYear}
             icon={<BookOpenIcon className="h-6 w-6" />}
-            title={t('empty_year_title', {
-              year: fiscalYearShortName(fiscalScope.periods.find((p) => p.id === periodId)?.name ?? ''),
-            })}
+            title={(year) => t('empty_year_title', { year })}
             description={t('empty_year_description')}
-            action={
-              <Button
-                variant="outline"
-                size="toolbar"
-                onClick={() => {
-                  setVisitScope(null)
-                  setPage(0)
-                  fiscalScope.setPeriodId(null)
-                }}
-              >
-                {t('empty_year_action')}
-              </Button>
-            }
+            onScopeChange={() => {
+              setVisitScope(null)
+              setPage(0)
+            }}
           />
         </DataList>
       ) : filteredEntries.length === 0 ? (
@@ -2300,6 +2297,7 @@ export default function JournalEntryList({
                                     source_type: entry.source_type,
                                     stornoed: false,
                                     periodStatus: expandedPeriod.status,
+                                    k3TransitionVoucher: entry.id === k3TransitionVoucherId,
                                   })
                                   const lead = leadingCorrectionPath(paths)
                                   return (
@@ -2433,6 +2431,7 @@ export default function JournalEntryList({
           open
           onOpenChange={(open) => { if (!open) setMetadataEntry(null) }}
           filedVat={expandedPeriod?.filedVat ?? null}
+          k3TransitionVoucher={metadataEntry.id === k3TransitionVoucherId}
           onCorrected={() => { setMetadataEntry(null); fetchEntries() }}
         />
       )}

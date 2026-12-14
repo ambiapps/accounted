@@ -24,6 +24,7 @@ import { DEFAULT_LOCALE, LOCALE_COOKIE, isLocale } from '@/i18n/config'
 import { userHasPassword } from '@/lib/auth/has-password'
 import { isEmailOnBrandAllowlist } from '@/lib/auth/brand-signup-gate'
 import { safeReturnTo } from '@/lib/auth/safe-return-to'
+import { isOpenCompanyPath } from '@/lib/company/open-link'
 import { BOOKS_GATE_COOKIE, decideBooksGate } from '@/lib/onboarding/books-gate'
 import {
   EMPLOYEE_HOME_PATH,
@@ -517,6 +518,15 @@ async function updateSessionInner(
     return supabaseResponse
   }
 
+  // A proposal's BankID link: a person who may approve it opens
+  // /godkann/<token> to approve or reject it with BankID without signing in
+  // (the token is checked server-side against pending_operation_bankid_links,
+  // and the BankID must belong to someone who may approve it). See
+  // app/godkann/[token]/page.tsx.
+  if (pathname.startsWith('/godkann/')) {
+    return supabaseResponse
+  }
+
   // The reminder mail's answer link: a customer opens /invoice-action/<token>
   // to answer "Jag har betalat" or "Något stämmer inte" without an account
   // (the token is resolved server-side against invoice_reminders). See
@@ -802,6 +812,7 @@ async function updateSessionInner(
     isFormationPath(pathname) ||
     isNoCompanyDashboardPath(pathname) ||
     isEmployeePortalPath(pathname) ||
+    isOpenCompanyPath(pathname) ||
     pathname.startsWith('/api/account/') ||
     pathname.startsWith('/api/company')
 

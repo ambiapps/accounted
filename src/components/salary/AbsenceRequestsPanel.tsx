@@ -5,6 +5,8 @@
  * (lib/salary/absence-requests.ts), waiting for the employer. Approving
  * registers the days in the payroll calendar, the calendar's own write path
  * (locks and late days apply); rejecting keeps the report with the decision.
+ * A report the reader made through an employee login of their own shows no
+ * buttons: someone else decides it.
  *
  * Renders nothing until something waits: on the payroll page for the whole
  * company, beside an employee's calendar on the payslip for that employee.
@@ -29,21 +31,21 @@ interface PendingRequest {
   absence_type: string
   hours_per_day: number | null
   note: string | null
+  /** Made by the reader through an employee login of their own: someone else decides it. */
+  own: boolean
 }
 
-export function AbsenceRequestsPanel({
-  employeeId,
-  canWrite,
-  onDecided,
-  className,
-}: {
-  /** Only this employee's requests (the payslip's calendar); all of the company's when left out. */
+/** The props of the employer's lists of what employees reported: absence here, worked hours in WorkedHoursReportsPanel. */
+export interface EmployeeReportsPanelProps {
+  /** Only this employee's reports (the payslip's calendar); all of the company's when left out. */
   employeeId?: string
   canWrite: boolean
   /** After a decision, so the host can reload what the approval registered. */
   onDecided?: () => void
   className?: string
-}) {
+}
+
+export function AbsenceRequestsPanel({ employeeId, canWrite, onDecided, className }: EmployeeReportsPanelProps) {
   const t = useTranslations('employee_absence')
   const typeLabel = useAbsenceTypeLabel()
   const locale = useLocale() as ErrorLocale
@@ -151,7 +153,12 @@ export function AbsenceRequestsPanel({
                     request.note ?? ''
                   )}
                 </td>
-                {canWrite && (
+                {canWrite && request.own && (
+                  <td className={cn(TD_CLASS, 'whitespace-nowrap text-right text-xs text-muted-foreground')}>
+                    {t('requests_own')}
+                  </td>
+                )}
+                {canWrite && !request.own && (
                   <td className={cn(TD_CLASS, 'whitespace-nowrap text-right')}>
                     <span className="inline-flex gap-1">
                       <Button

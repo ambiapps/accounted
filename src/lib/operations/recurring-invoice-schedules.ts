@@ -7,8 +7,8 @@
  *
  * The writes stage over MCP, and over v1 with ?stage=true: a key that may not
  * approve proposes the schedule or the change, and a person approves it in the
- * app. A schedule with auto_send emails every invoice it creates without any
- * further approval, so a proposal that sets auto_send true stages at high risk
+ * app. A schedule with auto_send sends every invoice it creates (the way the
+ * invoice list's send would, e-post at the least) without any further approval, so a proposal that sets auto_send true stages at high risk
  * (paramEscalatedRisk in risk-tiers.ts); any other proposal stages at medium.
  *
  * The field rules are the dashboard's (lib/api/schemas.ts); this module adds
@@ -59,6 +59,9 @@ const ScheduleLine = RecurringScheduleItemSchema.safeExtend({
   article_id: RecurringScheduleItemSchema.shape.article_id.describe(
     'An article of the company (GET /articles, gnubok_list_articles): the line books to its account and, without vat_rate, at its rate.',
   ),
+  accrue_to_period: RecurringScheduleItemSchema.shape.accrue_to_period.describe(
+    'true: every invoice periodiserar the line to the period it covers (needs period_start), e.g. January rent invoiced in December books as January revenue. Needs faktureringsmetoden, no reverse charge or export, and a period that does not begin before the invoice month; else the invoice is created without it and the schedule says so. Default false.',
+  ),
 })
 
 const C = CreateRecurringScheduleObjectSchema.shape
@@ -73,14 +76,14 @@ const CreateInput = CreateRecurringScheduleObjectSchema.extend({
   currency: C.currency.describe('Default SEK.'),
   notes: C.notes.describe(`Printed on every invoice the schedule creates. ${PLACEHOLDERS}`),
   auto_send: C.auto_send.describe(
-    'Default false: every invoice is created as a draft for a person to send. true emails each invoice to the customer with no further approval; the customer needs an email address.',
+    "Default false: every invoice is created as a draft for a person to send. true sends each invoice to the customer with no further approval, the way the invoice list's send would: the customer's own way (invoice_send_way), then the company's send order, as an e-invoice or to Kivra or Billo where the invoice can go that way, else by email; by email too when that way refuses before the invoice is issued. The customer needs an email address.",
   ),
   default_dimensions: C.default_dimensions.describe(`${DIMENSIONS} Copied onto every invoice.`),
   start_date: C.start_date.describe(
     'YYYY-MM-DD of the first run; fixes the month phase of a quarterly or yearly schedule (2027-02-15 with interval_months 12 = every February). Must fall on day_of_month (clamped in shorter months) and not be in the past. Omitted: the next occurrence of day_of_month.',
   ),
   period_start: C.period_start.describe(
-    'YYYY-MM-DD, first day of the billing period the first invoice covers; moves on by interval_months after every run. Needed for {periodstart}, {periodslut} and {nästa periodstart}.',
+    'YYYY-MM-DD, first day of the billing period the first invoice covers; moves on by interval_months after every run. Needed for {periodstart}, {periodslut}, {nästa periodstart} and accrue_to_period.',
   ),
   end_date: C.end_date.describe(END_DATE),
   items: z.array(ScheduleLine).min(1, 'At least one item is required').describe('Template lines copied onto every invoice.'),
@@ -106,13 +109,13 @@ const UpdateInput = UpdateRecurringScheduleObjectSchema.extend({
   our_reference: U.our_reference.describe('null clears it.'),
   notes: U.notes.describe(`null clears it. ${PLACEHOLDERS}`),
   period_start: U.period_start.describe(
-    'YYYY-MM-DD, first day of the billing period the NEXT invoice covers; moves on by interval_months after every run. null clears it (the period placeholders may then not be used).',
+    'YYYY-MM-DD, first day of the billing period the NEXT invoice covers; moves on by interval_months after every run. null clears it (the period placeholders and accrue_to_period may then not be used).',
   ),
   end_date: U.end_date.describe(
     'YYYY-MM-DD, the last day a run may create an invoice (inclusive); the run after it creates nothing and pauses the schedule. null removes the end. An active schedule may not end before its next run.',
   ),
   auto_send: U.auto_send.describe(
-    'true emails every invoice with no further approval (the customer needs an email address); false returns to drafts.',
+    "true sends every invoice with no further approval, the customer's way (invoice_send_way, then the company's send order) or by email (the customer needs an email address); false returns to drafts.",
   ),
   status: U.status.describe(
     'paused stops creating invoices; active resumes. Resuming from a date that has passed moves next_run_date to the next future run, never today.',
@@ -125,12 +128,29 @@ const UpdateInput = UpdateRecurringScheduleObjectSchema.extend({
     .array(ScheduleLine)
     .min(1)
     .optional()
-    .describe('Replaces ALL lines (send each back with its article_id); omit to keep them.'),
+    .describe('Replaces ALL lines (send each back with its article_id and accrue_to_period); omit to keep them.'),
+  one_off_items: z
+    .array(ScheduleLine)
+    .optional()
+    .describe(
+      'Lines for the NEXT invoice only (a deposit, a one-time fee): printed after items, also with auto_send, then gone; items stays as it is. Replaces the one-off lines waiting; [] removes them. They wait again if that invoice is deleted as a draft.',
+    ),
+  expected_generated_count: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('The generated_count you read. The change is refused when the schedule has created an invoice since, so a one-off line is not billed again. Staging one_off_items fills it in.'),
+  expected_one_off_revision: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('The one_off_revision you read. The change is refused when other one-off lines wait now, so a line added since is not removed. Staging one_off_items fills it in.'),
 })
   .strict()
   .superRefine(refineUpdateRecurringSchedule)
   .superRefine((input, ctx) => {
-    const { schedule_id: _id, ...changes } = input
+    const { schedule_id: _id, expected_generated_count: _read, expected_one_off_revision: _waiting, ...changes } = input
     if (Object.values(changes).every((value) => value === undefined)) {
       ctx.addIssue({ code: 'custom', message: 'At least one schedule field must be supplied' })
     }
@@ -145,6 +165,7 @@ const ListedLine = z.object({
   vat_rate: z.number().nullable().describe('null: the customer\'s default rate at each run.'),
   dimensions: z.record(z.string(), z.string()).describe('This line\'s tags; win per key over default_dimensions.'),
   article_id: z.string().uuid().nullable(),
+  accrue_to_period: z.boolean().describe('true: every invoice periodiserar the line to the period it covers.'),
 })
 
 const ListedSchedule = z.object({
@@ -158,7 +179,7 @@ const ListedSchedule = z.object({
   send_hour: z.number().int().describe('Whole hour 0-23 in Europe/Stockholm time.'),
   payment_terms_days: z.number().int(),
   currency: z.string(),
-  auto_send: z.boolean().describe('true: every invoice is emailed with no further approval.'),
+  auto_send: z.boolean().describe("true: every invoice is sent with no further approval, the customer's way or by email."),
   next_run_date: z.string(),
   end_date: z.string().nullable().describe('Last day a run may create an invoice; the run after it pauses the schedule. null: no end.'),
   period_start: z.string().nullable().describe('First day of the billing period the next invoice covers; null: no period.'),
@@ -169,6 +190,8 @@ const ListedSchedule = z.object({
   monthly_total_excl_vat: z.number().describe('What one run bills excl. VAT: the product lines, text rows aside.'),
   default_dimensions: z.record(z.string(), z.string()).describe('Tags copied onto every invoice the schedule creates.'),
   items: z.array(ListedLine),
+  one_off_items: z.array(ListedLine).describe('Lines waiting for the next invoice only, printed after items.'),
+  one_off_revision: z.string().describe('Changes when other one-off lines wait: send it as expected_one_off_revision.'),
 })
 
 const EXAMPLE_SCHEDULE = {
@@ -193,8 +216,10 @@ const EXAMPLE_SCHEDULE = {
   monthly_total_excl_vat: 5000,
   default_dimensions: {},
   items: [
-    { line_type: 'product', description: 'Support {månad}', quantity: 1, unit: 'st', unit_price: 5000, vat_rate: null, dimensions: {}, article_id: null },
+    { line_type: 'product', description: 'Support {månad}', quantity: 1, unit: 'st', unit_price: 5000, vat_rate: null, dimensions: {}, article_id: null, accrue_to_period: false },
   ],
+  one_off_items: [],
+  one_off_revision: 'cbe5cfdf7c2118a9',
 }
 
 export const recurringInvoiceSchedulesList = defineOperation({
@@ -210,7 +235,7 @@ export const recurringInvoiceSchedulesList = defineOperation({
     useWhen: 'Before changing a schedule (its recurring_schedule_id and lines), or to see what will be invoiced and when.',
     doNotUseFor: 'The invoices a schedule created (GET /invoices), or a schedule\'s run history in detail.',
     pitfalls: [
-      'Send a line back with its article_id when you replace the lines: a line without it loses the link to its article.',
+      'Send a line back with its article_id and accrue_to_period when you replace the lines: a line without them loses the link to its article and its periodisering.',
       'next_run_date is a day in Europe/Stockholm; the run happens at send_hour that day.',
     ],
     example: { response: { data: { schedules: [EXAMPLE_SCHEDULE], count: 1, total_count: 1, has_more: false }, meta: META } },
@@ -247,13 +272,13 @@ export const recurringInvoiceSchedulesCreate = defineOperation({
   docs: {
     summary: 'Create a recurring invoice schedule: a customer invoice from the same lines every interval_months months.',
     description:
-      'The schedule creates a customer invoice on day_of_month (29-31 clamp to the last day in shorter months) every interval_months months at send_hour, Europe/Stockholm, from its template lines, first on start_date or the next occurrence of day_of_month, last on or before end_date when one is given (the schedule then pauses itself). With auto_send false (the default) each invoice is a draft for a person to send; with auto_send true each one is numbered, issued and emailed to the customer with no further approval. ?stage=true proposes the schedule for a person to approve instead of creating it. Dry-runnable: the preview names the first run and what one run bills.',
+      'The schedule creates a customer invoice on day_of_month (29-31 clamp to the last day in shorter months) every interval_months months at send_hour, Europe/Stockholm, from its template lines, first on start_date or the next occurrence of day_of_month, last on or before end_date when one is given (the schedule then pauses itself). With auto_send false (the default) each invoice is a draft for a person to send; with auto_send true each one is numbered, issued and sent to the customer with no further approval, the customer\'s way (invoice_send_way, then the company\'s send order) or by email. ?stage=true proposes the schedule for a person to approve instead of creating it. Dry-runnable: the preview names the first run and what one run bills.',
     useWhen: 'The customer is invoiced the same thing on a fixed rhythm: a subscription, a retainer, rent or a support agreement.',
     doNotUseFor: 'A single invoice (POST /invoices), or changing a schedule that exists (PATCH /recurring-invoice-schedules/{id}).',
     pitfalls: [
-      'auto_send true needs a customer with an email address, else 400 VALIDATION_ERROR (details.field auto_send). Its proposal is high risk: approving it lets every run email an invoice.',
+      'auto_send true needs a customer with an email address, else 400 VALIDATION_ERROR (details.field auto_send). Its proposal is high risk: approving it lets every run send an invoice.',
       'start_date off the grid (not on day_of_month, clamped) or in the past answers 400 VALIDATION_ERROR (details.field start_date).',
-      'A line\'s article_id must be one of the company\'s articles (400, details.field items); {periodstart}, {periodslut} and {nästa periodstart} need period_start.',
+      'A line\'s article_id must be one of the company\'s articles (400, details.field items); {periodstart}, {periodslut}, {nästa periodstart} and accrue_to_period need period_start.',
       'An end_date before the first run answers 400 VALIDATION_ERROR (details.field end_date).',
       'Over MCP the schedule is always staged: nothing exists until a person approves it.',
     ],
@@ -304,7 +329,7 @@ export const recurringInvoiceSchedulesCreate = defineOperation({
     name: 'gnubok_create_recurring_schedule',
     title: 'Create Recurring Invoice Schedule',
     description:
-      'Stage a new recurring invoice schedule: creates a customer invoice on day_of_month (clamps to the last day in shorter months) every interval_months months (default 1) at send_hour, Europe/Stockholm. auto_send defaults false; true emails each invoice without new approval.',
+      'Stage a new recurring invoice schedule: creates a customer invoice on day_of_month (clamps to the last day in shorter months) every interval_months months (default 1) at send_hour, Europe/Stockholm. auto_send defaults false; true sends each invoice without new approval.',
     keywords: ['återkommande faktura', 'stående faktura', 'abonnemang'],
     hints: { idempotent: true },
     stage: {
@@ -330,14 +355,16 @@ export const recurringInvoiceSchedulesUpdate = defineOperation({
   docs: {
     summary: 'Change a recurring invoice schedule: its fields, its status (pause or resume) or all of its lines.',
     description:
-      'Changes only the fields given; items replaces every line. status paused stops the schedule, active resumes it. A new day_of_month, or resuming a schedule whose next_run_date has passed, moves next_run_date to the next run strictly after today (never today, so no edit sends an invoice the same hour); next_run_date given re-phases the schedule and wins. Any other change leaves next_run_date alone. ?stage=true proposes the change for a person to approve instead of making it. Dry-runnable: the preview shows the schedule as it is (current), the changes and the schedule as it would be (proposed).',
-    useWhen: 'A price, a line, the rhythm or the customer of a schedule changes, or the schedule should pause or resume.',
+      'Changes only the fields given; items replaces every line, one_off_items the lines for the next invoice only. status paused stops the schedule, active resumes it. A new day_of_month, or resuming a schedule whose next_run_date has passed, moves next_run_date to the next run strictly after today (never today, so no edit sends an invoice the same hour); next_run_date given re-phases the schedule and wins. Any other change leaves next_run_date alone. ?stage=true proposes the change for a person to approve instead of making it. Dry-runnable: the preview shows the schedule as it is (current), the changes and the schedule as it would be (proposed).',
+    useWhen: 'A price, a line, the rhythm or the customer of a schedule changes, its next invoice needs a line of its own (one_off_items), or the schedule should pause or resume.',
     doNotUseFor: 'Creating a schedule (POST /recurring-invoice-schedules), or changing an invoice a schedule already created (PATCH /invoices/{id}).',
     pitfalls: [
       'An unknown schedule_id answers 404 RECURRING_SCHEDULE_NOT_FOUND.',
       'next_run_date off the grid of the day_of_month in effect, or not after today, answers 400 VALIDATION_ERROR (details.field next_run_date). A proposal approved after its next_run_date passed rolls it forward on the same grid.',
       'Turning auto_send on, or moving an auto-sending schedule to another customer, needs that customer\'s email address (400, details.field auto_send). Only a proposal that sets auto_send true is high risk; a customer move alone stays medium.',
-      'items replaces every line: send the ones to keep too, each with its article_id.',
+      'items replaces every line: send the ones to keep too, each with its article_id and accrue_to_period.',
+      'one_off_items sent again after the invoice they were for was created puts them on the next invoice too. Send expected_generated_count with them (the generated_count you read): 400 (details.field expected_generated_count) when an invoice was created since.',
+      'one_off_items replaces the lines waiting: send those too. expected_one_off_revision (the one_off_revision you read) answers 400 when other lines wait now.',
       'An active schedule whose next run would fall after end_date answers 400 VALIDATION_ERROR (details.field end_date): move end_date later, set it to null, or pause the schedule.',
     ],
     example: {
@@ -355,6 +382,7 @@ export const recurringInvoiceSchedulesUpdate = defineOperation({
     updated_fields: z.array(z.string()).describe('The schedule fields written, next_run_date included when it moved.'),
     items_replaced: z.boolean(),
     item_count: z.number().int().optional().describe('With items_replaced: the lines the schedule now has.'),
+    one_off_item_count: z.number().int().optional().describe('With one_off_items: the lines now waiting for the next invoice only.'),
     next_run_date: z.string().optional().describe('When it was written: the next run, YYYY-MM-DD.'),
   }),
   errorCodes: ['RECURRING_SCHEDULE_NOT_FOUND', 'CUSTOMER_NOT_FOUND', 'VALIDATION_ERROR', 'INVOICE_RECURRING_UPDATE_PARTIAL'],
@@ -367,13 +395,26 @@ export const recurringInvoiceSchedulesUpdate = defineOperation({
     name: 'gnubok_update_recurring_schedule',
     title: 'Update Recurring Invoice Schedule',
     description:
-      'Stage an update to a recurring invoice schedule (schedule_id from gnubok_list_recurring_schedules). status pauses/resumes; items replace all lines; day_of_month clamps to the last day in shorter months; next_run_date re-phases; send_hour is Europe/Stockholm.',
-    keywords: ['återkommande faktura', 'stående faktura', 'pausa schema', 'ändra schema'],
+      'Stage an update to a recurring invoice schedule (see gnubok_list_recurring_schedules). status pauses/resumes; items replace all lines; one_off_items: next invoice only; day_of_month clamps to the last day in shorter months; next_run_date re-phases; send_hour is Europe/Stockholm.',
+    keywords: ['återkommande faktura', 'stående faktura', 'pausa schema', 'ändra schema', 'engångsrad', 'enskild ändring'],
     hints: { idempotent: true },
     stage: {
       pendingType: 'update_recurring_schedule',
       title: (_input, preview) =>
         stagedTitle('update_recurring_schedule')`Uppdatera återkommande fakturaschema: ${String((preview?.current as { name?: unknown } | undefined)?.name ?? '')}`,
+      // The approval is for the lines of the invoice that was next when it was
+      // staged: once that invoice exists they may be on it already. And for
+      // the lines that waited then: of two proposals from the same reading,
+      // the second would take the first one's lines off.
+      pinParams: (input, preview) => {
+        if (input.one_off_items === undefined) return input
+        const read = preview.current as { generated_count?: number; one_off_revision?: string } | undefined
+        return {
+          ...input,
+          expected_generated_count: input.expected_generated_count ?? read?.generated_count,
+          expected_one_off_revision: input.expected_one_off_revision ?? read?.one_off_revision,
+        }
+      },
       // A proposal staged before this operation carries its fields under
       // `changes` ({ schedule_id, changes: {...} }). Remove this upgrade 30
       // days after the switch reached production, once no pending row of

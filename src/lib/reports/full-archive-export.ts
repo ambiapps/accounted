@@ -1215,6 +1215,8 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   { name: 'payment_orders', file: 'payment_orders.json', orderBy: 'created_at' },
   { name: 'payment_order_batches', file: 'payment_order_batches.json', orderBy: 'created_at' },
   { name: 'payment_order_events', file: 'payment_order_events.json', orderBy: 'occurred_at' },
+  // Which utlägg a bank payment paid (purpose expense_payout).
+  { name: 'payment_order_expense_claims', file: 'payment_order_expense_claims.json', orderBy: 'created_at' },
   // Who confirmed or rejected a supplier account an invoice stated, and when:
   // the payment control behind which account a supplier was paid to.
   { name: 'supplier_payee_confirmations', file: 'supplier_payee_confirmations.json', orderBy: 'decided_at' },
@@ -1363,6 +1365,9 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   // Absence an employee reported through their own login, with the
   // employer's decision: the underlag behind the approved days above.
   { name: 'employee_absence_requests', file: 'employee_absence_requests.json', orderBy: 'created_at' },
+  // Hours an employee reported through their own login, with the employer's
+  // decision: the underlag behind approved salary_worked_days rows.
+  { name: 'employee_worked_hours_reports', file: 'employee_worked_hours_reports.json', orderBy: 'created_at' },
   // Cutover state (payroll gap-closure 2.1): part of the payroll underlag a
   // switching company brings; belongs in the archive like the run data it
   // seeds.
@@ -1380,6 +1385,14 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   // to the bank: underlag for the salary payments, BFL 7 kap. 1 §.
   { name: 'salary_payment_files', file: 'salary_payment_files.json', orderBy: 'generated_at' },
   { name: 'shift_premium_rules', file: 'shift_premium_rules.json' },
+  // The company's pay types (löneartsregister): what a payslip line's
+  // pay_type_id names.
+  { name: 'salary_pay_types', file: 'salary_pay_types.json' },
+  // Pay inputs another system sent (OB, overtime, bonus, traktamente): the
+  // underlag behind the payslip lines whose source_pay_input_id names them.
+  { name: 'salary_pay_inputs', file: 'salary_pay_inputs.json', orderBy: 'created_at' },
+  { name: 'salary_pay_code_maps', file: 'salary_pay_code_maps.json', orderBy: 'created_at' },
+  { name: 'salary_payslip_checks', file: 'salary_payslip_checks.json', orderBy: 'checked_at' },
   { name: 'agi_declarations', file: 'agi_declarations.json', orderBy: 'created_at' },
   // Every AGI kvittens as received, an original's beside its correction's:
   // the filing receipts, kept as received (BFL 7 kap. 1 §).
@@ -1508,6 +1521,9 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   { name: 'contract_revenue_contracts', file: 'contract_revenue_contracts.json', orderBy: 'created_at' },
   { name: 'contract_revenue_bookings', file: 'contract_revenue_bookings.json', orderBy: 'created_at' },
   { name: 'journal_entry_no_doc_required', file: 'journal_entry_no_doc_required.json', pageKey: 'journal_entry_id' },
+  // The buyer named on an EU sale booked without a register invoice: the
+  // periodisk sammanställning files the sale under it (SFL 35 kap 2 §).
+  { name: 'journal_entry_eu_buyers', file: 'journal_entry_eu_buyers.json', orderBy: 'created_at' },
   { name: 'rot_rut_payout_requests', file: 'rot_rut_payout_requests.json', orderBy: 'created_at' },
   // No `denormalize`: rot_rut_payout_requests has no currency column either.
   // A HUS-avdrag claim to Skatteverket is SEK by statute, so there is no unit
@@ -1518,6 +1534,7 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   // the allmännyttig statement, the exempt/taxable/shared treatment per
   // account and the ruta overrides. The bridge from the books to the return.
   { name: 'ink3_underlag_inputs', file: 'ink3_underlag_inputs.json', orderBy: 'created_at' },
+  { name: 'ink2_declaration_inputs', file: 'ink2_declaration_inputs.json', orderBy: 'created_at' },
   // What an enskild firma's owner entered for the NE-bilaga sida 2 per
   // räkenskapsår: egenavgift category, kapitalunderlag, earlier funds and the
   // figures last year's declaration handed on. The bridge from the books to
@@ -1535,6 +1552,10 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
   { name: 'fiscal_period_frameworks', file: 'fiscal_period_frameworks.json', orderBy: 'created_at' },
   { name: 'annual_report_versions', file: 'annual_report_versions.json', orderBy: 'created_at' },
   { name: 'annual_report_validation_runs', file: 'annual_report_validation_runs.json', orderBy: 'created_at' },
+  // Who approved which step of the nine-step årsredovisning and when, with a
+  // fingerprint of what the step showed: the review trail before the version
+  // was locked.
+  { name: 'annual_report_step_approvals', file: 'annual_report_step_approvals.json', orderBy: 'created_at' },
   { name: 'arsredovisning_signature_requests', file: 'arsredovisning_signature_requests.json', orderBy: 'created_at' },
   // BankID signing (lib/signing): which document was sent for signing, to
   // whom, and who signed when with which BankID name. The signed copy and the
@@ -1547,7 +1568,7 @@ export const MASTER_DATA_DUMP_TABLES: MasterDataTableSpec[] = [
     file: 'signing_request_signers.json',
     orderBy: 'created_at',
     columns:
-      'id, company_id, signing_request_id, position, name, email, role_label, user_id, lock_kind, annual_report_signature_id, link_sent_at, last_reminded_at, status, signed_at, bankid_given_name, bankid_surname, user_visible_data, declined_at, decline_reason, created_at, updated_at',
+      'id, company_id, signing_request_id, position, name, email, role_label, user_id, lock_kind, annual_report_signature_id, link_sent_at, last_reminded_at, first_opened_at, status, signed_at, bankid_given_name, bankid_surname, user_visible_data, declined_at, decline_reason, created_at, updated_at',
   },
   { name: 'arsredovisning_submissions', file: 'arsredovisning_submissions.json' },
   // The förenklat årsbokslut's own inputs per räkenskapsår (BFNAR 2010:1):
@@ -1604,6 +1625,8 @@ export const ARCHIVE_COVERED_ELSEWHERE_TABLES: Record<string, string> = {
  * a portable räkenskapsinformation backup.
  */
 export const ARCHIVE_EXCLUDED_TABLES: Record<string, string> = {
+  company_features: 'which product features operators switched on for the company; configuration of the installation, no accounting content',
+  company_free_email_months: 'how many emails a company without email_send sent each month (a counter for the free plan); the emails themselves are in the delivery logs',
   company_formations: 'the founder\'s draft before the company existed (answers, payment state); the company it set up exports its aktiebok, roles, verifikat and the founding documents themselves',
   ledger_account_days: 'sums of the journal per account and day, derived by triggers and rebuilt from it; the journal itself is exported',
   vat_eu_trade_fiscal_years: 'which räkenskapsår the nightly pass saw EU trade in, derived from the journal exported here; it only dates the helårsmoms deadline',
@@ -1644,8 +1667,10 @@ export const ARCHIVE_EXCLUDED_TABLES: Record<string, string> = {
   supplier_invoice_attest_mail_state: 'which attest mails (request, reminders, notices) have gone out for an invoice, so each goes once; mail bookkeeping, not räkenskapsinformation (the decisions are exported in supplier_invoice_attestations)',
   party_person_private: 'the personnummer (ciphertext and keyed HMAC) and postal address of the people in the aktiebok and the roles; personal data, never exported as a table (an owner or admin prints them in the aktiebok PDF)',
   party_person_private_history: 'the identity number (ciphertext) and postal address a holder in the aktiebok had before a change, kept ten years (ABL 5:3); personal data, never exported as a table',
+  ku_file_identifiers: 'the personnummer (ciphertext and keyed HMAC) and field 570 of each KU31 or KU20 kontrolluppgift a downloaded file carried, kept so a later file can withdraw one that no longer holds; personal data, never exported as a table (the dividends, the interest and the field 570 numbers are exported)',
   signing_signer_private: 'per signer the personnummer lock (hash and ciphertext) and the BankID signature with the full personnummer; operational personal data, never exported as a table (the signatures are in each completed request\'s evidence package, an archive document)',
   payment_signing_links: 'signing link tokens (secrets, hashed) for a basket of bank payments; expire in 72 hours, not räkenskapsinformation (the payment orders and their events, who approved and who signed, are exported)',
+  pending_operation_bankid_links: 'BankID links for proposals only a person decides (72 hours), and the BankID signature of each decision with the full personnummer; operational personal data, never exported as a table, not räkenskapsinformation (the payee decision itself is exported in supplier_payee_confirmations)',
   bank_connections: 'PSD2 connection state and tokens, not portable',
   bank_connection_psus: 'the personnummer (encrypted) a bank consent was created with, kept only to send it again on later calls to that consent; operational personal data, never exported, not räkenskapsinformation',
   payment_batch_psus: 'the personnummer (encrypted) a signing\'s bank payments were created with, and the IP address the signing was started from (cleared once none of its payments is at the bank), kept only to send them again on their status reads and cancels; operational personal data, never exported, not räkenskapsinformation (the payment orders and their events are exported)',
@@ -2023,12 +2048,13 @@ async function fetchPeriodAuditEntries(
     lineIds.push(...lines.map((r) => r.id))
   }
 
-  // write_audit_log derives company_id from the audited row, and
-  // journal_entry_lines has no such column, so line audit rows carry
-  // company_id NULL: a plain company filter would drop them. The record-id
-  // set above is already tenant-scoped; the OR admits NULL-company rows only
-  // for journal_entry_lines. Under RLS (manual download) those rows stay
-  // invisible; the service-role backup path (Drive cron) sees them.
+  // A line's audit row carries its verifikat's company (audit_booked_lines,
+  // 20261211055512). One written before that can carry company_id NULL, as
+  // journal_entry_lines has no such column: a plain company filter would
+  // drop it. The record-id set above is already tenant-scoped; the OR admits
+  // NULL-company rows only for journal_entry_lines. Under RLS (manual
+  // download) those rows stay invisible; the service-role backup path (Drive
+  // cron) sees them.
   const recordIds = [...entryIds, ...lineIds]
   for (let i = 0; i < recordIds.length; i += CHILD_FK_CHUNK) {
     const chunk = recordIds.slice(i, i + CHILD_FK_CHUNK)

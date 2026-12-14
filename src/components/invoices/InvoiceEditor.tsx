@@ -101,12 +101,11 @@ import { EditCustomerDialog } from '@/components/customers/EditCustomerDialog'
 import { BankDetailsSetupForm } from '@/components/invoices/BankDetailsSetupForm'
 import { InvoicePaymentDetailsPanel } from '@/components/invoices/InvoicePaymentDetailsPanel'
 import { FirstInvoiceLogoPrompt } from '@/components/invoices/FirstInvoiceLogoPrompt'
-import { useCompany, useCapability } from '@/contexts/CompanyContext'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { useAccounts, useArticles, useCompanySettings, useCustomers, useFiscalPeriods, usePaymentBankLedger } from '@/lib/reference-data/hooks'
 import { isInvoiceTypeEnabled } from '@/lib/invoices/invoice-type-toggles'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
-import { CAPABILITY } from '@/lib/entitlements/keys'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import {
   DEDUCTION_TYPES,
@@ -119,6 +118,7 @@ import {
   deductionLineIssues,
   deductionTypeForWorkType,
   gronTeknikWorkType,
+  laborCostShare,
   SCHABLON_WORK_TYPES,
   type DeductionType,
   type PriorYearDeductions,
@@ -127,8 +127,9 @@ import { UNDECRYPTABLE_PERSONAL_NUMBER_MASK } from '@/lib/customers/mask-persona
 import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { oreRoundingAccountOff } from '@/lib/bookkeeping/ledger-carried-sek'
 import { selfBilledSaleAmounts } from '@/lib/invoices/self-billed-amounts'
+import { selfBilledDocumentVoucherId } from '@/lib/invoices/self-billed-document'
 import type { SelfBilledInboxSource, SelfBilledReadingRow } from '@/components/invoices/editor/self-billed-reading'
-import { isFiscalYear, normalizeOrgNumber } from '@/lib/invariants'
+import { isFiscalYear } from '@/lib/invariants'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import AccrualPeriodControl from '@/components/bookkeeping/AccrualPeriodControl'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
@@ -189,6 +190,7 @@ import {
 import { fetchPeppolSending } from '@/lib/invoices/editor/peppol-sending'
 import { sendOrderForCustomer } from '@/lib/invoices/send-order'
 import { countTextRowsLeftOutOfPeppol } from '@/lib/invoices/peppol-lines'
+import { buyerPeppolRecipientLabel } from '@/lib/invoices/peppol-recipient-label'
 import { DIGITAL_MAILBOX_PROVIDER_NAMES, fetchActiveSendingProviders } from '@/lib/digital-mailboxes/sending-status'
 import {
   booksOnIssue as resolveBooksOnIssue,
@@ -458,7 +460,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // link status, bilagor) are left out, and the editor behaves as it does
   // when such a read fails (for #206).
   const isInvoicer = isInvoicerRole(role)
-  const hasEmailSend = useCapability(CAPABILITY.email_send)
+  const hasEmailSend = useEmailSending()
   const supabase = createClient()
   const locale = useLocale() as ErrorLocale
   const t = useTranslations('invoice_editor')
@@ -1586,33 +1588,42 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
 
   // Byte-identical to the previous "Lägg till rad" append defaults: the
   // DEFAULT VAT rate, never the widest permitted one (0% for a
-  // reverse-charge / export customer, 25% domestically).
+  // reverse-charge / export customer, 25% domestically). shouldFocus off:
+  // every caller places the caret itself, and react-hook-form's default would
+  // move it into the new row's description after render, so the next article
+  // typed after Enter landed in the row just added instead of the entry row.
   function appendProductRow(description: string) {
-    append({
-      line_type: 'product',
-      description,
-      quantity: 1,
-      unit: 'st',
-      unit_price: 0,
-      discount_percent: null,
-      vat_rate: vatRegistered ? vatRatePlan.defaultRate : 0,
-      article_id: null,
-      sales_order_item_id: null,
-      revenue_account: null,
-      deduction_type: null,
-      labor_hours: null,
-      work_type: null,
-      housing_designation: null,
-      apartment_number: null,
-      brf_org_number: null,
-      accrual_period_start: null,
-      accrual_period_end: null,
-      accrual_balance_account: null,
-      dimensions: null,
-    })
+    append(
+      {
+        line_type: 'product',
+        description,
+        quantity: 1,
+        unit: 'st',
+        unit_price: 0,
+        discount_percent: null,
+        vat_rate: vatRegistered ? vatRatePlan.defaultRate : 0,
+        article_id: null,
+        sales_order_item_id: null,
+        revenue_account: null,
+        deduction_type: null,
+        labor_hours: null,
+        work_type: null,
+        housing_designation: null,
+        apartment_number: null,
+        brf_org_number: null,
+        accrual_period_start: null,
+        accrual_period_end: null,
+        accrual_balance_account: null,
+        dimensions: null,
+      },
+      { shouldFocus: false },
+    )
   }
 
-  function commitEntryArticle(articleId: string) {
+  // focus 'entry' leaves the caret in the entry row for the next article;
+  // 'quantity' (Tab) puts it in the new row's Antal with the 1 selected. The
+  // input mounts on the next commit, hence the timeout.
+  function commitEntryArticle(articleId: string, focus: 'entry' | 'quantity' = 'entry') {
     const index = fields.length
     appendProductRow('')
     // applyArticle drives the exact same side effects as picking the article
@@ -1623,6 +1634,10 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     setEntryOpen(false)
     setEntryActiveIdx(-1)
     markRowSettled(index)
+    if (focus === 'quantity') {
+      window.setTimeout(() => setFocus(`items.${index}.quantity`, { shouldSelect: true }), 0)
+      return
+    }
     entryInputRef.current?.focus()
   }
 
@@ -1711,7 +1726,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // keyboard handlers and the "Lägg till rad" button so there is one rule for
   // what a commit means, whatever triggered it.
   function runEntryAction(action: EntryKeyAction, matches: ArticleOption[]) {
-    if (action.kind === 'article') commitEntryArticle(matches[action.index].id)
+    if (action.kind === 'article') commitEntryArticle(matches[action.index].id, action.focus)
     else if (action.kind === 'free_text') commitEntryFreeText(action.text)
   }
 
@@ -2525,6 +2540,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // Grön teknik names the property like ROT does, and never shares the
   // invoice with ROT/RUT (the form refuses the mix).
   const hasAnyGronTeknikLine = isInvoiceDoc && watchItems.some((i) => i.deduction_type === 'gron_teknik')
+  // A RUT schablontjänst deducts on half its price (IL 67 kap. 11 a §): say why.
+  const hasAnyRutSchablonLine =
+    isInvoiceDoc && watchItems.some((i) => i.deduction_type === 'rut' && laborCostShare('rut', i.work_type) < 1)
   // The kundkort's personnummer reaches this component as ciphertext (direct
   // table read) or as the masked display form (rows from the API), so the
   // editor can only know THAT the customer has one, never render it. Presence
@@ -2715,11 +2733,13 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       })
       // From the Inkorg (PH 325): the document is the sale's verifikation
       // (BFL 5 kap. 6 §), put on the verifikat the registration posted, which
-      // also takes it out of the Inkorg. Under kontantmetoden nothing is
-      // posted yet and the document stays for the payment. A link that fails
-      // leaves the invoice registered: the person adds the document from the
-      // verifikat (Välj befintligt underlag).
-      const journalEntryId: string | null = result.data?.journal_entry_id ?? null
+      // also takes it out of the Inkorg (lib/invoices/self-billed-document.ts,
+      // the rule the Underlag upload follows too). Under kontantmetoden
+      // nothing is posted yet and the document stays for the payment. A link
+      // that fails leaves the invoice registered: the person adds the
+      // document from the verifikat (Välj befintligt underlag).
+      // Registered a moment ago, so no credit note stands against it.
+      const journalEntryId = result.data ? selfBilledDocumentVoucherId(result.data, { creditNoteStands: false }) : null
       if (fromInbox && journalEntryId) {
         const linked = await fetch(`/api/documents/${encodeURIComponent(fromInbox.documentId)}/link`, {
           method: 'POST',
@@ -3492,6 +3512,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   const booksOnIssue = resolveBooksOnIssue(watchDocumentType, {
     accountingMethod,
     deferInvoiceBooking: companySettings?.defer_invoice_booking === true,
+    vatTreatment: headerVatTreatment,
   })
   const channelContext: ChannelContext = {
     documentType: watchDocumentType,
@@ -4041,7 +4062,8 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     confirmRows.push({
       label: tShell('confirm_row_channel'),
       value: tShell('confirm_channel_peppol', {
-        recipient: `0007:${normalizeOrgNumber(selectedCustomer?.org_number) ?? ''}`,
+        // Where the send addresses it: the card's own Peppol id, else 0007 and the org number.
+        recipient: buyerPeppolRecipientLabel(selectedCustomer),
       }),
     })
   } else if (confirmMailbox) {
@@ -5897,6 +5919,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                       <p>{t('deduction_card_description')}</p>
                       {hasAnyRotRutLine && <p>{t('deduction_labor_only_warning')}</p>}
                       {hasAnyGronTeknikLine && <p>{t('deduction_gron_teknik_base_hint')}</p>}
+                      {hasAnyRutSchablonLine && <p>{t('deduction_rut_schablon_hint')}</p>}
                     </div>
                   </HelpPopover>
                 </span>

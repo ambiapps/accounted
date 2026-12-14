@@ -19,7 +19,7 @@ import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { HOVER_REVEAL_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { SupplierInvoiceReviewContent } from '@/components/suppliers/SupplierInvoiceReviewContent'
 import { chartVatTreatmentsOf } from '@/lib/bookkeeping/vat-entries'
-import { isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
+import { historyExpenseAccount } from '@/lib/supplier-invoices/history-expense-account'
 import { supplierInvoiceBookingMoment, supplierInvoiceRegistrationDate } from '@/lib/bookkeeping/booking-mode'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import { accountNameForRow } from '@/lib/bookkeeping/account-descriptions'
@@ -52,6 +52,7 @@ import {
   type AccrualPanelValue,
 } from '@/lib/bookkeeping/accruals/account-suggestions'
 import { accrualCopyTargets, supplierLineAccrualRefusals } from '@/lib/bookkeeping/accruals/line-eligibility'
+import { invoiceAmountOfRows } from '@/lib/bookkeeping/accruals/stated-period'
 import {
   findReverseChargeAccountWarningRows,
   findUnflaggedForeignZeroVatRows,
@@ -84,7 +85,7 @@ import { VatRateCell, RcRateSelect, AmountCell } from '@/components/supplier-inv
 import { useSupplierInvoiceData } from '@/components/supplier-invoices/use-supplier-invoice-data'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
 import { isInvoiceTypeEnabled } from '@/lib/invoices/invoice-type-toggles'
-import { accountAfterInvoiceWords, useInboxPrefill, type InboxItemData } from '@/components/supplier-invoices/use-inbox-prefill'
+import { accountAfterInvoiceWords, ownRowAccrual, useInboxPrefill, type InboxItemData } from '@/components/supplier-invoices/use-inbox-prefill'
 import { accrualFrameworkOf, accrualThresholdSek } from '@/components/bookkeeping/accrual-k2-hint'
 import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
@@ -121,6 +122,7 @@ import {
   SpinnerIcon,
   TrashIcon,
 } from '@/components/icons'
+import { CURRENCIES } from '@/types'
 import type { Supplier, InvoiceExtractionResult } from '@/types'
 import { todayIsoStockholm, invoiceDueDate } from '@/lib/dates/iso'
 import { isIsoDateShaped } from '@/lib/invariants/iso-date'
@@ -225,10 +227,15 @@ export interface NewSupplierInvoiceFormProps {
   onCancel?: () => void
   /**
    * With an inbox item: the cost account of what was bought (the Inkorg's
-   * booking plan), put on every line the reading gives instead of leaving
-   * the account empty.
+   * booking plan), put on every line the reading gives that names no
+   * account of its own, instead of leaving the account empty.
    */
   prefillAccount?: string | null
+  /**
+   * With an inbox item: a supplier's credit note registered on its own, so
+   * the amounts its reading gives are put in the form below zero.
+   */
+  asCredit?: boolean
   /**
    * Dialog mode, without an inbox item: told the document id of the file
    * dropped into Underlag once it is stored (null when it is removed), so
@@ -244,6 +251,7 @@ export default function NewSupplierInvoiceForm({
   onCreated,
   onCancel,
   prefillAccount = null,
+  asCredit = false,
   onUnderlagDocument,
 }: NewSupplierInvoiceFormProps = {}) {
   const router = useRouter()
@@ -303,6 +311,14 @@ export default function NewSupplierInvoiceForm({
     fiscalYearOf(date)?.period_start ?? null
   // The accrual limit follows the framework too (K3: none).
   const accrualFramework = accrualFrameworkOf(useCompanyOptional()?.company)
+  /** The accrual limit of the fiscal year an invoice date is booked in; null under K3. */
+  const accrualLimitFor = (invoiceDate: string | null | undefined) =>
+    accrualThresholdSek({
+      entityType,
+      framework: accrualFramework,
+      fiscalYearStart: fiscalYearStartOf(invoiceDate),
+      fiscalYearEnd: fiscalYearOf(invoiceDate)?.period_end ?? null,
+    })
   const underlagRoute = underlagUploadRoute({ hasAiCapability: useCapability(CAPABILITY.ai) })
 
   const [defaultDims, setDefaultDims] = useState<Record<string, string>>({})
@@ -571,17 +587,12 @@ export default function NewSupplierInvoiceForm({
     onInvoiceTotal: handleInvoiceTotalPrefilled,
     onInvoiceVat: handleInvoiceVatPrefilled,
     prefillAccount,
+    asCredit,
     vatRegistered,
     reverseCharge: watchedReverseCharge,
     items: watchedItems,
     accounts,
-    accrualThresholdFor: (invoiceDate) =>
-      accrualThresholdSek({
-        entityType,
-        framework: accrualFramework,
-        fiscalYearStart: fiscalYearStartOf(invoiceDate),
-        fiscalYearEnd: fiscalYearOf(invoiceDate)?.period_end ?? null,
-      }),
+    accrualThresholdFor: accrualLimitFor,
   })
 
   // Returns true when the field currently matches whatever the AI wrote
@@ -847,11 +858,10 @@ export default function NewSupplierInvoiceForm({
           const json = await res.json()
           if (cancelled) return
           const match = json?.data
-          const debit: string | undefined = match?.template?.debit_account
-          const credit: string | undefined = match?.template?.credit_account
-          if (!match || (match.confidence ?? 0) < 0.5) return
-          // Settled on a bank or on a company card's liability account.
-          if (!debit || !/^[4-8]/.test(debit) || !credit || !(credit.startsWith('19') || isCardLedgerAccount(credit))) return
+          // Settled on a bank or on a company card's liability account: the
+          // one rule the inbox's ready proposal takes its account by too.
+          const debit = historyExpenseAccount(match)
+          if (!debit) return
           requestAccountFill(debit, match.template.counterparty_name)
         } catch {
           // Prefill is best-effort; the rows stay blank.
@@ -988,6 +998,29 @@ export default function NewSupplierInvoiceForm({
     }
   }
 
+  // The periodisering the editor's own first row takes from the reading on
+  // the form when that reading proposed no rows (an invoice read without
+  // lines): the row is then the whole invoice, on the net the total-first
+  // fill gives it (ownRowAccrual). Only while the underlag that was read is
+  // on the form.
+  function readingAccrualForOwnRow(net: number, accountNumber: string) {
+    const attachedItemId = inboxItemId ?? uploadedInboxItemId
+    if (!attachedItemId || accountByWords?.itemId !== attachedItemId) return null
+    const invoiceDate = getValues('invoice_date')
+    return ownRowAccrual(
+      extractedData,
+      { vatRegistered, reverseCharge: watchedReverseCharge },
+      { amount: net, account: accountNumber },
+      {
+        invoiceDate,
+        currency: getValues('currency'),
+        // An empty rate field parses to NaN, which reads as kronor not known yet.
+        exchangeRate: parseFloat(getValues('exchange_rate')),
+        thresholdSek: accrualLimitFor(invoiceDate),
+      },
+    )
+  }
+
   // Append a new kontering row for a committed account: the same side effects
   // as a manual pick on an existing row (description from the account name,
   // konto default moms), used by the ghost entry row and the supplier-default
@@ -1008,11 +1041,15 @@ export default function NewSupplierInvoiceForm({
     if (net != null) totalFillRef.current = net
     // A first row typed by hand is no reading's row.
     if (index === 0) readingRowsRef.current = false
+    // Born with the invoice's net, it takes the period a reading without
+    // lines states, as the rows a reading proposes take theirs.
+    const accrual = net != null ? readingAccrualForOwnRow(net, accountNumber) : null
     append({
       description,
       amount: net ?? 0,
       account_number: accountNumber,
       vat_rate: vatRate,
+      ...(accrual ?? {}),
       // Under reverse charge the row self-assesses at its default sats; a
       // row added without it gets one when reverse charge is switched on.
       ...(watchedReverseCharge ? { reverse_charge_rate: reverseChargeRateDefault(vatRate) } : {}),
@@ -1384,6 +1421,10 @@ export default function NewSupplierInvoiceForm({
         // enskild firma, K2 for aktiebolag.
         entityType={entityType}
         amount={item.amount || 0}
+        // The limit is measured on the invoice, the rows together as they
+        // book (K2 2.4): the moms a begränsat avdrag leaves as cost is in
+        // them. So the hint reads their sum, never the one row.
+        limitAmount={invoiceAmountOfRows(bookedItems.map((row) => row.amount || 0))}
         // Line amounts are in the invoice's currency; the K2 5 000 kr limit is
         // in SEK. The rate is the Riksbanken/manual one already on the form.
         // An empty field parses to NaN, which the control reads as "unknown"
@@ -1481,6 +1522,29 @@ export default function NewSupplierInvoiceForm({
     totalFillRef.current = net
     setValue('items.0.amount', net, { shouldDirty: true })
   }, [singleRowAmount, singleRowNet, watchedReverseCharge, setValue])
+
+  // A reading that lands on a form whose one row the person made already (an
+  // account picked while the document was read): a reading without lines
+  // proposes no rows, so the row stays, and it is the whole invoice while it
+  // is empty or holds the net the totals give. It takes the period the
+  // reading states (readingAccrualForOwnRow), once, as the reading lands,
+  // unless it has a periodisering or särskild löneskatt already. Typing
+  // Fakturabelopp later never puts a period on a row.
+  useEffect(() => {
+    if (prefillApplyCount === 0 || readingRowsRef.current) return
+    const rows = getValues('items') ?? []
+    const row = rows.length === 1 ? rows[0] : null
+    if (!row || row.accrual_balance_account != null || row.apply_slp) return
+    const net = totalFirstNetAt(row.vat_rate || 0)
+    if (net == null || ((row.amount || 0) !== 0 && row.amount !== net)) return
+    const accrual = readingAccrualForOwnRow(net, row.account_number || '')
+    if (!accrual) return
+    setValue('items.0.accrual_period_start', accrual.accrual_period_start, { shouldDirty: true })
+    setValue('items.0.accrual_period_end', accrual.accrual_period_end, { shouldDirty: true })
+    setValue('items.0.accrual_balance_account', accrual.accrual_balance_account, { shouldDirty: true })
+  // The form and the reading are read as they stand when the reading lands.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefillApplyCount])
 
   // Cross-check: client-only compare against the displayed payable and the
   // rows' moms; a mismatch renders field-adjacent, never blocks, never travels.
@@ -1859,7 +1923,7 @@ export default function NewSupplierInvoiceForm({
   }
 
   function buildPayload(data: FormData) {
-    return buildSupplierInvoicePayload(data, {
+    const payload = buildSupplierInvoicePayload(data, {
       inboxItemId: effectiveInboxItemId,
       uploadedDocumentId,
       oreRounding,
@@ -1869,6 +1933,8 @@ export default function NewSupplierInvoiceForm({
       statedVat,
       chartVatTreatments,
     })
+    // Says so to the convert endpoint, which otherwise refuses a credit note.
+    return asCredit ? { ...payload, own_credit: true } : payload
   }
 
   // An upload that went through the inbox pipeline submits through the same
@@ -1920,6 +1986,7 @@ export default function NewSupplierInvoiceForm({
     buildPayload,
     reset,
     finishCreate,
+    opensCreated: asCredit,
     documentUploadInProgress,
     documentUploadFailed,
     showNoPeriodWarning,
@@ -2071,11 +2138,15 @@ export default function NewSupplierInvoiceForm({
   const underlagCaption = !inboxItemId && extractionPhase === 'done' ? t('underlag_caption_done') : null
 
   // The primary action follows "Vem betalade?": a person -> book the utlägg,
-  // the company -> register and match the bank line, no one yet -> register.
+  // the company -> register and settle against the bank row the Inkorg
+  // already knows, or, with no row known, choose the row first (the click
+  // only opens the picker, use-supplier-invoice-submit), no one yet -> register.
   const primaryLabel = watchedPaidPrivately
     ? t('register_expense')
     : watchedPayer === 'company'
-      ? t('register_and_mark_paid')
+      ? settlesNow
+        ? t('register_and_mark_paid')
+        : t('choose_bank_row')
       : isEF
         ? t('register_invoice')
         : t('review_and_register')
@@ -2359,20 +2430,23 @@ export default function NewSupplierInvoiceForm({
               {/* Vem betalade? The same control as the Underlag pane: the
                   answer decides the credit account (2440, the bank line or a
                   person's liability) and the primary action in the footer. */}
-              <Controller
-                name="payer"
-                control={control}
-                render={({ field }) => (
-                  <PayerChoiceSelect
-                    id="si-payer"
-                    value={field.value}
-                    onChange={field.onChange}
-                    accountingMethod={accountingMethod}
-                    disabled={selfBilled}
-                    labelClassName="text-xs font-normal text-muted-foreground"
-                  />
-                )}
-              />
+              {/* Nobody has paid a credit note: it is set off from its own page. */}
+              {!asCredit && (
+                <Controller
+                  name="payer"
+                  control={control}
+                  render={({ field }) => (
+                    <PayerChoiceSelect
+                      id="si-payer"
+                      value={field.value}
+                      onChange={field.onChange}
+                      accountingMethod={accountingMethod}
+                      disabled={selfBilled}
+                      labelClassName="text-xs font-normal text-muted-foreground"
+                    />
+                  )}
+                />
+              )}
               {settleWith && inboxItemId && watchedPayer === 'company' && (
                 <p data-ph-mask="" className="text-xs text-muted-foreground">
                   {t('settle_with_bank_row', {
@@ -2955,12 +3029,9 @@ export default function NewSupplierInvoiceForm({
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="SEK">SEK</SelectItem>
-                          <SelectItem value="EUR">EUR</SelectItem>
-                          <SelectItem value="USD">USD</SelectItem>
-                          <SelectItem value="GBP">GBP</SelectItem>
-                          <SelectItem value="NOK">NOK</SelectItem>
-                          <SelectItem value="DKK">DKK</SelectItem>
+                          {CURRENCIES.map((code) => (
+                            <SelectItem key={code} value={code}>{code}</SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                     )}
@@ -3206,8 +3277,9 @@ export default function NewSupplierInvoiceForm({
         )
       })()}
 
-      {/* Bank transaction picker for "Registrera & markera som betald". The
-          target is the payable including the invoice rounding item. */}
+      {/* Bank transaction picker for "Välj bankrad…" (Företaget, no row
+          known). The target is the payable including the invoice rounding
+          item. */}
       <BankTransactionPicker
         open={showBankPicker}
         onOpenChange={setShowBankPicker}

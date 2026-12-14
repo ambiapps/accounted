@@ -7,16 +7,15 @@ import type {
   VatRevenueAccountWithoutRuta,
   VatAccountWithoutRuta,
 } from '@/types'
-import { multiplyOre, ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
-import { VAT_ACCOUNT_TABLE } from '@/lib/vat/moms-box-mapping'
+import { multiplyOre, roundOre } from '@/lib/money'
+import { isRevenueAccountReadByNumber, VAT_ACCOUNT_TABLE } from '@/lib/vat/moms-box-mapping'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { VatCheckAccountTotals } from './vat-declaration-checks'
 import { rcBasisTotalsByRate } from './vat-filing-gate'
 import {
   fetchDynamicVatAccounts,
-  isUnclassifiedRevenueAccount,
+  revenueAccountNeedsVatCode,
   type DynamicVatAccounts,
-  type VatAccountClassificationRow,
 } from './vat-revenue-accounts'
 import { createLogger } from '@/lib/logger'
 import { codedRefusal } from '@/lib/errors/refusal'
@@ -31,6 +30,9 @@ const log = createLogger('reports/vat-declaration')
 // Calendar period bounds are shared with periodisk sammanställning; re-exported
 // because callers have always imported them from here.
 export { calculatePeriodDates }
+// The kontoplan half of revenueAccountsWithoutRuta, kept where the account
+// classification is so the import wizard can read it without this module.
+export { revenueAccountNeedsVatCode }
 
 /**
  * Calculate VAT declaration (Momsdeklaration) for a given period.
@@ -790,6 +792,31 @@ function rcInputTotals(
   return pair
 }
 
+/** BAS 2616/2626/2636, utgående moms VMB 25/12/6 %, and the rate key of the ruta each one files in. */
+const VMB_OUTPUT_VAT_RATE_BY_BOX: Readonly<Partial<Record<keyof VatDeclarationRutor, 'r25' | 'r12' | 'r6'>>> = {
+  ruta10: 'r25', ruta11: 'r12', ruta12: 'r6',
+}
+const VMB_OUTPUT_VAT_ACCOUNTS: ReadonlySet<string> = new Set(['2616', '2626', '2636'])
+
+/**
+ * The period's VMB output VAT per momssats, for `VatDeclaration.vmbOutputVatByRate`:
+ * what 2616/2626/2636 add to rutor 10-12, read through vatRutaContributions so
+ * an account the company routed to another ruta (a momsruta of its own) is not
+ * read as VMB moms.
+ */
+export function vmbOutputVatByRate(
+  totals: Map<string, { debit: number; credit: number }>,
+  dynamicVatAccounts?: DynamicRutaAccounts,
+): { r25: number; r12: number; r6: number } {
+  const byRate = { r25: 0, r12: 0, r6: 0 }
+  for (const contribution of vatRutaContributions(totals, dynamicVatAccounts)) {
+    if (!VMB_OUTPUT_VAT_ACCOUNTS.has(contribution.account_number)) continue
+    const rate = VMB_OUTPUT_VAT_RATE_BY_BOX[contribution.box]
+    if (rate) byRate[rate] = roundOre(byRate[rate] + contribution.amount)
+  }
+  return byRate
+}
+
 /**
  * Rebuild the per-account totals map `runVatDeclarationChecks` takes as its
  * optional second argument, from a declaration that may have arrived as JSON
@@ -804,38 +831,6 @@ export function rcInputTotalsFromDeclaration(
 ): VatCheckAccountTotals | undefined {
   const pair = declaration.rcInputAccountTotals
   return pair ? new Map(Object.entries(pair)) : undefined
-}
-
-/**
- * Class 3 accounts that are not omsättning at all and that Accounted's own
- * flows book without moms on ordinary sales and payments: 3740 Öres- och
- * kronutjämning (invoice and payment rounding, the momsredovisning's own
- * rounding line) and 3960 Valutakursvinster (exchange differences on
- * receivables and payables). Neither belongs in any ruta and no momskod fits
- * them, so listing them in REVENUE_ACCOUNT_WITHOUT_RUTA would fire for nearly
- * every invoicing company every period with advice that cannot be followed.
- * Any other account that is not a sale is silenced by setting momssats 0 %.
- */
-const NON_TURNOVER_REVENUE_ACCOUNTS: ReadonlySet<string> = new Set([
-  ORE_ROUNDING_ACCOUNT,
-  '3960',
-])
-
-/** A class 3 account the declaration needs no momskod for: a ruta sums it by its number, or it carries no omsättning. */
-function isRevenueAccountReadByNumber(account: string): boolean {
-  return Boolean(ACCOUNT_RUTA[account]) || NON_TURNOVER_REVENUE_ACCOUNTS.has(account)
-}
-
-/**
- * Whether a class 3 account needs a momskod before the declaration can read
- * it: no momskod, no momssats (configured, or inferred from its number and
- * name), not summed by its number and not an account without omsättning. The
- * account's half of revenueAccountsWithoutRuta, which adds the period's
- * balance: the same resolution fetchDynamicVatAccounts runs, for a caller
- * that holds the kontoplan and no period (the import result of the books act).
- */
-export function revenueAccountNeedsVatCode(row: VatAccountClassificationRow): boolean {
-  return isUnclassifiedRevenueAccount(row) && !isRevenueAccountReadByNumber(row.account_number)
 }
 
 /**
@@ -1247,6 +1242,9 @@ export async function computeVatDeclaration(
     // Per-momssats RC basis balances (44xx/45xx), the downgrade evidence for
     // the per-voucher gap tiering: see VatDeclaration.rcBasisByRate.
     rcBasisByRate: rcBasisTotalsByRate(totals, dynamicVatAccounts),
+    // The VMB moms on 2616/2626/2636, for VMB_BASE_VAT_MISMATCH: see
+    // VatDeclaration.vmbOutputVatByRate.
+    vmbOutputVatByRate: vmbOutputVatByRate(totals, dynamicVatAccounts),
     // Class 3 balances that reach no ruta, for REVENUE_ACCOUNT_WITHOUT_RUTA:
     // see VatDeclaration.revenueAccountsWithoutRuta.
     revenueAccountsWithoutRuta: revenueAccountsWithoutRuta(totals, dynamicVatAccounts, customerLoss),

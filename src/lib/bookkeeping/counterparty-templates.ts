@@ -40,6 +40,7 @@ import { grossVat, rateOfStatedVat, treatmentForRate } from '@/lib/bookkeeping/g
 import { stripBankNoise as stripBankMethodPhrases } from './booking-templates'
 import { bankSideOf, isMoneyLedger, learnableBankPair, settleBankLeg, type BankSide } from './bank-leg'
 import { isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
+import { invoicePairLedger } from './invoice-clearing'
 import { isSkatteverketPayment } from './skatteverket-payment'
 import { createLogger } from '@/lib/logger'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
@@ -56,6 +57,7 @@ import type {
   VatTreatment,
 } from '@/types'
 import type { SIEVoucher } from '@/lib/import/types'
+import { FOOD_SIX_PERCENT_FROM } from './food-vat-rate'
 
 const log = createLogger('counterparty-templates')
 
@@ -417,7 +419,7 @@ export const UNKNOWN_VAT = 'unknown' as const satisfies TemplateVatTreatment
  * review-gated until a post-transition approval refreshes last_seen_date
  * (re-approval keeps 12%, a correction relearns 6%).
  */
-const REDUCED_12_TRANSITION_DATE = '2026-04-01'
+const REDUCED_12_TRANSITION_DATE = FOOD_SIX_PERCENT_FROM
 
 function isStaleReduced12Match(
   hasReduced12: boolean,
@@ -454,6 +456,22 @@ export async function findCounterpartyTemplate(
 ): Promise<CounterpartyTemplateMatch | null> {
   const results = await findCounterpartyTemplatesBatch(supabase, companyId, [transaction])
   return results.get(transaction.id) ?? null
+}
+
+/**
+ * The counterparty template a name matches, by the same tiers a bank row is
+ * matched by: the matcher reads only `merchant_name || description` and `id`
+ * off the row, so the name goes in as a probe row's description. What the
+ * supplier invoice form's history prefill and the inbox's ready proposal
+ * read for a supplier without a default account.
+ */
+export async function findCounterpartyTemplateForName(
+  supabase: SupabaseClient,
+  companyId: string,
+  name: string,
+): Promise<CounterpartyTemplateMatch | null> {
+  const probe = { id: 'probe', merchant_name: null, description: name } as unknown as Transaction
+  return findCounterpartyTemplate(supabase, companyId, probe)
 }
 
 /**
@@ -1980,6 +1998,32 @@ export async function upsertCounterpartyTemplate(
     // Booked on this template: the lines are its replay, moms included.
     momsAsTemplate: !!existing && existing.id === options.bookedOnTemplateId,
   }, existing, moneyLedgers)
+}
+
+/**
+ * Whether a booking on a clearing account (2440, 1510) pays invoices the row's
+ * counterpart was learned from (invoicePairLedger). It then teaches nothing,
+ * as a bank link to such a verifikat does (clearsAnInvoice): learned, the
+ * payment replaced the pair that knows the invoices' cost account, and after a
+ * few of them the counterpart booked a clearing from the row with no invoice
+ * behind it. A failed read teaches nothing either.
+ */
+export async function paysLearnedInvoices(
+  supabase: SupabaseClient,
+  companyId: string,
+  transaction: Transaction,
+  clearingAccount: string,
+): Promise<boolean> {
+  try {
+    const match = await findCounterpartyTemplate(supabase, companyId, transaction)
+    return !!match && invoicePairLedger(match.template) === clearingAccount
+  } catch (err) {
+    log.warn('learned counterpart read failed; the clearing booking teaches nothing', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return true
+  }
 }
 
 /**

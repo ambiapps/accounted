@@ -11,13 +11,15 @@ import { byraPriceIdFor, loadByraAccess, teamSubscriptionOpen } from '@/lib/byra
 import { readTeamSubscription } from '@/lib/stripe/team-subscription'
 import { loadByraPrice } from '@/lib/byra-billing/price'
 import { byraPriceView, companyOwnPriceView, type ClientsAccessView } from '@/lib/byra-billing/view'
+import { readClientSort } from '@/lib/clients/aggregate'
 import { fetchClientOverview } from '@/lib/clients/fetch-client-overview'
-import { loadLatestKycByCompany } from '@/lib/clients/kyc'
+import { hasFormerKycClients, loadLatestKycByCompany } from '@/lib/clients/kyc'
 import { listTakeInCandidates, takeInNotice } from '@/lib/clients/take-in'
 import { getStripe } from '@/lib/stripe/client'
 import { createServiceClient } from '@/lib/supabase/server'
 import { createLogger } from '@/lib/logger'
 import { formatDateLong, formatKronor } from '@/lib/utils'
+import type { UserUiState } from '@/types'
 import { getDashboardAuthContext } from '../request-context'
 import ClientsTable from './ClientsTable'
 import NewClientCompanyButton from './NewClientCompanyButton'
@@ -44,7 +46,13 @@ export default async function ClientsPage({
     redirect('/login')
   }
 
-  const overview = await fetchClientOverview(supabase, user.id, { includeAttest: true })
+  // The person's chosen order for the list (ui_state.client_sort), read
+  // beside the overview so the first paint is already in that order. A failed
+  // read leaves the urgency order.
+  const [overview, { data: preferences }] = await Promise.all([
+    fetchClientOverview(supabase, user.id, { includeAttest: true }),
+    supabase.from('user_preferences').select('ui_state').eq('user_id', user.id).maybeSingle(),
+  ])
   if (!overview) {
     // Not a byrå team member: the cockpit is byrå-exclusive in v1.
     redirect('/')
@@ -82,6 +90,17 @@ export default async function ClientsPage({
     log.warn('customer due diligence read failed: the column is left out', { error: error instanceof Error ? error.message : String(error) })
     return null
   })
+
+  // Whether the team has a record of a former client (left the team or
+  // deleted), for the link to Tidigare klienter: one row at most, on the
+  // person's session, which reaches such records for owners and admins only.
+  // Best-effort: a failed read leaves the link out.
+  const formerRead = canCreate
+    ? hasFormerKycClients(supabase, overview.team.id).catch((error: unknown) => {
+        log.warn('former clients read failed: the link is left out', { error: error instanceof Error ? error.message : String(error) })
+        return false
+      })
+    : Promise.resolve(false)
 
   // Who pays for each client's full access (lib/byra-billing), where byrå
   // billing is on. The overview above checked the byrå membership; the
@@ -140,6 +159,7 @@ export default async function ClientsPage({
   const paidReturn = (await searchParams).access === 'paid'
   const takeIn = await takeInRead
   const kyc = await kycRead
+  const hasFormer = await formerRead
   const accessShown = showAccess ? access : null
 
   // One attention line at a time: back from Stripe, the card line; then the
@@ -175,6 +195,11 @@ export default async function ClientsPage({
                 <Link href="/clients/billing">{t('billing_link')}</Link>
               </Button>
             )}
+            {hasFormer && (
+              <Button size="toolbar" variant="ghost" asChild>
+                <Link href="/clients/former">{t('former_link')}</Link>
+              </Button>
+            )}
             {canCreate && <TakeInCompanyButton />}
             {canCreate && <NewClientCompanyButton />}
           </div>
@@ -206,6 +231,7 @@ export default async function ClientsPage({
         canCreate={canCreate}
         access={showAccess ? access : null}
         kyc={kyc}
+        initialSort={readClientSort((preferences?.ui_state as UserUiState | null | undefined)?.client_sort)}
       />
     </div>
   )

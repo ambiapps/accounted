@@ -1,6 +1,11 @@
 {
   "buildCommand": "NODE_OPTIONS=--max-old-space-size=12288 npm run build",
   "regions": ["arn1"],
+  "git": {
+    "deploymentEnabled": {
+      "gh-readonly-queue/**": false
+    }
+  },
   "crons": [
     {
       "path": "/api/import/sie/invariants/cron",
@@ -13,6 +18,14 @@
     {
       "path": "/api/deadlines/status/cron",
       "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/salary/auto-runs/cron",
+      "schedule": "0 5 * * *"
+    },
+    {
+      "path": "/api/signing-requests/reminders/cron",
+      "schedule": "0 7 * * *"
     },
     {
       "path": "/api/invoices/recurring/cron",
@@ -125,6 +138,10 @@
     {
       "path": "/api/extensions/skatteverket/vat/kvittenser/cron",
       "schedule": "30 */2 * * *"
+    },
+    {
+      "path": "/api/extensions/bolagsverket/arelle-validator/cron",
+      "schedule": "8-59/15 * * * *"
     },
     {
       "path": "/api/webhooks/dispatch/cron",

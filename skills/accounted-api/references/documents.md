@@ -20,14 +20,14 @@ Returns document metadata (file name, MIME type, size, SHA-256, version, upload 
 **Pitfalls:**
 - linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one.
 - Dates filter the upload time in UTC, not the invoice date on the document.
-- doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.
+- doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.
 - A type is a person's (PUT /documents/{id}/type, Dokument) or the reading's, which can be wrong: check the text (GET /documents/{id}?include=text) before acting on it.
 - The page is in data.documents with data.next_cursor; a cursor that no longer decodes starts from the first page.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
 | `companyId` | path | `string` | yes |  |
-| `doc_type` | query | `"supplier_invoice" \| "receipt" \| "credit_note" \| "customer_invoice" \| "bank_statement" \| "tax_account_statement" \| "agreement.lease" \| "agreement.loan" \| "agreement.rental" \| "agreement.insurance" \| "agreement.employment" \| "agreement.shareholder" \| "agreement.investment" \| "agreement.customer" \| "agreement.subscription" \| "agreement.other" \| "registration.bolagsverket" \| "filing.bolagsverket" \| "decision.skatteverket" \| "minutes.board" \| "minutes.agm" \| "share_register" \| "share_subscription_list" \| "annual_report" \| "other" \| "agreements" \| "authority" \| "corporate" \| "receipts" \| "supplier_invoices" \| "customer_invoices" \| "bank_statements" \| "untyped"` | no | Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other), or with no type (untyped). Default: all. |
+| `doc_type` | query | `"supplier_invoice" \| "receipt" \| "credit_note" \| "customer_invoice" \| "bank_statement" \| "tax_account_statement" \| "payslip" \| "agreement.lease" \| "agreement.loan" \| "agreement.rental" \| "agreement.insurance" \| "agreement.employment" \| "agreement.shareholder" \| "agreement.investment" \| "agreement.customer" \| "agreement.subscription" \| "agreement.other" \| "registration.bolagsverket" \| "filing.bolagsverket" \| "decision.skatteverket" \| "minutes.board" \| "minutes.agm" \| "share_register" \| "share_subscription_list" \| "annual_report" \| "other" \| "agreements" \| "authority" \| "corporate" \| "receipts" \| "supplier_invoices" \| "customer_invoices" \| "bank_statements" \| "payroll" \| "untyped"` | no | Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other), or with no type (untyped). Default: all. |
 | `linked` | query | `"true" \| "false"` | no | true = only documents linked to a verifikat, false = only unlinked ones. Default: both. |
 | `journal_entry_id` | query | `string` | no | Only the documents of this verifikat. |
 | `uploaded_from` | query | `string` | no | Uploaded on or after this date (UTC). |
@@ -565,7 +565,7 @@ Example response `200`:
 **Set what an archived document is (its type in Dokument).**
 `scope:documents:write · risk:low · idempotent · dry-run · reversible`
 
-A person's type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (minutes.board, minutes.agm, share_register, share_subscription_list, annual_report to Bolagshandlingar). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.
+A person's type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (minutes.board, minutes.agm, share_register, share_subscription_list, annual_report to Bolagshandlingar, payslip to Lön). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.
 
 **Use when:** A document sits under Utan typ or under the wrong type, e.g. board or general meeting minutes uploaded through the API.
 **Do not use for:** Booking a document (that is the inbox and the verifikat), or linking it to a verifikat (POST /documents/{id}/link, accounted_link_document_to_voucher).
@@ -585,7 +585,7 @@ A person's type, as "Ändra typ" in Dokument: it becomes the current classificat
 Request body:
 ```ts
 {
-  doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other"
+  doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "payslip" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other"
 }
 ```
 
@@ -602,7 +602,7 @@ Response `200`:
 {
   data: {
     document_id: string,
-    doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other",
+    doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "payslip" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other",
     previous_doc_type: string | null
   },
   meta: {
@@ -867,14 +867,14 @@ Example response `200`:
 **Read one inbox item with its full reading and e-mail text.**
 `scope:documents:read · risk:low · idempotent`
 
-Returns the item's summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document's file name. When the item has no reading of its own, the document's reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link. bank_match_no_match_reason says why the last check found none.
+Returns the item's summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document's file name. When the item has no reading of its own, the document's reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link. bank_match_no_match_reason says why the last check found none. accrual_suggestion is the service period the reading states that converting will periodise.
 
 **Use when:** You are about to correct the reading, convert the item to a supplier invoice or match it, and need every field.
 **Do not use for:** Scanning the queue (GET /inbox-items) or downloading the file (GET /documents/{id}/download).
 
 **Pitfalls:**
 - extracted_data is what was read, not what was booked: check it against the document before converting.
-- extracted_data.sellerIsOwnCompany true (with documentKind other and an empty supplier) means the seller on the document is the company itself: its own sales invoice, not a purchase. Never convert it to a supplier invoice or book a cost from it; link it to the payment it brought in, or leave it. If the reading got it wrong and the document is a purchase, say so through PATCH /inbox-items/{id}: the seller it really names and its documentKind.
+- extracted_data.sellerIsOwnCompany true (with documentKind other and an empty supplier) means the seller on the document is the company itself: its own sales invoice, not a purchase. Never convert it to a supplier invoice or book a cost from it; link it to the payment it brought in, or leave it. If the reading got it wrong and the document is a purchase, say so through PATCH /inbox-items/{id}: the seller it really names and its documentKind. The other way round, a självfaktura the customer issued in the company's name that reads with the customer as the seller is no purchase either: PATCH /inbox-items/{id} with sellerIsOwnCompany true.
 - email_body_text can carry personal data: do not copy it into notes or descriptions.
 - An id from another company answers 404 INBOX_ITEM_NOT_FOUND.
 - reading.fields holds only fields something read; evidence is never the model's own confidence, and a value a person cleared is null with source person.
@@ -922,7 +922,8 @@ Response `200`:
     intake_source: "intake_email" | "mailbox" | "whatsapp" | "upload" | "peppol" | "partner_api" | "mcp" | "migration" | "system" | "bank_feed" | "bank_file" | "sie" | "billo" | "kivra" | "paypal" | "portal" | null,
     reading?: { document_id: string | null, inbox_item_id: string | null, fields: { seller_name?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_legal_registration_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_vat_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_country_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, document_type?: { value: "receipt" | "supplier_invoice" | "credit_note" | "government_letter" | "other" | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_type_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_number?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_issue_date?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_due_date?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_currency_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, amount_due_for_payment?: { value: number | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, vat_breakdown?: { value: { vat_category_rate: number, vat_category_taxable_amount: number, vat_category_tax_amount: number, vat_category_code?: string }[] | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, remittance_information?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_bankgiro?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_plusgiro?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_iban?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_service_provider_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, preceding_invoice_reference?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_lines?: { value: { invoice_line_identifier: string | null, item_name: string, invoiced_quantity: number, item_net_price: number | null, invoice_line_net_amount: number, invoiced_item_vat_category_code: string | null, invoiced_item_vat_rate: number | null }[] | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] } }, door: { intake_source: "intake_email" | "mailbox" | "whatsapp" | "upload" | "peppol" | "partner_api" | "mcp" | "migration" | "system" | "bank_feed" | "bank_file" | "sie" | "billo" | "kivra" | "paypal" | "portal" | null, sender: string | null, received_at: string | null }, notes: ("origin_unknown" | "agent_reading" | "structured_source_missing")[] },
     bank_match: { transaction_id: string, date: string, amount: number, currency: string, counterparty: string | null, basis: "rule_ocr_reference" | "rule_amount_date" | "rule_counterparty", evidence_level: "exakt" | "stark" | "trolig" | "mojlig" } | null,
-    bank_match_no_match_reason: "not_searchable" | "no_bank_row" | "several_bank_rows" | "other_underlag" | "no_agreement" | null
+    bank_match_no_match_reason: "not_searchable" | "no_bank_row" | "several_bank_rows" | "other_underlag" | "no_agreement" | null,
+    accrual_suggestion: { period_start: string, period_end: string, months: number, limit_sek: number | null, note: string } | null
   },
   meta: {
     request_id: string,
@@ -1009,7 +1010,7 @@ Example response `200`:
 **Correct fields of an inbox item's reading (supplier, invoice, totals).**
 `scope:documents:write · risk:low · idempotent · dry-run · reversible`
 
-Merges the given fields into the item's extracted_data: documentKind (what the document is), supplier (name, orgNumber, vatNumber, address, bankgiro, plusgiro), invoice (invoiceNumber, invoiceDate, dueDate, paymentReference, currency, creditedInvoiceNumber) and totals (subtotal, vatAmount, total). Fields not named are kept, line items and the VAT breakdown included; null clears a field. A hand-set total becomes a verified total. Answers the merged reading. Idempotent. Dry-runnable.
+Merges the given fields into the item's extracted_data: documentKind (what the document is), sellerIsOwnCompany (true: the seller on the document is the company itself, e.g. a självfaktura its customer issued in its name; the reading becomes the company's own sales document, documentKind other and an empty supplier), supplier (name, orgNumber, vatNumber, address, bankgiro, plusgiro), invoice (invoiceNumber, invoiceDate, dueDate, paymentReference, currency, creditedInvoiceNumber) and totals (subtotal, vatAmount, total). Fields not named are kept, line items and the VAT breakdown included; null clears a field. A hand-set total becomes a verified total. Answers the merged reading. Idempotent. Dry-runnable.
 
 **Use when:** The reading got a field wrong (total, date, invoice number) before the item is converted or matched.
 **Do not use for:** Replacing the whole reading from your own extraction pipeline (MCP accounted_set_inbox_extracted_data), or changing a registered supplier invoice.
@@ -1031,6 +1032,7 @@ Request body:
 ```ts
 {
   documentKind?: "receipt" | "supplier_invoice" | "credit_note" | "government_letter" | "other" | null,
+  sellerIsOwnCompany?: boolean,
   supplier?: {
     name?: string | null,
     orgNumber?: string | null,
@@ -1161,7 +1163,7 @@ Example response `200`:
 **Register a supplier invoice from an inbox item, with its document as underlag.**
 `scope:suppliers:write · risk:medium · idempotent · dry-run`
 
-Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item's document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken's rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer.
+Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item's document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken's rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them, and the pending operation then answers `supplier_invoice_id`, `inbox_item_id`, `registration_journal_entry_id` and `arrival_number` in `result`.
 
 **Use when:** An inbox item is a supplier invoice the company will pay later (leverantörsskuld).
 **Do not use for:** A receipt the company already paid (book it against the bank transaction), a purchase paid privately (POST /expense-claims), a supplier credit note (credit the invoice it references: POST /supplier-invoices/{id}/credit with inbox_item_id), or registering an invoice without an inbox item (POST /supplier-invoices).
@@ -1174,6 +1176,7 @@ Registers a supplier invoice (status registered, next ankomstnummer) from the gi
 - Reverse charge follows POST /supplier-invoices: an EU or non-EU supplier without reverse_charge defaults to it, vat_treatment follows the flag, the payable is the net, and a line with a vat_rate other than 0 returns 400 VALIDATION_ERROR. Send reverse_charge: false for a foreign supplier that charged its own or no VAT. Goods from an EU supplier take reverse_charge_kind: "eu_goods" (basis 4515, ruta 20); omitted books services (4535, ruta 21).
 - With dimensions enabled, an unknown or archived code in default_dimensions or items[].dimensions returns DIMENSION_VALIDATION_FAILED and registers nothing when the company books on registration; a company that defers booking meets it when the invoice is booked.
 - No fiscal year for invoice_date returns SI_CREATE_NO_FISCAL_PERIOD and registers nothing.
+- Periodisering from the underlag: a line that sends none of accrual_period_start, accrual_period_end and accrual_balance_account gets the service period the item's reading states (GET returns it as accrual_suggestion) when that spans two or more calendar months, the invoice, its lines together, is at or above the accrual limit of the fiscal year (K2 5 000 kr, 7 000 kr under BFNAR 2025:2; none under K3), the line is above zero and is not the öresavrundning (3740), there is no reverse charge and the company uses faktureringsmetoden. data.stated_period, and the dry-run preview, name the lines and the kronor of each month; a line whose months are closed is left in the invoice month and listed in stated_period.skipped. Send accrual_period_start: null to book a line in full.
 - account_number is a STRING ("6110"), never a number.
 
 | Parameter | In | Type | Required | Notes |
@@ -1181,6 +1184,7 @@ Registers a supplier invoice (status registered, next ankomstnummer) from the gi
 | `companyId` | path | `string` | yes |  |
 | `id` | path | `string` | yes |  |
 | `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
 
 Request body:
 ```ts
@@ -1190,7 +1194,7 @@ Request body:
   invoice_date: string,
   due_date?: string,
   delivery_date?: string | "",
-  currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD",
+  currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | "AUD",
   exchange_rate?: number,
   vat_treatment?: "standard_25" | "reduced_12" | "reduced_6" | "reverse_charge" | "export" | "exempt",
   reverse_charge?: boolean,
@@ -1232,7 +1236,8 @@ Response `200`:
     total: number,
     total_sek: number | null,
     registration_journal_entry_id: string | null,
-    inbox_item_id: string
+    inbox_item_id: string,
+    stated_period?: { accruals: { line_number: number, account_number: string, balance_account: string, period_start: string, period_end: string, months: { month: string, amount_sek: number }[] | null }[], skipped: { line_number: number, reason: "months_closed" | "period_refused" }[] }
   },
   meta: {
     request_id: string,
@@ -1657,12 +1662,13 @@ Example response `200`:
 **List the mails the company's inbox addresses received, newest first, with what became of each.**
 `scope:documents:read · risk:low · idempotent`
 
-The rows of the Inkomna mejl panel in the Inkorg: one per mail and inbox received in the last days (default 30, at most 365), at most 200, newest first. Each says what the mail became (outcome) and, per attachment, whether it was filed, a duplicate of a file already in the inbox, rejected, failed or ignored, with the inbox item it filed or joined. has_more is true when the window held more mails than were returned. No sender, subject or full address is kept.
+The rows of the Inkomna mejl panel in the Inkorg: one per mail and inbox received in the last days (default 30, at most 365), at most 200, newest first. Each says what the mail became (outcome) and, per attachment, whether it was filed, proposed (an SIE file that waits for approval), a duplicate of a file already in the inbox, rejected, failed or ignored, with the inbox item or proposal it became or joined. has_more is true when the window held more mails than were returned. No sender, subject or full address is kept.
 
 **Use when:** A mail sent to the inbox address does not show as an inbox item: check whether it arrived and what became of it.
 **Do not use for:** The inbox items themselves (GET /inbox-items) or the document archive (GET /documents).
 
 **Pitfalls:**
+- An SIE file that was proposed leaves no inbox item: its proposal is pending_operation_id. One the import would not take is rejected with the reason sie_refused, and its error row says why.
 - A mail whose attachments were all duplicates arrived but filed no new inbox item: its attachments name the existing item in inbox_item_id.
 - No row for a mail means it never reached Accounted (wrong address, or stopped before delivery), not that it was rejected: rejections are rows too.
 - One mail sent to two inboxes is two rows with the same email_id.
@@ -1678,7 +1684,7 @@ Response `200`:
   data: {
     days: number,
     has_more: boolean,
-    mails: { event_id: string, email_id: string, occurred_at: string, inbox_id: string | null, inbox_local_part: string | null, inbox_status: string | null, tags: string[], unknown_tag_count: number, kind_hint: string | null, tag_conflict: boolean, outcome: string, attachment_count: number, inbox_item_id: string | null, attachments: { attachment_id: string, outcome: string, inbox_item_id: string | null, reason: string | null, mime: string | null }[] }[]
+    mails: { event_id: string, email_id: string, occurred_at: string, inbox_id: string | null, inbox_local_part: string | null, inbox_status: string | null, tags: string[], unknown_tag_count: number, kind_hint: string | null, tag_conflict: boolean, outcome: string, attachment_count: number, inbox_item_id: string | null, attachments: { attachment_id: string, outcome: string, inbox_item_id: string | null, pending_operation_id: string | null, reason: string | null, mime: string | null }[] }[]
   },
   meta: {
     request_id: string,
@@ -1718,6 +1724,7 @@ Example response `200`:
             "attachment_id": "b41c…",
             "outcome": "duplicate",
             "inbox_item_id": "1b2c…",
+            "pending_operation_id": null,
             "reason": "duplicate_content",
             "mime": null
           }
@@ -1825,7 +1832,7 @@ Response `200`:
 ```ts
 {
   data: {
-    signing_requests: { signing_request_id: string, title: string, message: string | null, state: "open" | "completed" | "declined" | "cancelled" | "expired", document_id: string, document_sha256: string, annual_report_version_id: string | null, created_by: string, created_via: "app" | "api" | "mcp", created_at: string, expires_at: string, completed_at: string | null, declined_at: string | null, cancelled_at: string | null, signed_document_id: string | null, evidence_document_id: string | null, signers: { signer_id: string, position: number, name: string, email: string | null, role_label: string | null, user_id: string | null, annual_report_signature_id: string | null, lock: "none" | "member" | "personnummer", status: "pending" | "signed" | "declined", signed_at: string | null, bankid_name: string | null, declined_at: string | null, decline_reason: string | null, last_error_code: string | null, link_sent_at: string | null, last_reminded_at: string | null }[] }[]
+    signing_requests: { signing_request_id: string, title: string, message: string | null, state: "open" | "completed" | "declined" | "cancelled" | "expired", document_id: string, document_sha256: string, annual_report_version_id: string | null, created_by: string, created_via: "app" | "api" | "mcp", created_at: string, expires_at: string, completed_at: string | null, declined_at: string | null, cancelled_at: string | null, signed_document_id: string | null, evidence_document_id: string | null, signers: { signer_id: string, position: number, name: string, email: string | null, role_label: string | null, user_id: string | null, annual_report_signature_id: string | null, lock: "none" | "member" | "personnummer", status: "pending" | "signed" | "declined", signed_at: string | null, bankid_name: string | null, declined_at: string | null, decline_reason: string | null, last_error_code: string | null, link_sent_at: string | null, last_reminded_at: string | null, opened_at: string | null }[] }[]
   },
   meta: {
     request_id: string,
@@ -1878,7 +1885,8 @@ Example response `200`:
             "decline_reason": null,
             "last_error_code": null,
             "link_sent_at": "2026-10-25T09:00:01.000Z",
-            "last_reminded_at": null
+            "last_reminded_at": null,
+            "opened_at": "2026-10-25T10:12:40.000Z"
           }
         ]
       }
@@ -2038,7 +2046,7 @@ Response `200`:
     cancelled_at: string | null,
     signed_document_id: string | null,
     evidence_document_id: string | null,
-    signers: { signer_id: string, position: number, name: string, email: string | null, role_label: string | null, user_id: string | null, annual_report_signature_id: string | null, lock: "none" | "member" | "personnummer", status: "pending" | "signed" | "declined", signed_at: string | null, bankid_name: string | null, declined_at: string | null, decline_reason: string | null, last_error_code: string | null, link_sent_at: string | null, last_reminded_at: string | null }[]
+    signers: { signer_id: string, position: number, name: string, email: string | null, role_label: string | null, user_id: string | null, annual_report_signature_id: string | null, lock: "none" | "member" | "personnummer", status: "pending" | "signed" | "declined", signed_at: string | null, bankid_name: string | null, declined_at: string | null, decline_reason: string | null, last_error_code: string | null, link_sent_at: string | null, last_reminded_at: string | null, opened_at: string | null }[]
   },
   meta: {
     request_id: string,
@@ -2089,7 +2097,8 @@ Example response `200`:
         "decline_reason": null,
         "last_error_code": null,
         "link_sent_at": "2026-10-25T09:00:01.000Z",
-        "last_reminded_at": null
+        "last_reminded_at": null,
+        "opened_at": "2026-10-25T10:12:40.000Z"
       }
     ]
   },
@@ -2155,18 +2164,18 @@ Example response `200`:
 
 ### `POST /api/v1/companies/{companyId}/signing-requests/{id}/signers/{signerId}/remind`
 
-**Mail a pending signer again, once a day at most; the mail carries a new link and the old one stops working.**
+**Mail a pending signer again, once a day at most; the mail carries a new link, and the link they already have keeps working.**
 `scope:documents:write · risk:low · idempotent · dry-run`
 
-For an open request and a signer who has not signed and has an email. Refused while the signer is in a BankID signing right now. The answer carries the new link only when no mail went out. Dry-runnable.
+For an open request and a signer who has not signed and has an email. Refused while the signer is in a BankID signing right now. The answer carries the new link only when no mail went out. With revoke_earlier_links every link the signer already has stops working and the new one is mailed at once (no daily interval): use it when a link reached the wrong person. Dry-runnable.
 
-**Use when:** A signer has not signed after a while.
+**Use when:** A signer has not signed after a while, or a link of theirs reached the wrong person (revoke_earlier_links).
 **Do not use for:** A signer without an email (hand them the link you got at creation) or a closed request.
 
 **Pitfalls:**
-- SIGNING_REMIND_TOO_SOON: one mail per signer per 24 hours, the first mail included.
+- SIGNING_REMIND_TOO_SOON: one mail per signer per 24 hours, the first mail included (not for revoke_earlier_links).
 - SIGNING_SESSION_ACTIVE: the signer started BankID in the last few minutes; try later.
-- The old link stops working: only the newest link signs.
+- A signer without an email gets a new link in the answer instead, and their old link stops working.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -2175,6 +2184,18 @@ For an open request and a signer who has not signed and has an email. Refused wh
 | `signerId` | path | `string` | yes |  |
 | `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
 | `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{ revoke_earlier_links?: boolean }
+```
+
+Example request:
+```json
+{
+  "revoke_earlier_links": false
+}
+```
 
 Response `200`:
 ```ts

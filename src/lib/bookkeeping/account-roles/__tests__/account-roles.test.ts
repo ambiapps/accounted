@@ -34,6 +34,8 @@ const SE_EXPECTED: Record<AccountRole, { account: string; name: string }> = {
   payment_fees: { account: '6570', name: 'Bankkostnader' },
   operating_fx_gain: { account: '3960', name: 'Valutakursvinster på fordringar och skulder av rörelsekaraktär' },
   operating_fx_loss: { account: '7960', name: 'Valutakursförluster på fordringar och skulder av rörelsekaraktär' },
+  financial_fx_gain: { account: '8331', name: 'Valutakursvinster på kortfristiga fordringar och placeringar' },
+  financial_fx_loss: { account: '8336', name: 'Valutakursförluster på kortfristiga fordringar och placeringar' },
   input_vat_reverse_charge_foreign: { account: '2645', name: 'Beräknad ingående moms på förvärv från utlandet' },
   input_vat_reverse_charge_domestic: {
     account: '2647',
@@ -48,6 +50,7 @@ const SE_EXPECTED: Record<AccountRole, { account: string; name: string }> = {
   late_payment_interest_income: { account: '8313', name: 'Ränteintäkter från kortfristiga fordringar' },
   output_vat_reverse_charge_25: { account: '2614', name: 'Utgående moms omvänd betalskyldighet, 25 %' },
   payment_provider_balance: { account: '1686', name: 'Fordringar för kontokort och kuponger' },
+  staff_wellness: { account: '7699', name: 'Övriga personalkostnader' },
 }
 
 function caught(fn: () => unknown): AccountRoleError {

@@ -36,10 +36,9 @@ import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { lineBalance, storedLineAmount } from '@/lib/bookkeeping/line-balance'
 import { createClient } from '@/lib/supabase/client'
 import { getResponseErrorMessage } from '@/lib/errors/get-error-message'
-import { useCompany, useCapability } from '@/contexts/CompanyContext'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
-import { CAPABILITY } from '@/lib/entitlements/keys'
-import { creditBooksOriginalFirst, creditNoteNeedsJournalEntry, issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
+import { creditBooksOriginalFirst, creditNoteNeedsJournalEntry, invoiceBookingMoment, issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { getDeductionShareBookedByPayout } from '@/lib/invoices/rot-rut-payout-recognition'
 import { itemHasAccrual } from '@/lib/bookkeeping/accruals/account-suggestions'
 import { explainVatTreatment, requiresSwedishVatAcknowledgement } from '@/lib/invoices/vat-rules'
@@ -111,7 +110,7 @@ export default function SendInvoiceDialog({
   const supabase = createClient()
   const { company, role, isSandbox } = useCompany()
   const canCustomizeRecipients = role === 'owner' || role === 'admin'
-  const canEmail = useCapability(CAPABILITY.email_send)
+  const canEmail = useEmailSending()
   const t = useTranslations('invoice_send_dialog')
   const tCommon = useTranslations('common')
   const tVat = useTranslations('vat_treatment_notice')
@@ -344,7 +343,7 @@ export default function SendInvoiceDialog({
                 supabase,
                 company.id,
                 originalResult.data,
-                invoice.total,
+                invoice,
                 creditBooksOriginalFirst(companySettings, originalResult.data),
                 companySettings ?? null,
               )
@@ -723,6 +722,12 @@ export default function SendInvoiceDialog({
     : !shouldBookOnIssue && isRealInvoice
       ? t(isCreditNote ? 'explain_credit_cash' : deferBooking ? 'explain_deferred' : 'explain_cash')
       : null
+  // Why a kontantmetod company's invoice books now: an EU sale is booked at
+  // issue (customerInvoiceBookingMoment), so the preview needs a word.
+  const booksBeforePayment =
+    !isCreditNote &&
+    invoiceBookingMoment(companySettings) === 'payment' &&
+    issueBooksDocument(invoice, companySettings)
 
   // The footer's left (Stil v3): what the primary does, or why it failed.
   const footerError = submitError
@@ -806,7 +811,7 @@ export default function SendInvoiceDialog({
             )}
             {!isSandbox && !canEmail && mode === 'email' && (
               <AttnLine tone="info">
-                E-postutskick kräver ett abonnemang.{' '}
+                Månadens mejl som ingår utan abonnemang är skickade.{' '}
                 <a href="/settings/billing" className="font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60">
                   Uppgradera
                 </a>{' '}
@@ -988,6 +993,9 @@ export default function SendInvoiceDialog({
             {!showJournalPreview && explainText && (
               <p className="text-[13px] text-muted-foreground">{explainText}</p>
             )}
+            {showJournalPreview && booksBeforePayment && (
+              <p className="text-[13px] text-muted-foreground">{t('explain_eu_sale_cash')}</p>
+            )}
 
             <InvoicePartiesNotice
               verdict={partiesVerdict}
@@ -1130,7 +1138,7 @@ export default function SendInvoiceDialog({
               mode === 'email' && isSandbox
                 ? 'E-postutskick är avstängt i sandlådan'
                 : mode === 'email' && !canEmail
-                  ? 'E-postutskick kräver ett abonnemang'
+                  ? 'Månadens mejl som ingår utan abonnemang är skickade'
                   : undefined
             }
           >

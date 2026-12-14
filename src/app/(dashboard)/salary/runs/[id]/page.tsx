@@ -18,7 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { ExclamationTriangleIcon } from '@/components/icons'
+import { ArrowUpTrayIcon, ExclamationTriangleIcon } from '@/components/icons'
 import {
   DestructiveConfirmDialog,
   useDestructiveConfirm,
@@ -37,6 +37,7 @@ import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-messag
 import { downloadFile, saveBlobToDisk } from '@/lib/browser/download-file'
 import { failureDescription } from '@/lib/browser/action-failure'
 import { AGIPanel } from '@/components/salary/AGIPanel'
+import { AgiWorkplaceNotice } from '@/components/salary/AgiWorkplaceNotice'
 import { PaymentFilePanel } from '@/components/salary/PaymentFilePanel'
 import {
   SalaryBankPaymentDialog,
@@ -51,6 +52,9 @@ import { RunCalculationDetails } from '@/components/salary/run/RunCalculationDet
 import { RunJournalPreview, type PreviewData } from '@/components/salary/run/RunJournalPreview'
 import { RunFoldSection } from '@/components/salary/run/RunFoldSection'
 import { ForaReportDialog } from '@/components/salary/run/ForaReportDialog'
+import { PayImportDialog } from '@/components/salary/pay-import/PayImportDialog'
+import { RunPayInputsFold } from '@/components/salary/pay-import/RunPayInputsFold'
+import { runDeviationWindow } from '@/lib/salary/deviation-period'
 import { ApprovePaydayDialog } from '@/components/salary/run/ApprovePaydayDialog'
 import { UsageLimitDialog } from '@/components/settings/UsageLimitDialog'
 import { formatRunAmount, periodLabelOf, type RunDetail } from '@/components/salary/run/types'
@@ -62,8 +66,7 @@ import {
 } from '@/lib/salary/payout-date'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { formatDate } from '@/lib/utils'
-import { useCapability } from '@/contexts/CompanyContext'
-import { CAPABILITY } from '@/lib/entitlements/keys'
+import { useEmailSending } from '@/contexts/CompanyContext'
 import { getAgiPaymentDueDate } from '@/lib/tax/deadline-config'
 import {
   agiReportingPeriod,
@@ -71,6 +74,8 @@ import {
   formatAgiPeriodDashed,
 } from '@/lib/salary/agi/reporting-period'
 import { runCalculationState } from '@/lib/salary/calculation-state'
+import { calculationWarningsIn } from '@/lib/salary/calculation-warnings'
+import { calculationWarningsDescription } from '@/components/salary/calculation-warnings-description'
 import { parseAmountInput, roundOre } from '@/lib/money'
 import { fetchActiveSendingProviders } from '@/lib/digital-mailboxes/sending-status'
 import {
@@ -101,6 +106,10 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   const t = useTranslations('salary_run')
   const tBank = useTranslations('salary_bank_payment')
   const tCommon = useTranslations('common')
+  const tImport = useTranslations('pay_import')
+  // Läs in löneunderlag (a PAXml or CSV file): the dialog, and the fold's reload after it.
+  const [importOpen, setImportOpen] = useState(false)
+  const [payInputsReload, setPayInputsReload] = useState(0)
   const errorLocale = useLocale() as ErrorLocale
   const { dialogProps, confirm: confirmAction } = useDestructiveConfirm()
 
@@ -148,12 +157,12 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   const [payDialogOpen, setPayDialogOpen] = useState(false)
   // Skicka lönebesked's channel dialog, opened from the ⋯ menu or the step bar.
   const [payslipDialogOpen, setPayslipDialogOpen] = useState(false)
-  const hasEmailSend = useCapability(CAPABILITY.email_send)
+  const hasEmailSend = useEmailSending()
   // How the payslips can go out: the email link, plus each digital mailbox
   // (Billo, Kivra) the company sends through, read once. A failed read
   // leaves the email link alone, as before the mailboxes.
   const [payslipChannels, setPayslipChannels] = useState<PayslipSendChannel[]>(['email'])
-  // A mailbox send stopped at what the month includes: the service to ask for more of.
+  // A mailbox send stopped at what the month includes: the service to open or ask for more of.
   const [payslipCharge, setPayslipCharge] = useState<{ channel: Exclude<PayslipSendChannel, 'email'>; included: number; unitPriceOre: number } | null>(null)
   useEffect(() => {
     let cancelled = false
@@ -719,18 +728,17 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
       if (res.ok) {
         const payload = await res.json().catch(() => ({}))
         await loadRun()
-        const warnings = (payload.warnings as string[] | undefined) ?? []
+        const warnings = calculationWarningsIn(payload, errorLocale)
         if (warnings.length === 0) {
           toast({ title: t('toast_calculation_done') })
         } else {
-          for (const warning of warnings) {
-            toast({ title: t('toast_calculation_warning'), description: warning })
-          }
+          toast({ title: t('toast_calculation_warning'), description: calculationWarningsDescription(warnings) })
         }
       } else {
         const result = await res.json().catch(() => ({}))
-        // Reverted but not calculated: show the draft it now is.
-        if (options.fromReview) await loadRun()
+        // Reverted but not calculated: show the draft it now is. Refused
+        // because the run changed meanwhile: show the run as it now is.
+        if (options.fromReview || result?.error?.code === 'SALARY_RUN_CALCULATE_INPUT_CHANGED') await loadRun()
         toast({
           title: t('toast_calculation_failed'),
           description: getErrorMessage(result, { context: 'salary', statusCode: res.status }),
@@ -789,7 +797,11 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
         const result = await res.json().catch(() => ({}))
         const refused = (result as { error?: { code?: string; details?: { included?: number; unit_price_ore?: number } } }).error
         if (refused?.code === 'USAGE_LIMIT_REACHED' && channel !== 'email') {
-          setPayslipCharge({ channel, included: refused.details?.included ?? 0, unitPriceOre: refused.details?.unit_price_ore ?? 0 })
+          setPayslipCharge({
+            channel,
+            included: refused.details?.included ?? 0,
+            unitPriceOre: refused.details?.unit_price_ore ?? 0,
+          })
           return
         }
         toast({
@@ -970,6 +982,7 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
   }
 
   const periodLabel = periodLabelOf(run)
+  const runWindow = runDeviationWindow(run)
   const employees = (run.employees || []) as SalaryRunEmployee[]
   // The company reports to Fora when someone on the run has a Fora code.
   const reportsToFora = employees.some((sre) => !!sre.employee?.fora_fok_id)
@@ -1073,14 +1086,14 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
       const calculated = await post('calculate')
       if (await stoppedAt(calculated)) return
       const payload = await calculated.json().catch(() => ({}))
-      const warnings = (payload.warnings as string[] | undefined) ?? []
+      const warnings = calculationWarningsIn(payload, errorLocale)
       if (await stoppedAt(await post('review'))) return
       toast({
         title: t('toast_payday_moved', { date: formatDate(date) }),
         description: t('toast_payday_moved_hint'),
       })
-      for (const warning of warnings) {
-        toast({ title: t('toast_calculation_warning'), description: warning })
+      if (warnings.length > 0) {
+        toast({ title: t('toast_calculation_warning'), description: calculationWarningsDescription(warnings) })
       }
     } catch (err) {
       toast({
@@ -1317,6 +1330,8 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           lives in the header's ⋯ menu. The anchor of the header's "Lämna in
           AGI"; scroll-mt clears the sticky top bar. */}
       <div id={AGI_SECTION_ID} className="scroll-mt-24">
+        {/* Who the individuppgifter leave arbetsplatsens adress out for (fält 245, 246): a warning only. */}
+        <AgiWorkplaceNotice employeeIds={employees.map((sre) => sre.employee_id)} />
         <AGIPanel
           salaryRunId={id}
           arbetsgivare={run.arbetsgivare ?? ''}
@@ -1432,6 +1447,16 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
         onAddExpenseClaims={handleAddExpenseClaims}
       />
 
+      {/* The pay inputs other systems sent for the run's avvikelseperiod,
+          folded like the underlag; shown only when there are any. */}
+      <RunPayInputsFold
+        from={runWindow.start}
+        to={runWindow.end}
+        removable={run.status === 'draft' && canWrite}
+        reloadKey={payInputsReload}
+        onChanged={() => void loadRun()}
+      />
+
       {/* The underlag is reference in every status: folded, so the employees,
           their totals and the step fit one screen. A verifikat preview that
           does not balance is never hidden: it opens the fold. */}
@@ -1450,6 +1475,12 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           the bottom. Everything else stays in the top bar's menu. */}
       {(primaryAction || waitingNote) && (
         <StepBar note={waitingNote}>
+          {run.status === 'draft' && canWrite && (
+            <Button variant="outline" onClick={() => setImportOpen(true)} disabled={!!actionLoading}>
+              <ArrowUpTrayIcon className="h-4 w-4" aria-hidden="true" />
+              {tImport('run_button')}
+            </Button>
+          )}
           {primaryAction && (
             <Button
               onClick={primaryAction.onClick}
@@ -1460,6 +1491,18 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
             </Button>
           )}
         </StepBar>
+      )}
+
+      {run.status === 'draft' && canWrite && (
+        <PayImportDialog
+          open={importOpen}
+          onOpenChange={setImportOpen}
+          run={{ period: periodLabel, from: runWindow.start, to: runWindow.end }}
+          onDone={() => {
+            setPayInputsReload((n) => n + 1)
+            void loadRun()
+          }}
+        />
       )}
 
       <SalaryBankPaymentDialog
@@ -1529,6 +1572,8 @@ export default function SalaryRunPage({ params }: { params: Promise<{ id: string
           onOpenChange={(open) => {
             if (!open) setPayslipCharge(null)
           }}
+          // Once the charge is open, the payslips that were stopped go out from here.
+          onContinue={() => void handleSendPayslips(payslipCharge.channel)}
         />
       )}
 

@@ -18,6 +18,7 @@ import { inboxKindLabelKey, isOwnIssuedInvoice } from '@/lib/documents/inbox-kin
 import { formatAccountWithName } from '@/lib/bookkeeping/client-account-names'
 import { shortDate, shortDateTime } from '@/lib/inkorg/dates'
 import { bookedOnAccount, focusDecision, type DecisionQuestion, type InkorgStartable } from '@/lib/inkorg/decision'
+import type { InkorgPaymentAccount } from '@/lib/inkorg/payment-accounts'
 import { doorOf, itemHeadline, mailSenderOf, type InkorgItem } from '@/lib/inkorg/items'
 import type { SameFileOnEntry } from '@/lib/inkorg/same-file'
 import { formatCurrency, formatRowAmount } from '@/lib/utils'
@@ -25,10 +26,11 @@ import { useCapability } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import type { SellerRegion } from '@/lib/vat/seller-country'
 import { FocusDecision, type DecisionDone, type SuggestedBooking } from './FocusDecision'
-import { useBookingPlan, type OneClickBooking } from './use-booking-plan'
+import { PLAN_WAIT_MS, useBookingPlan, type OneClickBooking } from './use-booking-plan'
 import { FocusDocumentFields } from './FocusDocumentFields'
 import { FocusDocumentPreview, useDocumentMeta } from './FocusDocumentPreview'
 import { Fold } from './motion'
+import { useBookingFoldMemory } from './use-booking-fold-memory'
 import { useDoorName } from './door-icon'
 
 const ITEM_URL = (id: string) => `/api/extensions/ext/invoice-inbox/items/${id}`
@@ -59,14 +61,17 @@ type DetailState = { key: string; detail: ItemDetail | null; readingFailed: bool
  * The item's detail read: the one reading (?include=reading) and what it
  * bought. When the reading cannot be assembled the route answers 500 for the
  * whole read, so the plain read follows and only the field list says it
- * failed.
+ * failed. `waiting` is `loading` for PLAN_WAIT_MS at most: the editors that
+ * wait for the plan, which is read after this, must not wait on a read that hangs.
  */
-function useItemDetail(itemId: string, revision: number): { detail: ItemDetail | null; loading: boolean; readingFailed: boolean } {
+function useItemDetail(itemId: string, revision: number): { detail: ItemDetail | null; loading: boolean; waiting: boolean; readingFailed: boolean } {
   const key = `${itemId}:${revision}`
   const [answer, setAnswer] = useState<DetailState | null>(null)
+  const [lateKey, setLateKey] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
+    const late = setTimeout(() => setLateKey(key), PLAN_WAIT_MS)
     ;(async () => {
       const read = async (url: string) => {
         const res = await fetch(url)
@@ -87,11 +92,12 @@ function useItemDetail(itemId: string, revision: number): { detail: ItemDetail |
     })()
     return () => {
       cancelled = true
+      clearTimeout(late)
     }
   }, [itemId, key])
 
   const current = answer?.key === key ? answer : null
-  return { detail: current?.detail ?? null, loading: current === null, readingFailed: current?.readingFailed ?? false }
+  return { detail: current?.detail ?? null, loading: current === null, waiting: current === null && lateKey !== key, readingFailed: current?.readingFailed ?? false }
 }
 
 /** The proposal for a matched purchase, read only while the item asks to book one. */
@@ -141,6 +147,7 @@ export function FocusStage({
   onDone,
   startable,
   ownerAccount = null,
+  paymentAccounts = [],
   onBack,
   onBook,
   openEditor = null,
@@ -163,6 +170,8 @@ export function FocusStage({
   startable?: InkorgStartable
   /** The account a cost paid with the owner's own money is booked against (enskild firma: 2018). */
   ownerAccount?: string | null
+  /** The company's cards and other accounts no bank feed brings rows in for (lib/inkorg/payment-accounts.ts). */
+  paymentAccounts?: readonly InkorgPaymentAccount[]
   /** Back to the list, the item untouched: an answer that writes nothing. */
   onBack?: () => void
   /** One click: the page holds the booking a moment (Ångra), then sends it; registersOnly: it books nothing (one-click-words.ts). */
@@ -176,6 +185,8 @@ export function FocusStage({
   const tWork = useTranslations('inbox_workspace')
   const doorName = useDoorName(item.channel_context?.mail_provider ?? null)
   const locale = useLocale()
+  // "Så bokförs den" stays as the person last left it, on every document.
+  const toggleBookingFold = useBookingFoldMemory(finePrint.booking, (booking) => onFinePrint((current) => ({ ...current, booking })))
   const [docGeneration, setDocGeneration] = useState(0)
   // The sheet shows the invoice; with a receipt beside it, the person can turn to the receipt.
   const [receiptShownFor, setReceiptShownFor] = useState<string | null>(null)
@@ -185,7 +196,7 @@ export function FocusStage({
   const { meta: receiptMeta, state: receiptDocState } = useDocumentMeta(showingReceipt ? receiptDocumentId : null, docGeneration)
   const meta = showingReceipt ? receiptMeta : invoiceMeta
   const docState = showingReceipt ? receiptDocState : invoiceDocState
-  const { detail, loading: detailLoading, readingFailed } = useItemDetail(item.id, revision)
+  const { detail, loading: detailLoading, waiting: detailWaiting, readingFailed } = useItemDetail(item.id, revision)
   // A document nobody read gets "Läs igen" only where the server would read it (retry-extraction needs ai).
   const canRead = useCapability(CAPABILITY.ai)
   // Until the detail lands, the match the list read carried: the question does not change under the person.
@@ -196,12 +207,13 @@ export function FocusStage({
     companion,
     canRead,
     sameFileOnEntry: detail?.same_file_on_entry ?? null,
+    paymentAccounts,
   })
   const suggestion = useSuggestion(item.id, item.matched_transaction_id, decision.question === 'book_purchase')
   // What one click books, read after the detail (whose read checks the bank first), and again for each answer.
   const [answers, setAnswers] = useState<{ itemId: string; category: number; seller: SellerRegion | null }>({ itemId: item.id, category: 0, seller: null })
   const answered = answers.itemId === item.id ? answers : { itemId: item.id, category: 0, seller: null }
-  const bookingPlan = useBookingPlan(
+  const { bookingPlan, pending: planPending } = useBookingPlan(
     item.id,
     !detailLoading && FIRST_DECISION.has(decision.question),
     `${item.id}:${revision}:${answered.category}:${detail?.bank_match?.transaction_id ?? ''}`,
@@ -364,9 +376,11 @@ export function FocusStage({
             bookingLine={bookingLine}
             onDone={onDone}
             ownerAccount={ownerAccount}
+            paymentAccounts={paymentAccounts}
             matchedSupplierId={detail?.matched_supplier_id ?? null}
             onBack={onBack}
             bookingPlan={bookingPlan}
+            planPending={detailWaiting || planPending}
             answers={answered.seller ? { seller_country: answered.seller } : {}}
             onBook={onBook}
             canWrite={canWrite}
@@ -379,7 +393,7 @@ export function FocusStage({
               className="border-b-hairline"
               label={t('fine_booking')}
               open={finePrint.booking}
-              onToggle={(booking) => onFinePrint((current) => ({ ...current, booking }))}
+              onToggle={toggleBookingFold}
             >
               <div className="space-y-3 pb-4">
                 {plan && plan.lines.length > 0 ? (

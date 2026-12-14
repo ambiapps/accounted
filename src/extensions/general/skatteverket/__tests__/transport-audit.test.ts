@@ -375,7 +375,8 @@ describe('routes: exactly one row per outbound call, with its label', () => {
       name: 'VAT check',
       method: 'POST', path: '/declaration/validate', url: '/declaration/validate',
       body: { periodType: 'monthly', year: 2026, period: 6 },
-      answer: () => json(200, { kontrollResultat: { resultat: [] } }),
+      // Kontrollera answers the kontrollresultat itself (RAML 200_kontrollresultat.raml).
+      answer: () => json(200, { status: 'OK', resultat: [] }),
       endpoint: 'declaration/validate',
       scope: { agRegistreradId: REDOVISARE, redovisningsperiod: PERIOD },
     },
@@ -385,14 +386,6 @@ describe('routes: exactly one row per outbound call, with its label', () => {
       body: { periodType: 'monthly', year: 2026, period: 6 },
       answer: () => json(200, { kontrollresultat: null }),
       endpoint: 'declaration/draft',
-      scope: { agRegistreradId: REDOVISARE, redovisningsperiod: PERIOD },
-    },
-    {
-      name: 'VAT lock',
-      method: 'PUT', path: '/declaration/lock',
-      url: `/declaration/lock?redovisare=${REDOVISARE}&redovisningsperiod=${PERIOD}`,
-      answer: () => json(200, { signeringsLank: 'https://skv.test/sign' }),
-      endpoint: 'declaration/lock',
       scope: { agRegistreradId: REDOVISARE, redovisningsperiod: PERIOD },
     },
     {
@@ -458,11 +451,43 @@ describe('routes: exactly one row per outbound call, with its label', () => {
     ])
   })
 
-  it('one-click VAT submit: three calls, three rows, none labelled declaration/submit', async () => {
+  // The lock reads the filings already on file right after it is taken
+  // (lib/vat-lock-state.ts), so a correction is never taken for signed by
+  // the filing it corrects: an audited read of its own.
+  it('VAT lock: the lock and the read of the filings on file, one row each', async () => {
+    answers = [json(200, { signeringsLank: 'https://skv.test/sign' }), new Response('', { status: 404 })]
+    const res = await route('PUT', '/declaration/lock').handler(
+      request('PUT', `/declaration/lock?redovisare=${REDOVISARE}&redovisningsperiod=${PERIOD}`),
+      makeContext(),
+    )
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(rows()).toEqual([
+      expect.objectContaining({
+        actor: { companyId: 'company-1', userId: 'user-1' },
+        endpoint: 'declaration/lock',
+        agRegistreradId: REDOVISARE,
+        redovisningsperiod: PERIOD,
+        outcome: 'ok',
+      }),
+      expect.objectContaining({
+        actor: { companyId: 'company-1', userId: 'user-1' },
+        endpoint: 'inlamnat',
+        agRegistreradId: REDOVISARE,
+        redovisningsperiod: PERIOD,
+        outcome: 'ok',
+        responseStatus: 404,
+      }),
+    ])
+  })
+
+  it('one-click VAT submit: four calls, four rows, none labelled declaration/submit', async () => {
     answers = [
-      json(200, { kontrollResultat: { resultat: [] } }),
-      json(200, { kontrollResultat: { resultat: [] } }),
+      json(200, { status: 'OK', resultat: [] }), // kontrollera
+      json(200, { kontrollResultat: { status: 'OK', resultat: [] } }), // utkast
       json(200, { signeringsLank: 'https://skv.test/sign' }),
+      new Response('', { status: 404 }),
     ]
     const res = await route('POST', '/declaration/submit').handler(
       request('POST', '/declaration/submit', { periodType: 'monthly', year: 2026, period: 6 }),
@@ -470,11 +495,12 @@ describe('routes: exactly one row per outbound call, with its label', () => {
     )
 
     expect(res.status).toBe(200)
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(rows().map((r) => [r.endpoint, r.outcome])).toEqual([
       ['declaration/validate', 'ok'],
       ['declaration/draft', 'ok'],
       ['declaration/lock', 'ok'],
+      ['inlamnat', 'ok'],
     ])
     // Filing is the user's BankID signature after the lock, not a call we
     // make: the guard term on 'declaration/submit' keeps never matching.
@@ -512,6 +538,31 @@ describe('routes: exactly one row per outbound call, with its label', () => {
       expect.objectContaining({
         endpoint: 'agi/kontrollresultat', agRegistreradId: REDOVISARE, redovisningsperiod: PERIOD, outcome: 'ok', skvStatus: 'DONE_SUCCESS',
       }),
+    ])
+  })
+
+  it('AGI submit step over a draft of ours: the removal gets its own row, before the underlag', async () => {
+    // "Inlämning saknas" (404, kod 32) is nothing left to remove: a normal answer.
+    answers = [
+      json(404, { kod: 32, meddelandeTillAnvandare: 'Inlämning saknas' }),
+      json(200, { inlamningId: 8 }),
+      json(200, { status: 'DONE_SUCCESS' }),
+    ]
+    const ctx = makeContext()
+    vi.mocked(ctx.settings.get).mockImplementation(async (key?: string) =>
+      (key === `agi_inlamning_${PERIOD}` ? { inlamningId: 7, arbetsgivare: REDOVISARE, period: PERIOD } : null) as never)
+
+    const res = await route('POST', '/agi/submit').handler(request('POST', '/agi/submit', { salaryRunId: 'run-1' }), ctx)
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].method).toBe('DELETE')
+    expect((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[0])
+      .toMatch(new RegExp(`/arbetsgivare/${REDOVISARE}/redovisningsperioder/${PERIOD}/inlamningar/7$`))
+    expect(rows().map((r) => [r.endpoint, r.outcome, r.agRegistreradId, r.redovisningsperiod])).toEqual([
+      ['agi/ta-bort-inlamning', 'ok', REDOVISARE, PERIOD],
+      ['agi/submit', 'ok', REDOVISARE, PERIOD],
+      ['agi/kontrollresultat', 'ok', REDOVISARE, PERIOD],
     ])
   })
 

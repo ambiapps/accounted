@@ -20,6 +20,7 @@ import { TO_BOOK_PATH, TO_BOOK_RETURN_PARAM, toBookReturnPath } from '@/lib/book
 import { useClaimNavRow } from '@/components/dashboard/nav-row-claim'
 import { useNavClickTo } from '@/components/dashboard/nav-click'
 import { ALL_STARTABLE, offersRemoval, type InkorgStartable } from '@/lib/inkorg/decision'
+import type { InkorgPaymentAccount } from '@/lib/inkorg/payment-accounts'
 import { focusAfterChange, focusKeyAction, neighbour } from '@/lib/inkorg/focus'
 import { companionOf, doorsInUse, mailProviderOf, needCount, parseViewKey, queueFor, recentlyRoutedAway, viewKey, type InkorgItem, type InkorgView } from '@/lib/inkorg/items'
 import {
@@ -50,6 +51,7 @@ import { FetchWithAiButton } from './FetchWithAiButton'
 import { followCompanion } from './follow-companion'
 import { WORK_AREA_CLASS } from './frame'
 import { UploadButton, useInboxUpload } from './UploadButton'
+import { UnsavedArrivalsLine } from './UnsavedArrivalsLine'
 import { useAttachUnderlag } from './use-attach-underlag'
 import { PayInBankDialog, type PayInBankTarget } from './PayInBankDialog'
 import { useInkorgData } from './use-inkorg-data'
@@ -101,6 +103,8 @@ function scrollContentTop() {
   window.scrollTo({ top: 0 })
 }
 
+const NO_PAYMENT_ACCOUNTS: readonly InkorgPaymentAccount[] = []
+
 /**
  * Inkorg (the new page behind INKORG_V2_COMPANY_IDS): the top bar (title,
  * help, Ladda upp), then a rail of views, doors and portals as its own
@@ -123,20 +127,31 @@ function scrollContentTop() {
 export function InkorgPage({
   startable = ALL_STARTABLE,
   ownerAccount = null,
+  paymentAccounts = NO_PAYMENT_ACCOUNTS,
 }: {
   startable?: InkorgStartable
   /** The account a cost paid with the owner's own money is booked against (enskild firma: 2018). */
   ownerAccount?: string | null
+  /** The company's cards and other accounts no bank feed brings rows in for (lib/inkorg/payment-accounts.ts). */
+  paymentAccounts?: readonly InkorgPaymentAccount[]
 } = {}) {
   // useSearchParams needs a Suspense boundary on a server-rendered page.
   return (
     <Suspense fallback={null}>
-      <InkorgPageInner startable={startable} ownerAccount={ownerAccount} />
+      <InkorgPageInner startable={startable} ownerAccount={ownerAccount} paymentAccounts={paymentAccounts} />
     </Suspense>
   )
 }
 
-function InkorgPageInner({ startable, ownerAccount }: { startable: InkorgStartable; ownerAccount: string | null }) {
+function InkorgPageInner({
+  startable,
+  ownerAccount,
+  paymentAccounts,
+}: {
+  startable: InkorgStartable
+  ownerAccount: string | null
+  paymentAccounts: readonly InkorgPaymentAccount[]
+}) {
   const t = useTranslations('inkorg')
   const tToBook = useTranslations('to_book_list')
   const locale = useLocale()
@@ -859,6 +874,9 @@ function InkorgPageInner({ startable, ownerAccount }: { startable: InkorgStartab
         )}
 
         <div className="min-w-0">
+          {/* Mailed files that were not saved, and why: above every view, the inbox's own news. Kept
+              mounted under a review, so going back neither reads it again nor opens a closed list. */}
+          <UnsavedArrivalsLine className={cn('mb-4', focused && 'hidden')} onOpenItem={open} canOpenItem={(id) => queueIds.includes(id)} />
           {focused && focusId ? (
             <InkorgFocus
               ids={queueIds}
@@ -897,6 +915,7 @@ function InkorgPageInner({ startable, ownerAccount }: { startable: InkorgStartab
                     onDone={(outcome) => onDone(item, outcome)}
                     startable={startable}
                     ownerAccount={ownerAccount}
+                    paymentAccounts={paymentAccounts}
                     onBack={back}
                     onBook={(body, registersOnly) => bookInOneClick(item, body, registersOnly)}
                     canWrite={canWrite}

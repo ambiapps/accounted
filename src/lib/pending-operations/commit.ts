@@ -21,8 +21,15 @@ import { commitArkivProposeFact } from '@/lib/arkiv/facts/propose'
 import { commitRememberFact } from '@/lib/agent-context/save-fact'
 import { parseEntityType, resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { eventBus } from '@/lib/events'
+import { createSelfBilledSaleInvoice, type SelfBilledSaleFailure } from '@/lib/invoices/self-billed-sale'
+import { CreateSelfBilledInvoiceParamsSchema, selfBilledInvoiceFailure } from './schemas/create-self-billed-invoice'
 import { emitInvoiceSent } from '@/lib/invoices/invoice-sent-event'
-import { bulkBookMatchedInboxItems, categorizeMatchedTransaction } from '@/lib/transactions/categorize-core'
+import {
+  bulkBookMatchedInboxItems,
+  categorizeMatchedTransaction,
+  matchedTransactionRefusal,
+  type CategorizeMatchedTransactionOpts,
+} from '@/lib/transactions/categorize-core'
 import { fetchExchangeRate, isExchangeRateTemporarilyUnavailable } from '@/lib/currency/riksbanken'
 import { matchPairs, setItemIgnored, unmatchLink } from '@/lib/reconciliation/actions'
 import { signOffAccount } from '@/lib/reconciliation/signoff'
@@ -47,6 +54,7 @@ import { findCardCashAccount } from '@/lib/cash-accounts/load-card-ledgers'
 import { isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
 import {
   ensureManualCashAccount,
+  isBankConnectionOfCompany,
   isCashAccountCurrencyMismatch,
   isCashAccountDisabledPayee,
   resolveDefaultCashAccount,
@@ -54,6 +62,7 @@ import {
 } from '@/lib/cash-accounts/service'
 import { ingestTransactions } from '@/lib/transactions/ingest'
 import { findFiscalPeriod, validateBalance } from '@/lib/bookkeeping/engine'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { postingPort } from '@/lib/posting/port'
 import { approveSupplierInvoice, personalAttestCap } from '@/lib/supplier-invoices/attest-service'
 import type { AttestDecisionBatch } from '@/lib/supplier-invoices/attest-decision-notify'
@@ -77,6 +86,8 @@ import { grantsEnabled } from '@/lib/grants/flag'
 import { runInOperationCommit } from './commit-scope'
 import { recordOperationDecision } from '@/lib/suggestion-log/operation'
 import type { ApprovalDoor } from '@/lib/suggestion-log/approval-door'
+import { APPROVER_KEY, approverRecord } from './approver'
+import { emitProposalsResolved } from './events'
 import {
   correctionBusinessEvents,
   manualVoucherBusinessEvent,
@@ -132,6 +143,7 @@ import {
 import { linkInvoiceToVoucher, type LinkInvoiceToVoucherResult } from '@/lib/invoices/voucher-matching'
 import { RegisterBookedInvoiceParamsSchema, registerBookedInvoice } from '@/lib/invoices/register-booked-invoice'
 import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-invoice-mode'
+import { isInboxProposal } from '@/lib/pending-operations/inbox-proposal-actor'
 import {
   RegisterBookedSupplierInvoiceParamsSchema,
   registerBookedSupplierInvoice,
@@ -170,6 +182,8 @@ import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import { sendInvoiceToDigitalMailbox } from '@/lib/invoices/digital-mailbox-send'
 import { createDimensionValue } from '@/lib/dimensions/registry-service'
 import { SIEJobDatabaseError, SIEJobValidationError, submitSIEJob } from '@/lib/import/sie-jobs'
+import { mailedSIEFileOf, mailedSIETopsUp } from '@/lib/import/sie-mail-proposal'
+import { kickSIEWorker } from '@/lib/operations/imports'
 import { userFacingCode } from '@/lib/errors/user-facing'
 import type { AccountMapping } from '@/lib/import/types'
 import {
@@ -194,7 +208,8 @@ import { fixableRefusalFor } from './fixable-refusals'
 import { getEmailService, type EmailService } from '@/lib/email/service'
 import { resolveInvoiceSender } from '@/lib/email/invoice-sender'
 import { hasCapability, capabilityBlockedError } from '@/lib/entitlements/has-capability'
-import { PAID_OPERATION_CAPABILITY_MAP } from '@/lib/entitlements/keys'
+import { CAPABILITY, PAID_OPERATION_CAPABILITY_MAP } from '@/lib/entitlements/keys'
+import { freeEmailLimitRefusal } from '@/lib/usage/free-email'
 import { isSandboxCompany, SANDBOX_BLOCKED_MESSAGE_SV } from '@/lib/sandbox/guard'
 import { exceedsUnattendedLimit, unattendedCeiling } from './unattended-limit'
 import {
@@ -275,6 +290,7 @@ import {
 } from '@/lib/api/schemas'
 import { z } from 'zod'
 import { operationForPendingType } from '@/lib/operations/registry'
+import { transactionsAttachDocument } from '@/lib/operations/documents'
 import { followPairedReceipt } from '@/lib/operations/inbox-companion'
 import { convertInboxItemToSupplierInvoice, stagedConversion } from '@/lib/operations/inbox-convert'
 import { refuseWhenPairBooked } from '@/lib/operations/inbox-pair-guard'
@@ -283,7 +299,7 @@ import { packageStartRefusal } from '@/lib/modules/package-gate'
 import { COLLECTIONS_BATCH_TYPE } from '@/lib/collections/batch'
 import { batchApprovalRefusal, commitCollectionsDailyBatch } from '@/lib/collections/batch-commit'
 import { REMINDER_BATCH_TYPE } from '@/lib/reminders/batch'
-import { commitReminderDailyBatch, reminderBatchApprovalRefusal } from '@/lib/reminders/batch-commit'
+import { commitReminderDailyBatch, reminderBatchApprovalRefusal, reminderBatchItemsToSend } from '@/lib/reminders/batch-commit'
 import type { AnyOperation, OperationOutcome } from '@/lib/operations/types'
 import type {
   TransactionCategory,
@@ -307,6 +323,7 @@ import { linkBasisColumns } from '@/lib/links/stamp'
 import {
   ACCOUNTING_METHOD_MISSING,
   ACCOUNTING_METHOD_UNREADABLE,
+  AccountingMethodUnavailableError,
   checkAccountingMethod,
   type AccountingMethodUnavailableCode,
 } from '@/lib/company/accounting-method'
@@ -561,6 +578,68 @@ function customerMissingResult(): ExecutorResult {
 }
 
 /**
+ * A registry operation's refusal as the approval's failure. A BookkeepingError
+ * is rethrown so the dispatcher's catch handles it.
+ */
+function registeredOperationFailure(outcome: Extract<OperationOutcome<unknown>, { ok: false }>): ExecutorResult {
+  if (outcome.error) throw outcome.error
+  const entry = getErrorEntry(outcome.code)
+  const partial = outcome.partialPostedIds && Object.keys(outcome.partialPostedIds).length > 0
+  return {
+    // Never an empty string: an empty error reads as success downstream.
+    // Swedish first, like every other executor: the approver reads it.
+    error: outcome.messageSv || entry?.message_sv || entry?.message_en || outcome.code,
+    errorCode: outcome.code,
+    status: entry?.httpStatus ?? 400,
+    // What the refusal names (the vouchers that already book a bank row),
+    // kept on the rejected row's result_data as v1 answers it in details.
+    // A refusal that brings its own English and next step (a document on a
+    // locked year) keeps them there too, as the SIE executor keeps its
+    // remediation: the agent that staged the write reads its way forward
+    // from the approval's data, not from the registry's for the code.
+    ...(outcome.details || outcome.messageEn || outcome.remediation
+      ? {
+          data: {
+            ...(outcome.details ?? {}),
+            ...(outcome.messageSv && outcome.messageEn ? { message_en: outcome.messageEn } : {}),
+            ...(outcome.remediation ? { remediation: outcome.remediation } : {}),
+          },
+        }
+      : {}),
+    // A failure after an irreversible step: failed_partial, not rejected.
+    ...(partial ? { partialPostedIds: outcome.partialPostedIds } : {}),
+    // A refusal only another approver can answer: the proposal waits for it.
+    ...(outcome.returnToPending && !partial ? { returnToPending: true } : {}),
+  }
+}
+
+/**
+ * An invoice or credit note date no open fiscal year covers, as the issue
+ * step refuses it (INVOICE_BOOK_NO_FISCAL_PERIOD, or PERIOD_LOCKED for a
+ * closed year; invoice-date-period-refusal.ts): its
+ * Swedish as the error, its details and English in data, so the app's
+ * Godkänn and v1 approve answer the sentence that names the date in both
+ * languages (commitRefusalAnswer) and the agent reads the date.
+ */
+function invoiceDateRefusalResult(refusal: {
+  errorCode: string
+  details?: Record<string, unknown>
+  messageSv?: string
+  messageEn?: string
+}): ExecutorResult {
+  const entry = getErrorEntry(refusal.errorCode)
+  return {
+    error: refusal.messageSv ?? entry?.message_sv ?? refusal.errorCode,
+    errorCode: refusal.errorCode,
+    status: entry?.httpStatus ?? 400,
+    data: {
+      ...(refusal.details ?? {}),
+      ...(refusal.messageSv && refusal.messageEn ? { message_en: refusal.messageEn } : {}),
+    },
+  }
+}
+
+/**
  * Executor for an operation from the registry: re-validates the staged input
  * at the commit boundary (a tampered pending_operations row must not reach
  * the books with fields the staging tool never accepted) and runs it for
@@ -599,37 +678,7 @@ async function commitRegisteredOperation(
     parsed.data,
     { dryRun: false },
   )
-  if (!outcome.ok) {
-    if (outcome.error) throw outcome.error
-    const entry = getErrorEntry(outcome.code)
-    const partial = outcome.partialPostedIds && Object.keys(outcome.partialPostedIds).length > 0
-    return {
-      // Never an empty string: an empty error reads as success downstream.
-      // Swedish first, like every other executor: the approver reads it.
-      error: outcome.messageSv || entry?.message_sv || entry?.message_en || outcome.code,
-      errorCode: outcome.code,
-      status: entry?.httpStatus ?? 400,
-      // What the refusal names (the vouchers that already book a bank row),
-      // kept on the rejected row's result_data as v1 answers it in details.
-      // A refusal that brings its own English and next step (a document on a
-      // locked year) keeps them there too, as the SIE executor keeps its
-      // remediation: the agent that staged the write reads its way forward
-      // from the approval's data, not from the registry's for the code.
-      ...(outcome.details || outcome.messageEn || outcome.remediation
-        ? {
-            data: {
-              ...(outcome.details ?? {}),
-              ...(outcome.messageSv && outcome.messageEn ? { message_en: outcome.messageEn } : {}),
-              ...(outcome.remediation ? { remediation: outcome.remediation } : {}),
-            },
-          }
-        : {}),
-      // A failure after an irreversible step: failed_partial, not rejected.
-      ...(partial ? { partialPostedIds: outcome.partialPostedIds } : {}),
-      // A refusal only another approver can answer: the proposal waits for it.
-      ...(outcome.returnToPending && !partial ? { returnToPending: true } : {}),
-    }
-  }
+  if (!outcome.ok) return registeredOperationFailure(outcome)
   if (outcome.dryRun) return { data: outcome.preview }
   // The warnings the write answers at approval (a payment the bank came to
   // hold for the invoice since staging, say) are kept beside its data, as the
@@ -776,6 +825,7 @@ async function commitCategorizeTransaction(
   userId: string,
   companyId: string,
   params: Record<string, unknown>,
+  pendingOperationId: string,
   duplicateReview?: CommitOptions['duplicateReview'],
 ): Promise<ExecutorResult> {
   const txId = params.transaction_id as string
@@ -845,7 +895,7 @@ async function commitCategorizeTransaction(
     }
   }
 
-  return categorizeMatchedTransaction(supabase, userId, companyId, txId, {
+  const booking: CategorizeMatchedTransactionOpts = {
     category,
     vatTreatment,
     reverseChargeKind: rawReverseChargeKind ?? undefined,
@@ -864,7 +914,65 @@ async function commitCategorizeTransaction(
     accountOverride: (rawAccountOverride as string | null | undefined) ?? undefined,
     // The suggestion the agent booked from, for suggestion_log only.
     proposalId: typeof params.proposal_id === 'string' && params.proposal_id.length > 0 ? params.proposal_id : undefined,
-  })
+  }
+
+  // document_id (the agent door's): the document is pinned on the row first,
+  // as an approved attach_document_to_transaction pins it (input validated,
+  // fit checked), so the booking below anchors it as the verifikat's
+  // underlag. The booking's own dry run comes before the pin, so a booking
+  // that is refused (a row booked since staging, a duplicate) pins nothing,
+  // and a refused pin books nothing. A refusal the dry run cannot foresee (no
+  // fiscal year can be opened for the date, a booking racing this one) leaves
+  // the pin on the unbooked row, where it can be detached.
+  let attached: Record<string, unknown> | undefined
+  if (params.document_id != null) {
+    const attachParams = {
+      transaction_id: txId,
+      document_id: params.document_id,
+      ...(params.mismatch_reason != null ? { mismatch_reason: params.mismatch_reason } : {}),
+    }
+    const attachInput = transactionsAttachDocument.input.safeParse(attachParams)
+    if (!attachInput.success) {
+      return {
+        error: 'Ogiltigt document_id i den stagade operationen. Avvisa operationen och stagea om kategoriseringen.',
+        errorCode: 'VALIDATION_ERROR',
+        status: 400,
+      }
+    }
+    // The pin as staged: one that would now replace the row's document or
+    // take it off another transaction was never on this proposal's card.
+    const pinPreview = await transactionsAttachDocument.run(
+      { supabase, companyId, userId, log: log.child({ operation: transactionsAttachDocument.id }), pendingOperationId },
+      attachInput.data,
+      { dryRun: true },
+    )
+    // A dry run that refuses, or whose reads fail, cannot show that the pin is
+    // still the plain one: nothing is pinned or booked.
+    if (!pinPreview.ok) return registeredOperationFailure(pinPreview)
+    if (pinPreview.dryRun) {
+      const moves = pinPreview.preview.moves_from_transaction_ids
+      if (pinPreview.preview.replaces_document === true || pinPreview.preview.adds_to_verifikat === true || (Array.isArray(moves) && moves.length > 0)) {
+        return {
+          error:
+            'Underlaget eller banktransaktionen har ändrats sedan förslaget skapades: kopplingen skulle nu ersätta eller flytta ett underlag. ' +
+            'Avvisa förslaget och koppla underlaget för sig.',
+          status: 409,
+        }
+      }
+    }
+    const refused = await matchedTransactionRefusal(supabase, userId, companyId, txId, booking, attachInput.data.document_id)
+    if (refused) return refused
+    const pin = await commitRegisteredOperation(transactionsAttachDocument, supabase, userId, companyId, attachParams, pendingOperationId)
+    if (pin.error) return pin
+    attached = {
+      document_id: pin.data?.document_id ?? attachInput.data.document_id,
+      previous_document_id: pin.data?.previous_document_id ?? null,
+      moved_from_transaction_ids: pin.data?.moved_from_transaction_ids ?? [],
+    }
+  }
+
+  const booked = await categorizeMatchedTransaction(supabase, userId, companyId, txId, booking)
+  return attached ? { ...booked, data: { ...(booked.data ?? {}), attached_document: attached } } : booked
 }
 
 /**
@@ -1835,6 +1943,24 @@ async function commitCreateTransaction(
     }
   }
 
+  if (bankConnectionId) {
+    let isCompanys: boolean
+    try {
+      isCompanys = await isBankConnectionOfCompany(supabase, companyId, bankConnectionId)
+    } catch (err) {
+      // Before any write: the proposal stays, and the same approval works once the read does.
+      log.error('create_transaction: bank connection lookup failed', err as Error, { companyId, operationId })
+      return {
+        error: 'Bankkopplingen kunde inte läsas, så transaktionen sparades inte. Åtgärden ligger kvar: godkänn den igen om en stund.',
+        status: 503,
+        returnToPending: true,
+      }
+    }
+    if (!isCompanys) {
+      return { error: 'Bankkopplingen i förslaget finns inte i företaget, så transaktionen sparades inte.', status: 400 }
+    }
+  }
+
   // A foreign-currency row must carry its SEK translation from the moment it
   // lands. The categorization path used to resolve a line amount through the
   // LENIENT resolveSekAmount() (lib/bookkeeping/currency-utils.ts), which falls
@@ -1962,6 +2088,55 @@ async function commitCreateTransaction(
   }
 
   return { error: result.first_error?.message ?? 'The transaction could not be stored.', status: 500 }
+}
+
+function selfBilledInvoiceRefusal(failure: SelfBilledSaleFailure): ExecutorResult {
+  const { code, message } = selfBilledInvoiceFailure(failure)
+  const entry = getErrorEntry(code)
+  return {
+    error: entry?.message_sv ?? message,
+    errorCode: code,
+    status: entry?.httpStatus ?? 400,
+    returnToPending: failure.code === 'fx_rate_unavailable',
+  }
+}
+
+async function commitCreateSelfBilledInvoice(
+  supabase: SupabaseClient,
+  userId: string,
+  companyId: string,
+  operation: PendingOperation,
+): Promise<ExecutorResult> {
+  const parsed = CreateSelfBilledInvoiceParamsSchema.safeParse(operation.params)
+  if (!parsed.success) {
+    return { error: 'Ogiltiga uppgifter för självfakturan.', errorCode: 'VALIDATION_ERROR', status: 400 }
+  }
+
+  const totalSek = operation.preview_data?.total_sek
+  const postsOnApproval = operation.preview_data?.posts_on_approval
+  if (typeof totalSek !== 'number' || !Number.isFinite(totalSek) || typeof postsOnApproval !== 'boolean') {
+    return selfBilledInvoiceRefusal({ code: 'review_changed' })
+  }
+  let result: Awaited<ReturnType<typeof createSelfBilledSaleInvoice>>
+  try {
+    result = await createSelfBilledSaleInvoice(supabase, companyId, userId, parsed.data, { totalSek, postsOnApproval })
+  } catch (err) {
+    // The method is read before anything is written: an unreadable one keeps
+    // the proposal pending for another approval.
+    if (err instanceof AccountingMethodUnavailableError) return accountingMethodRefusal(err)
+    throw err
+  }
+  if (!result.ok) return selfBilledInvoiceRefusal(result.failure)
+  return {
+    data: {
+      invoice_id: result.invoice.id,
+      external_invoice_number: result.invoice.external_invoice_number,
+      journal_entry_id: result.journalEntryId,
+      status: result.invoice.status,
+      total: result.invoice.total,
+      currency: result.invoice.currency,
+    },
+  }
 }
 
 async function commitCreateInvoice(
@@ -2736,11 +2911,15 @@ async function commitSendInvoiceToMailbox(
   if (isBookkeepingError(outcome.bookingError)) throw outcome.bookingError
   const entry = getErrorEntry(outcome.code)
   const journalEntryId = outcome.details?.journal_entry_id
+  // A refusal with its own sentences (an invoice date no fiscal year covers
+  // names the date) keeps its English beside them, so the app's Godkänn and
+  // v1 approve answer both languages (commitRefusalAnswer).
+  const ownEnglish = outcome.messageSv && outcome.messageEn ? { message_en: outcome.messageEn } : null
   return {
     error: outcome.messageSv ?? entry?.message_sv ?? outcome.code,
     errorCode: outcome.code,
     status: entry?.httpStatus ?? 400,
-    ...(outcome.details ? { data: outcome.details } : {}),
+    ...(outcome.details || ownEnglish ? { data: { ...(outcome.details ?? {}), ...(ownEnglish ?? {}) } } : {}),
     ...(typeof journalEntryId === 'string' ? { partialPostedIds: { journal_entry_id: journalEntryId } } : {}),
   }
 }
@@ -2947,6 +3126,11 @@ async function commitSendInvoice(
   if (!emailService.isConfigured()) {
     return { error: 'Email service not configured', status: 500 }
   }
+  // Each email asks for its own room in the month's free emails (none
+  // without email_send): an invoice batch sends the drafts that fit and
+  // answers the rest with the limit, nothing numbered or booked for them.
+  const emailLimit = await freeEmailLimitRefusal(companyId)
+  if (emailLimit) return { error: emailLimit.messageSv ?? emailLimit.code, errorCode: emailLimit.code, status: 409, returnToPending: true }
 
   const { data: invoice, error: invoiceError } = await supabase
     .from('invoices')
@@ -3162,6 +3346,9 @@ async function commitSendInvoice(
     }
     // The engine's own refusal: the dispatcher maps it with its Swedish text.
     if (isBookkeepingError(issued.bookingError)) throw issued.bookingError
+    if (issued.errorCode === 'INVOICE_BOOK_NO_FISCAL_PERIOD' || issued.errorCode === 'PERIOD_LOCKED') {
+      return invoiceDateRefusalResult(issued)
+    }
     return {
       error: issued.reason ?? getErrorEntry(issued.errorCode)?.message_sv ?? 'Fakturan kunde inte bokföras.',
       errorCode: issued.errorCode,
@@ -3516,6 +3703,9 @@ async function commitMarkInvoiceSent(
           errorCode: issued.errorCode,
           status: getErrorEntry(issued.errorCode)?.httpStatus ?? 500,
         }
+      case 'INVOICE_BOOK_NO_FISCAL_PERIOD':
+      case 'PERIOD_LOCKED':
+        return invoiceDateRefusalResult(issued)
       default: {
         // A payee that can no longer be used, a repair-required link, and
         // the other registered refusals.
@@ -4645,7 +4835,9 @@ async function commitCreateSupplierInvoiceFromInbox(
   supabase: SupabaseClient,
   userId: string,
   companyId: string,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  /** The inbox's own proposal: it registers only an item still waiting (convertInboxItemToSupplierInvoice's requireOpenItem). */
+  opts: { requireOpenItem?: boolean } = {},
 ): Promise<ExecutorResult> {
   const staged = stagedConversion(params)
   if (!staged.ok) {
@@ -4661,7 +4853,7 @@ async function commitCreateSupplierInvoiceFromInbox(
     { supabase, companyId, userId, log },
     staged.inboxItemId,
     staged.body,
-    { approvedTotal: staged.approvedTotal },
+    { approvedTotal: staged.approvedTotal, ...(opts.requireOpenItem ? { requireOpenItem: true } : {}) },
   )
   if (!outcome.ok) return inboxConversionFailure(outcome, staged.inboxItemId)
   if (outcome.dryRun) return { data: outcome.preview }
@@ -4765,6 +4957,16 @@ async function commitCreditInvoice(
         status: entry?.httpStatus ?? 500,
         partialPostedIds: result.postedIds,
       }
+    }
+    // The credit note's date has no open fiscal year: refused as the send
+    // approvals refuse an invoice date, with the date in both languages.
+    if (result.code === 'INVOICE_BOOK_NO_FISCAL_PERIOD' || result.code === 'PERIOD_LOCKED') {
+      return invoiceDateRefusalResult({
+        errorCode: result.code,
+        details: result.details,
+        messageSv: result.messageSv,
+        messageEn: result.messageEn,
+      })
     }
     // The original was credited (or deleted) since staging: the staged op no
     // longer fits, so the dispatcher auto-rejects it.
@@ -4927,7 +5129,11 @@ async function commitImportSie(
   companyId: string,
   params: Record<string, unknown>
 ): Promise<ExecutorResult> {
-  const fileContent = params.file_content as string
+  // A file that came in a mail (lib/import/sie-mail-proposal.ts): its bytes
+  // are what the import archives, and whether it tops up the year's import or
+  // is its first is read now, below.
+  const mailed = mailedSIEFileOf(params)
+  const fileContent = mailed?.content ?? (params.file_content as string)
   const filename = params.filename as string
   const mappings = params.mappings as AccountMapping[] | undefined
   // An absent flag takes the job's default (import everything), the same
@@ -4959,7 +5165,7 @@ async function commitImportSie(
   const onlyUsedAccounts = params.only_used_accounts === true
   // Append the file's new vouchers to the year's import (issue #108): only
   // the literal value; the job plans again and refuses what changed since.
-  const append = params.on_existing_year === 'append'
+  let append = params.on_existing_year === 'append'
   const includePossibleDuplicates = params.include_possible_duplicates === true
   // The append's series map as staged (crm#1751); submitSIEJob checks its
   // shape with the schema the staging tool read it by.
@@ -4969,15 +5175,18 @@ async function commitImportSie(
     return { error: 'file_content, filename, and mappings are required', status: 400 }
   }
 
-  // Only an MCP tool stages import_sie: the agent sent the file, the person approved it.
+  // An MCP tool or a mail to the inbox stages import_sie: an agent or a mail
+  // brought the file, the person approved it.
+  const door = mailed ? 'email' : 'mcp'
   let job: Awaited<ReturnType<typeof submitSIEJob>>
   try {
+    if (mailed) append = await mailedSIETopsUp(supabase, companyId, fileContent)
     job = await submitSIEJob(supabase,companyId,userId,fileContent,mappings,{
       filename,createFiscalPeriod,importOpeningBalances,importTransactions,voucherSeries,openingBalanceSeries,updateAccountNames,
       confirmOrgNumberMismatch,...(onlyUsedAccounts ? { onlyUsedAccounts } : {}),
       ...(append ? { onExistingPeriod: 'append' as const, ...(includePossibleDuplicates ? { includePossibleDuplicates } : {}),
         ...(seriesMap ? { seriesMap } : {}) } : {}),
-    },undefined,'sie_file',{source:'sie',via:'mcp',fetchedBy:{type:'user',user_id:userId,label:'mcp-approval'}})
+    },mailed?.original,'sie_file',{source:'sie',via:door,fetchedBy:{type:'user',user_id:userId,label:`${door}-approval`}})
   } catch (err) {
     // A refusal the job RPC raised rolled back: nothing started. It answers
     // with its code, the reader's sentence and the registry's remediation,
@@ -4999,6 +5208,10 @@ async function commitImportSie(
     }
     throw err
   }
+  // Run it right after the answer, as the import page does: the next day's
+  // file waiting for approval is refused until this import is done, and the
+  // worker cron alone would leave that to its next minute.
+  if (mailed) kickSIEWorker(job.id)
   // The approval commits submission. The durable execution has its own status.
   return {data:{import_id:job.id,operation_id:job.id,state:job.job_state,accepted:true,
     status_tool:'gnubok_sie_import_status',fiscal_period_id:job.fiscal_period_id}}
@@ -5457,7 +5670,8 @@ async function commitCorrectEntry(
     // preview carries that advice (the same landing check every correction
     // door previews with). A proposal staged as moved carried it already.
     if (!stagedAsMovedCorrection(preview)) {
-      const landing = await correctionLanding(supabase, companyId, original, lines)
+      const whole = await withAllLines(supabase, original, 'account_number, debit_amount, credit_amount')
+      const landing = await correctionLanding(supabase, companyId, whole, lines)
       if (landing.target.moved && landing.vatWarning) {
         const entry = getErrorEntry('CORRECTION_MOVED_SINCE_STAGED')
         return {
@@ -6891,8 +7105,27 @@ async function commitPendingOperationInner(
   //    claim so a blocked op stays 'pending' and is re-approvable once the
   //    company subscribes. Self-hosted is all-on in hasCapability except the
   //    connector capabilities without own credentials (see lib/entitlements).
+  //    Email is on every plan: without email_send the op waits while the
+  //    month's free emails cannot hold it (lib/usage/free-email.ts). A batch
+  //    of reminders needs room for all it sends; an invoice batch sends the
+  //    drafts that fit, each send asking again (commitSendInvoice).
   const requiredCapability = PAID_OPERATION_CAPABILITY_MAP[pendingOp.operation_type]
-  if (requiredCapability && !(await hasCapability(supabase, companyId, requiredCapability))) {
+  if (requiredCapability === CAPABILITY.email_send) {
+    const reminders =
+      pendingOp.operation_type === REMINDER_BATCH_TYPE
+        ? await reminderBatchItemsToSend(createServiceClient(), companyId, pendingOp.id, pendingOp.params as Record<string, unknown>)
+        : null
+    const emailLimit = await freeEmailLimitRefusal(companyId, { requested: reminders?.length ?? 1 })
+    if (emailLimit) {
+      return {
+        status: 'failed',
+        error: emailLimit.messageSv ?? emailLimit.code,
+        http_status: 409,
+        code: emailLimit.code,
+        operation_status: 'pending',
+      }
+    }
+  } else if (requiredCapability && !(await hasCapability(supabase, companyId, requiredCapability))) {
     return {
       status: 'failed',
       // Via capabilityBlockedError so the self-host variant applies (the
@@ -7047,7 +7280,7 @@ async function commitPendingOperationInner(
   try {
     switch (pendingOp.operation_type) {
       case 'categorize_transaction':
-        result = await commitCategorizeTransaction(supabase, userId, companyId, pendingOp.params, opts.duplicateReview)
+        result = await commitCategorizeTransaction(supabase, userId, companyId, pendingOp.params, pendingOp.id, opts.duplicateReview)
         break
       case 'create_customer':
         result = await commitCreateCustomer(supabase, userId, companyId, pendingOp.params)
@@ -7093,6 +7326,9 @@ async function commitPendingOperationInner(
         break
       case 'retag_line_dimensions':
         result = await commitRetagLineDimensions(supabase, userId, companyId, pendingOp.params)
+        break
+      case 'create_self_billed_invoice':
+        result = await commitCreateSelfBilledInvoice(supabase, userId, companyId, pendingOp)
         break
       case 'create_invoice':
         result = isRegisterBookedInvoiceParams(pendingOp.params)
@@ -7173,7 +7409,9 @@ async function commitPendingOperationInner(
       case 'create_supplier_invoice_from_inbox':
         result = isRegisterBookedInvoiceParams(pendingOp.params)
           ? await commitRegisterBookedSupplierInvoice(supabase, userId, companyId, pendingOp.params)
-          : await commitCreateSupplierInvoiceFromInbox(supabase, userId, companyId, pendingOp.params)
+          : await commitCreateSupplierInvoiceFromInbox(supabase, userId, companyId, pendingOp.params, {
+              requireOpenItem: isInboxProposal(pendingOp),
+            })
         break
       case 'credit_supplier_invoice':
         result = await commitCreditSupplierInvoice(supabase, userId, companyId, pendingOp.params)
@@ -7348,14 +7586,18 @@ async function commitPendingOperationInner(
     // FIRST: a wrapped recoverable cause must NOT release the claim back to
     // 'pending' (the side-effect already exists).
     if (err instanceof PartialCommitError) {
-      await supabase
+      const resolvedAt = new Date().toISOString()
+      const { data: ended } = await supabase
         .from('pending_operations')
         .update({
           status: 'failed_partial',
-          resolved_at: new Date().toISOString(),
+          resolved_at: resolvedAt,
           result_data: { error: err.message, threw: true, posted_ids: err.postedIds },
         })
         .eq('id', pendingOp.id)
+        .select('id')
+        .maybeSingle()
+      if (ended) await emitProposalsResolved([pendingOp], { status: 'failed_partial', resolved_at: resolvedAt }, userId)
       return {
         status: 'failed',
         error: err.message,
@@ -7428,15 +7670,21 @@ async function commitPendingOperationInner(
     // stuck in 'committing'. The error text is persisted in result_data for
     // audit/debug. 'failed': the approval did not go through, which is no
     // person's verdict on the proposal.
-    await supabase
+    const resolvedAt = new Date().toISOString()
+    const { data: ended } = await supabase
       .from('pending_operations')
       .update({
         status: 'rejected',
-        resolved_at: new Date().toISOString(),
+        resolved_at: resolvedAt,
         rejection_category: 'failed',
         result_data: { error: message, threw: true },
       })
       .eq('id', pendingOp.id)
+      .select('id')
+      .maybeSingle()
+    if (ended) {
+      await emitProposalsResolved([pendingOp], { status: 'rejected', resolved_at: resolvedAt, rejection_category: 'failed' }, userId)
+    }
     return {
       status: 'failed',
       error: message,
@@ -7456,11 +7704,12 @@ async function commitPendingOperationInner(
         ? result.partialPostedIds
         : null
     if (partialPostedIds) {
-      await supabase
+      const resolvedAt = new Date().toISOString()
+      const { data: ended } = await supabase
         .from('pending_operations')
         .update({
           status: 'failed_partial',
-          resolved_at: new Date().toISOString(),
+          resolved_at: resolvedAt,
           result_data: {
             error: result.error,
             http_status: result.status,
@@ -7468,6 +7717,9 @@ async function commitPendingOperationInner(
           },
         })
         .eq('id', pendingOp.id)
+        .select('id')
+        .maybeSingle()
+      if (ended) await emitProposalsResolved([pendingOp], { status: 'failed_partial', resolved_at: resolvedAt }, userId)
       return {
         status: 'failed',
         error: result.error,
@@ -7545,11 +7797,12 @@ async function commitPendingOperationInner(
     // the approver sees WHY, not just that it failed.
     const failureDetails =
       result.data && Object.keys(result.data).length > 0 ? result.data : null
-    const { error: rejectWriteError } = await supabase
+    const resolvedAt = new Date().toISOString()
+    const { data: ended, error: rejectWriteError } = await supabase
       .from('pending_operations')
       .update({
         status: 'rejected',
-        resolved_at: new Date().toISOString(),
+        resolved_at: resolvedAt,
         // A person approved; the executor refused. No verdict on the proposal.
         rejection_category: 'failed',
         result_data: isAutoReject
@@ -7567,6 +7820,8 @@ async function commitPendingOperationInner(
             },
       })
       .eq('id', pendingOp.id)
+      .select('id')
+      .maybeSingle()
     if (rejectWriteError) {
       // Same contract as the finalize branch below: the row stays in
       // 'committing' and the daily recovery sweep
@@ -7579,6 +7834,8 @@ async function commitPendingOperationInner(
         executorError: result.error,
         executorErrorCode: result.errorCode ?? null,
       })
+    } else if (ended) {
+      await emitProposalsResolved([pendingOp], { status: 'rejected', resolved_at: resolvedAt, rejection_category: 'failed' }, userId)
     }
     if (isAutoReject) {
       return {
@@ -7609,14 +7866,18 @@ async function commitPendingOperationInner(
       }
     : result.data || {}
   const now = new Date().toISOString()
-  const { error: finalizeError } = await supabase
+  const { data: ended, error: finalizeError } = await supabase
     .from('pending_operations')
     .update({
       status: 'committed',
       resolved_at: now,
-      result_data: resultData,
+      // Who approved, on the operation itself (./approver.ts): the person, or
+      // the agent and the person it acted for, as the verifikat names them.
+      result_data: { ...resultData, [APPROVER_KEY]: approverRecord(opts.actor, userId, opts.approvalDoor) },
     })
     .eq('id', pendingOp.id)
+    .select('id')
+    .maybeSingle()
 
   if (finalizeError) {
     // The executor's side-effects already committed (and are immutable); only
@@ -7630,12 +7891,17 @@ async function commitPendingOperationInner(
     // expire cron, threshold 15 min). Grep logs for 'pending_op_recovery' to
     // see per-row outcomes: 'committed' when posted side-effects were
     // verified, 'rejected' when no trace was detectable (nothing re-executes
-    // either way).
+    // either way). The sweep sends the operation's event then.
     log.error('failed to finalize pending_operation to committed (left in committing)', finalizeError, {
       pendingOperationId: pendingOp.id,
       operationType: pendingOp.operation_type,
       companyId,
     })
+  } else if (ended) {
+    // Only when a row was written. Under the approver's session the update
+    // matches none, without an error, once they have switched company: the row
+    // stays 'committing' and the recovery sweep ends it and sends its event.
+    await emitProposalsResolved([pendingOp], { status: 'committed', resolved_at: now }, userId)
   }
 
   // The decision receipt: one suggestion_log row per voucher this approval

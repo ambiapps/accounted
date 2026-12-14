@@ -137,9 +137,9 @@ vi.mock('@/lib/sandbox/guard', () => ({
   sandboxBlockedResponse: vi.fn(),
 }))
 
-vi.mock('@/lib/entitlements/has-capability', () => ({
-  requireCapability: vi.fn().mockResolvedValue(null),
-}))
+// Every plan emails; the month's free emails are their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
 import { InvoicePDF } from '@/lib/invoices/pdf-template'
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
@@ -777,6 +777,31 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     expect(body.error.code).toBe('INVOICE_SEND_EMAIL_NOT_CONFIGURED')
   })
 
+  it('returns 409 EMAIL_FREE_LIMIT_REACHED once the month\'s free emails are sent, before anything is numbered', async () => {
+    freeEmailLimitRefusal.mockResolvedValueOnce({
+      ok: false,
+      code: 'EMAIL_FREE_LIMIT_REACHED',
+      details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+      messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+    })
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('EMAIL_FREE_LIMIT_REACHED')
+    expect(body.error.details).toMatchObject({ included: 25, left: 0 })
+    expect(freeEmailLimitRefusal).toHaveBeenCalledWith(COMPANY_ID)
+  })
+
   it('returns 400 INVOICE_SEND_NO_CUSTOMER_EMAIL when customer lacks email', async () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
@@ -949,6 +974,38 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     const body = await res.json()
     expect(body.error.code).toBe('MANDATORY_DIMENSION_MISSING')
     expect(body.error.details.violations[0].account_number).toBe('3001')
+    expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+    expect(mock.payloads('invoices', 'update')).toEqual([{ status: 'sent' }, { status: 'draft' }])
+  })
+
+  it('never emails an invoice dated where no fiscal year exists: 400 INVOICE_BOOK_NO_FISCAL_PERIOD naming the date', async () => {
+    const { createInvoiceJournalEntry } = await import('@/lib/bookkeeping/invoice-entries')
+    vi.mocked(createInvoiceJournalEntry).mockResolvedValueOnce(null)
+    const mock = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null },
+        { data: { invoice_number: '2026-0042' }, error: null },
+        { data: [{ id: INVOICE_ID }], error: null }, // issue: status flip draft -> sent
+        { data: [{ id: INVOICE_ID }], error: null }, // rollback to draft
+      ],
+      company_settings: { data: COMPANY_SETTINGS, error: null },
+      fiscal_periods: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(mock.supabase)
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2026-05-12' })
+    expect(body.error.message).toContain('fakturadatumet 2026-05-12')
+    expect(body.error.message_en).toContain('the invoice date 2026-05-12')
     expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
     expect(mockSendEmail).not.toHaveBeenCalled()
     expect(mock.payloads('invoices', 'update')).toEqual([{ status: 'sent' }, { status: 'draft' }])
@@ -1323,5 +1380,54 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send honours defer_invo
     const body = await res.json()
     expect(body.data.preview.would_create_journal_entry).toBe(false)
     expect(body.data.preview.accounting_method).toBe('accrual')
+  })
+
+  // An EU sale is reported for its invoice's period whatever the method (ML
+  // 7 kap. 29-30 §§), so under kontantmetoden it is the sale that books at issue.
+  const EU_DRAFT_INVOICE = {
+    ...DRAFT_INVOICE,
+    vat_amount: 0,
+    total: 10000,
+    vat_treatment: 'reverse_charge',
+    moms_ruta: '39',
+    customer: {
+      ...DRAFT_INVOICE.customer,
+      name: 'Beispiel GmbH',
+      address_line1: 'Hauptstrasse 1',
+      postal_code: '10115',
+      city: 'Berlin',
+      country: 'DE',
+      vat_number: 'DE123456789',
+    },
+    items: [{ ...DRAFT_INVOICE.items[0], vat_rate: 0, vat_amount: 0 }],
+  }
+
+  it.each([
+    ['a domestic sale books at payment', DRAFT_INVOICE, false],
+    ['an EU sale books at issue', EU_DRAFT_INVOICE, true],
+  ])('dry-run under kontantmetoden: %s', async (_label, invoice, expected) => {
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: invoice, error: null },
+        company_settings: {
+          data: { ...COMPANY_SETTINGS, accounting_method: 'cash' },
+          error: null,
+        },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send?dry_run=true`,
+        {},
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.would_create_journal_entry).toBe(expected)
+    expect(body.data.preview.accounting_method).toBe('cash')
   })
 })

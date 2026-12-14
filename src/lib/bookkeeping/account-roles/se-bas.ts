@@ -41,6 +41,10 @@ export const SE_BAS_ACCOUNT_ROLES: Readonly<Record<AccountRole, string>> = Objec
   operating_fx_gain: '3960',
   /** 7960 Valutakursförluster på fordringar och skulder av rörelsekaraktär. */
   operating_fx_loss: '7960',
+  /** 8331 Valutakursvinster på kortfristiga fordringar och placeringar. */
+  financial_fx_gain: '8331',
+  /** 8336 Valutakursförluster på kortfristiga fordringar och placeringar. */
+  financial_fx_loss: '8336',
   /** 2645 Beräknad ingående moms på förvärv från utlandet. */
   input_vat_reverse_charge_foreign: '2645',
   /** 2647 Ingående moms omvänd betalningsskyldighet varor och tjänster i Sverige. */
@@ -63,6 +67,8 @@ export const SE_BAS_ACCOUNT_ROLES: Readonly<Record<AccountRole, string>> = Objec
   output_vat_reverse_charge_25: '2614',
   /** 1686 Fordringar för kontokort och kuponger. */
   payment_provider_balance: '1686',
+  /** 7699 Övriga personalkostnader. */
+  staff_wellness: '7699',
 })
 
 /**

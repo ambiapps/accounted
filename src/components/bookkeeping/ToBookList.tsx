@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { PageHeader } from '@/components/ui/page-header'
+import { HelpPopover } from '@/components/ui/help-popover'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Badge } from '@/components/ui/badge'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -125,6 +126,7 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
   const accountName = (id: string | null) => cashAccounts.find((a) => a.id === id)?.name ?? null
 
   const hrefOf = (row: ToBookRow): string => {
+    if (row.suggestion?.kind === 'salary_to_book') return row.suggestion.href
     switch (toBookRowDoor(row)) {
       case 'bank_rows':
         return bankRowMatchHref(row.transactionId as string)
@@ -149,6 +151,8 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
         return suggestion.name ? t('suggestion_expense_payout', { name: suggestion.name }) : t('suggestion_expense_payout_unnamed')
       case 'salary':
         return t('suggestion_salary', { period: suggestion.period })
+      case 'salary_to_book':
+        return t('suggestion_salary_to_book', { period: suggestion.period })
       case 'voucher':
         return t('suggestion_voucher', { voucher: suggestion.voucher })
       case 'ledger':
@@ -178,7 +182,7 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
 
   return (
     <div className="space-y-4">
-      <PageHeader title={t('title')} />
+      <PageHeader title={t('title')} help={<HelpPopover>{t('help')}</HelpPopover>} />
 
       {/* The page's one attention line (design convention 6), once the list
           has read its rows. Rows with a ready-made match first: a row the
@@ -207,7 +211,8 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
           ).map((f) => ({
             value: f,
             label: filterLabel[f],
-            count: counts[f],
+            // Not known until the rows are read: a 0 then would be a claim.
+            count: loading || failed ? undefined : counts[f],
           }))}
         />
       </div>

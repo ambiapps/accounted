@@ -41,6 +41,7 @@ import {
   INVOICE_NUMBER_RULES,
   KONTANTMETOD_CUTOFF_RULES,
   KONTANTMETOD_EU_GOODS_RULE,
+  ROUNDED_INVOICE_TOTAL_RULE,
   vacationLiabilityRuleText,
   SIE_IMPORT_RULES,
   SUPPLIER_INVOICE_ROUNDING_RULES,
@@ -338,7 +339,7 @@ export function buildSystemdokumentation(facts: SystemdokumentationFacts): Syste
     { rubrik: 'Fakturanummer, serie', text: `${INVOICE_NUMBER_RULES.serie} ${INVOICE_NUMBER_RULES.nasta_nummer}` },
     { rubrik: 'Fakturanummer, unika och i ordning', text: `${INVOICE_NUMBER_RULES.unikt} ${INVOICE_NUMBER_RULES.ordning}` },
     { rubrik: 'Fakturanummer, införande', text: INVOICE_NUMBER_RULES.andring },
-    { rubrik: 'Öresavrundning på kundfakturor', text: oreDefault ? 'Företagsinställningen avrundar fakturabeloppet till hel krona; skillnaden bokförs på 3740 utan moms.' : 'Företagsinställningen är avstängd: kundfakturor avrundas inte till hel krona.' },
+    { rubrik: 'Öresavrundning på kundfakturor', text: `${oreDefault ? 'Företagsinställningen avrundar fakturabeloppet till hel krona; skillnaden bokförs på 3740 utan moms.' : 'Företagsinställningen är avstängd: kundfakturor avrundas inte till hel krona.'} ${ROUNDED_INVOICE_TOTAL_RULE}` },
     { rubrik: 'Öresavrundning på leverantörsfakturor', text: SUPPLIER_INVOICE_ROUNDING_RULES.val },
     { rubrik: 'Öresavrundning, registrering', text: SUPPLIER_INVOICE_ROUNDING_RULES.registrering },
     { rubrik: 'Öresavrundning och moms', text: `${SUPPLIER_INVOICE_ROUNDING_RULES.moms} ${SUPPLIER_INVOICE_ROUNDING_RULES.omfattning}` },
@@ -565,7 +566,7 @@ export async function loadSystemdokumentationFacts(
     required<SystemdokumentationFacts['cashAccounts'][number]>('bankkonton', supabase.from('cash_accounts').select('name, ledger_account, voucher_series, source, enabled').eq('company_id', companyId)),
     required<{ user_id: string; role: CompanyRole; joined_at: string }>('medlemmar', supabase.from('company_members').select('user_id, role, joined_at').eq('company_id', companyId)),
     optional<{ name: string }>(companyId, 'dimensions', supabase.from('dimensions').select('name').eq('company_id', companyId).eq('is_active', true).order('sie_dim_no')),
-    optional<{ id: string }>(companyId, 'stripe_connections', supabase.from('stripe_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1)),
+    optional<{ id: string; stripe_account_id?: string | null }>(companyId, 'stripe_connections', supabase.from('stripe_connections').select('id, stripe_account_id').eq('company_id', companyId).eq('status', 'active').order('connected_at', { ascending: true }).limit(1)),
     optional<{ id: string }>(companyId, 'peppol_registrations', supabase.from('peppol_registrations').select('id').eq('company_id', companyId).is('deregistered_at', null).limit(1)),
     optional<{ id: string }>(companyId, 'skatteverket_company_connections', supabase.from('skatteverket_company_connections').select('id').eq('company_id', companyId).in('status', ['partial', 'verified']).limit(1)),
     optional<{ id: string }>(companyId, 'shopify_connections', supabase.from('shopify_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1)),
@@ -578,8 +579,12 @@ export async function loadSystemdokumentationFacts(
   ])
 
   // Where the Stripe balance books: a behandlingsregel the document states,
-  // so it follows the company's choice of account. Read like the bank accounts.
-  const stripeBalanceLedger = await providerBalanceLedger(supabase, companyId, 'stripe')
+  // so it follows the company's choice of account. Read like the bank accounts:
+  // the company's first Stripe account's, else the balance that names none.
+  const stripeBalanceLedger =
+    (await providerBalanceLedger(supabase, companyId, 'stripe', stripe[0]?.stripe_account_id ?? null))
+    ?? (await providerBalanceLedger(supabase, companyId, 'stripe'))
+    ?? ''
   // The receipts series, read on its own so a database without the column
   // yet still documents everything else.
   const receiptSeries = await readReceiptVoucherSeries(supabase, companyId)

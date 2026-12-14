@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef, use } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { RecordHeader } from '@/components/ui/record-header'
 import { PageHeaderOverflowItems } from '@/components/ui/page-header-actions'
@@ -13,6 +13,7 @@ import { VoucherLinesTable, type VoucherTableLine } from '@/components/bookkeepi
 import { voucherLineView } from '@/lib/bookkeeping/voucher-line-view'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  ArrowDownTrayIcon,
   ArrowLeftIcon,
   ArrowUturnLeftIcon,
   CalendarDaysIcon,
@@ -64,7 +65,9 @@ import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Badge } from '@/components/ui/badge'
 import { useToast } from '@/components/ui/use-toast'
-import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { downloadFile } from '@/lib/browser/download-file'
+import { failureDescription } from '@/lib/browser/action-failure'
 import { useDimensions } from '@/lib/reference-data/hooks'
 import { DetailPager } from '@/components/common/DetailPager'
 import { listContextKey } from '@/lib/navigation/list-context'
@@ -78,6 +81,7 @@ import { OwnedVoucherActionDialog } from '@/components/bookkeeping/OwnedVoucherA
 import { useReverseJournalEntry } from '@/components/bookkeeping/use-reverse-journal-entry'
 import type { SieDeleteBlock } from '@/lib/core/bookkeeping/voucher-delete-guard'
 import { correctionPaths } from '@/lib/core/bookkeeping/correction-paths'
+import { draftVoucherPreviewer } from '@/lib/bookkeeping/draft-voucher-preview'
 import { DetailPageSkeleton } from '@/components/common/DetailPageSkeleton'
 import { DOCUMENT_SPLIT_GRID, DocumentSplitDivider, useDocumentSplit } from '@/components/bookkeeping/DocumentSplit'
 
@@ -127,6 +131,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   // it: its filters, search and page (crm#1998).
   const listHref = useListReturnHref(listContextKey('bookkeeping', company?.id), '/bookkeeping', id)
   const { toast } = useToast()
+  const errorLocale = useLocale() as ErrorLocale
   const t = useTranslations('journal_detail')
   const tCommon = useTranslations('common')
   const tNav = useTranslations('nav')
@@ -154,8 +159,8 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const [periodStatus, setPeriodStatus] = useState<PeriodStatus | null>(null)
   // The entry's own fiscal period closed or locked: the period lock trigger
   // refuses every write to the row, the note included (crm#1234). Not the
-  // company lock date: its trigger fires on entry_date only, so a note
-  // behind it is still saved.
+  // company lock date: it holds a date and a posting, so a note behind it
+  // is still saved.
   const [noteLock, setNoteLock] = useState<'closed' | 'locked' | null>(null)
   // The filed momsperiod the verifikat is dated in, from the same answer: a
   // rättelse, a struck line, a new date or a storno there changes a
@@ -189,6 +194,11 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   // does (an SIE-imported verifikat, or the storno of an undone SIE import):
   // no "Radera verifikat" then, only where to go instead (PH 212).
   const [deleteBlock, setDeleteBlock] = useState<SieDeleteBlock | null>(null)
+  // The verifikat a booked transition to K3 was posted with (the chain
+  // route reads k3TransitionRecordsVoucher): the database keeps its lines and
+  // its date and never deletes it, so neither is offered, only its text and
+  // the storno that opens the transition again.
+  const [k3TransitionVoucher, setK3TransitionVoucher] = useState(false)
   const [attachmentCount, setAttachmentCount] = useState(0)
   const [attachmentsRead, setAttachmentsRead] = useState(false)
   const onAttachmentsRead = useCallback(() => setAttachmentsRead(true), [])
@@ -256,6 +266,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
       setChain(data.chain)
       setIsLastInSeries(data.is_last_in_series ?? false)
       setDeleteBlock(data.delete_block ?? null)
+      setK3TransitionVoucher(data.k3_transition_voucher === true)
       // Period lock state for the entry's date, best-effort and not awaited
       // (the page paints without it): the endpoint fails closed (a lookup
       // failure reads as 'locked'), and a missing answer offers only the
@@ -339,19 +350,19 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
     }
   }, [id, toast, t])
 
-  // Open the confirm dialog and fetch the predicted voucher number. The
-  // prediction is indicative (numbers are assigned atomically at commit); the
-  // success toast always shows the real one. Mirrors JournalEntryList.
+  // Open the confirm dialog and fetch the predicted voucher number, in the
+  // draft's own period and series. The prediction is indicative (numbers are
+  // assigned atomically at commit); the success toast always shows the real
+  // one. Mirrors JournalEntryList.
+  const [previewDraftVoucher] = useState(() => draftVoucherPreviewer(setCommitVoucherPreview))
   const openCommitConfirm = useCallback(() => {
     setShowCommitConfirm(true)
-    setCommitVoucherPreview(null)
-    fetch('/api/bookkeeping/voucher-sequences/next')
-      .then((r) => r.json())
-      .then(({ data }) => {
-        if (data?.next != null) setCommitVoucherPreview(`${data.series}${data.next}`)
-      })
-      .catch(() => {})
-  }, [])
+    if (!entry) {
+      setCommitVoucherPreview(null)
+      return
+    }
+    previewDraftVoucher(entry)
+  }, [entry, previewDraftVoucher])
 
   // The commit meets the booking-time voucher warnings (useCommitDraft).
   const onDraftPosted = useCallback(
@@ -408,6 +419,35 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
       setIsDeleting(false)
     }
   }, [id, router, toast, t, listHref])
+
+  // The verifikation as a PDF (rows, sums, underlag by name, rättelser). The
+  // server names the file; a refusal comes back as a toast, never as a saved
+  // JSON file.
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false)
+  const handleDownloadPdf = useCallback(async () => {
+    setIsDownloadingPdf(true)
+    try {
+      const result = await downloadFile({
+        url: `/api/bookkeeping/journal-entries/${id}/pdf`,
+        filename: 'verifikation.pdf',
+        preferServerFilename: true,
+        locale: errorLocale,
+        errorContext: 'journal_entry',
+      })
+      if (!result.ok) {
+        toast({
+          title: t('toast_pdf_failed'),
+          description: failureDescription(result, {
+            timeout: tCommon('download_timeout'),
+            network: tCommon('download_network'),
+          }),
+          variant: 'destructive',
+        })
+      }
+    } finally {
+      setIsDownloadingPdf(false)
+    }
+  }, [id, errorLocale, toast, t, tCommon])
 
   // Pure reversal (storno), shared with the journal list (useReverseJournalEntry).
   const { reverse, isReversing } = useReverseJournalEntry({
@@ -495,6 +535,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
     source_type: entry.source_type,
     stornoed: stornoedInLaterPeriod,
     periodStatus,
+    k3TransitionVoucher,
   })
 
   // Struck lines (from the immutable rättelse log) render inline in the
@@ -628,10 +669,12 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   // Header actions (convention 9): the one next step as a filled button, at
   // most a couple of quiet secondaries, everything else in the ⋯ menu. The
   // old surface offered no actions at all on reversed/cancelled entries; keep
-  // that gate.
+  // that gate for every write. The PDF is a read: every numbered verifikat
+  // has one, a reversed one too.
   const showActions = entry.status === 'posted' || entry.status === 'draft'
-  const deleteOffered = entry.status === 'draft' || isLastInSeries
-  const showDelete = deleteOffered && !deleteBlock
+  const pdfOffered = entry.status !== 'draft' && !!entry.voucher_number
+  const deleteOffered = showActions && (entry.status === 'draft' || isLastInSeries)
+  const showDelete = deleteOffered && !deleteBlock && !k3TransitionVoucher
   // A year closed with a year-end closing takes no write (crm#1290): the
   // group says so and how to reopen it, beside the one path that still books.
   const yearClosed = periodStatus === 'closed'
@@ -697,7 +740,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
             // the keyboard bindings on the editing state itself.
             keyboard={!editingNotes}
           />
-          {showActions && (
+          {(showActions || pdfOffered) && (
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {entry.status === 'draft' && (
                 <Button size="toolbar"
@@ -753,15 +796,23 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                 <DropdownMenuContent align="end" className="min-w-[240px]">
                   {/* On a phone the bar's other actions are listed here first. */}
                   <PageHeaderOverflowItems />
+                  {pdfOffered && (
+                    <DropdownMenuItem onSelect={() => void handleDownloadPdf()} disabled={isDownloadingPdf}>
+                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      {t('download_pdf')}
+                    </DropdownMenuItem>
+                  )}
                   {/* Copy is not status-gated: it only prefills a fresh manual
                       draft (no voucher number, date or attachments carried over),
                       so it is offered on drafts too, matching the list surfaces. */}
-                  <DropdownMenuItem asChild disabled={!canWrite}>
-                    <Link href={`/bookkeeping?copy_from=${entry.id}`}>
-                      <Square2StackIcon className="h-4 w-4" />
-                      {t('copy_entry')}
-                    </Link>
-                  </DropdownMenuItem>
+                  {showActions && (
+                    <DropdownMenuItem asChild disabled={!canWrite}>
+                      <Link href={`/bookkeeping?copy_from=${entry.id}`}>
+                        <Square2StackIcon className="h-4 w-4" />
+                        {t('copy_entry')}
+                      </Link>
+                    </DropdownMenuItem>
+                  )}
                   {/* "Dela upp IB per projekt" (#3313): the IB verifikat's
                       own inline rättelse; the dialog previews first and the
                       server refuses a year that does not allow it. */}
@@ -786,6 +837,14 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                       {filedVat && periodStatus === 'open' && (
                         <p className="max-w-64 px-2 pb-1.5 text-xs text-muted-foreground">
                           {t('correct_menu_period_filed', { period: filedVat.tax_period, date: formatDate(filedVat.filed_on) })}
+                        </p>
+                      )}
+                      {/* The K3 transition's verifikat: why Stryk rader,
+                          Rätta rader and Rätta datum are not here and the
+                          date stays, beside the Återför it points to. */}
+                      {k3TransitionVoucher && paths.storno.includes('reverse') && (
+                        <p className="max-w-64 px-2 pb-1.5 text-xs text-muted-foreground">
+                          {t('correct_menu_k3_transition')}
                         </p>
                       )}
                       {/* Inside the same verifikat first; the storno paths
@@ -830,6 +889,14 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                         {deleteBlock === 'sie_batch_entry'
                           ? t('delete_blocked_sie_batch')
                           : t('delete_blocked_sie_undo_storno')}
+                      </p>
+                    </>
+                  )}
+                  {deleteOffered && k3TransitionVoucher && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <p className="max-w-64 px-2 py-1.5 text-xs text-muted-foreground">
+                        {t('delete_blocked_k3_transition')}
                       </p>
                     </>
                   )}
@@ -1268,6 +1335,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
           open={showCorrectMetadata}
           onOpenChange={setShowCorrectMetadata}
           filedVat={periodStatus === 'open' ? filedVat : null}
+          k3TransitionVoucher={k3TransitionVoucher}
           onCorrected={() => {
             setShowCorrectMetadata(false)
             fetchData()

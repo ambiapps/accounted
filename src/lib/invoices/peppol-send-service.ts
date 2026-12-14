@@ -48,6 +48,7 @@ import {
   restoreUnbookedDraft,
   type MarkSentAndBookResult,
 } from '@/lib/invoices/issue-and-book-invoice'
+import { noFiscalYearMessages } from '@/lib/invoices/no-fiscal-year-messages'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { hasRequiredInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
@@ -94,6 +95,7 @@ import {
 import { isSandboxCompany } from '@/lib/sandbox/guard'
 import { listInvoiceAttachments, loadInvoiceEmailAttachments } from '@/lib/invoices/invoice-attachments'
 import { peppolAttachmentIssues, type PeppolAttachmentFile } from '@/lib/invoices/peppol-bis-billing'
+import { buyerPeppolRecipient, type BuyerPeppolRecipient } from '@/lib/invoices/peppol-recipient-label'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { usageGateRefusal } from '@/lib/usage/gate'
 import type { CompanySettings, Invoice } from '@/types'
@@ -132,8 +134,10 @@ export function peppolPreconditionMessages(code: string | null | undefined): { m
 
 /**
  * The English sentence that goes with a send failure's Swedish override, for
- * the dashboard's bilingual envelope (the operation outcome carries Swedish
- * only; the v1 and MCP doors answer the registry's English).
+ * the dashboard's bilingual envelope (the operation outcome mostly carries
+ * Swedish only; the v1 and MCP doors answer the registry's English). A
+ * failure that carries both (the issue step's refusal of an invoice date
+ * without an open fiscal year) answers its own English.
  */
 export function peppolSendFailureMessageEn(
   outcome: Extract<OperationOutcome<unknown>, { ok: false }>,
@@ -147,7 +151,58 @@ export function peppolSendFailureMessageEn(
     const issues = outcome.details?.issues as Array<{ message_en?: string }> | undefined
     return issues?.[0]?.message_en
   }
+  const notReachable = peppolRecipientNotReachableMessages(outcome.code, outcome.details)
+  if (notReachable) return notReachable.messageEn
+  if (outcome.messageSv && outcome.messageEn) return outcome.messageEn
   return peppolAfterIssueMessages(outcome.code, outcome.details)?.messageEn
+}
+
+/**
+ * The Swedish sentence the dashboard answers for a send failure: the
+ * recipient Peppol does not know, named from the refusal's details, else
+ * the send's own override, else none (the registry's sentence).
+ */
+export function peppolSendFailureMessageSv(
+  outcome: Extract<OperationOutcome<unknown>, { ok: false }>,
+): string | undefined {
+  return peppolRecipientNotReachableMessages(outcome.code, outcome.details)?.messageSv ?? outcome.messageSv
+}
+
+/** Whose number the send looked up: the card's own Peppol id, or 0007 and the organisationsnummer (buyerPeppolRecipient). */
+export type PeppolRecipientSource = 'peppol_id' | 'org_number'
+
+export function peppolRecipientSource(recipient: BuyerPeppolRecipient): PeppolRecipientSource {
+  return recipient.ownId ? 'peppol_id' : 'org_number'
+}
+
+/**
+ * What the dashboard answers when Peppol does not know the recipient, or
+ * knows it but it takes no invoice, in both languages, from the refusal's
+ * details: the participant that was looked up (scheme and identifier, the
+ * one buyerPeppolParticipant addressed) and what to check, the Peppol id on
+ * the customer card when the card holds one (recipient_source 'peppol_id'),
+ * else the organisation number. Null for any other code, or details without
+ * them: the registry's sentence stands. Composed at the door rather than
+ * carried on the outcome as messageSv, which the v1 envelope would write
+ * over details.reason, the machine reason API clients read.
+ */
+export function peppolRecipientNotReachableMessages(
+  code: string,
+  details: Record<string, unknown> | undefined,
+): { messageSv: string; messageEn: string } | null {
+  if (code !== 'PEPPOL_RECIPIENT_NOT_REACHABLE') return null
+  const { scheme, identifier, recipient_source: source } = details ?? {}
+  if (typeof scheme !== 'string' || typeof identifier !== 'string' || (source !== 'peppol_id' && source !== 'org_number')) return null
+  const recipient = `${scheme}:${identifier}`
+  return source === 'peppol_id'
+    ? {
+        messageSv: `Kundens Peppol-id ${recipient} är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera Peppol-id:t på kundkortet eller skicka fakturan på annat sätt.`,
+        messageEn: `The customer's Peppol id ${recipient} is not registered to receive e-invoices via Peppol. Check the Peppol id on the customer card or deliver the invoice another way.`,
+      }
+    : {
+        messageSv: `Kundens organisationsnummer (${recipient}) är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera organisationsnumret eller skicka fakturan på annat sätt.`,
+        messageEn: `The customer's organisation number (${recipient}) is not registered to receive e-invoices via Peppol. Check the organisation number or deliver the invoice another way.`,
+      }
 }
 
 const REJECTED_AFTER_ISSUE = 'PEPPOL_SUBMISSION_REJECTED_AFTER_ISSUE'
@@ -527,8 +582,13 @@ async function submitStagedDocument(args: {
         ? await stagePeppolDelivery({ supabase, companyId, invoiceId, document })
         : await stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
     } catch (err) {
+      // No fiscal year covers the invoice date: the date and the way on, as
+      // the issue step says it on every other send door.
       if (isFiscalPeriodMissingError(err)) {
-        return refuse('PEPPOL_FISCAL_PERIOD_MISSING', { details: { invoice_date: invoice.invoice_date } })
+        return refuse('PEPPOL_FISCAL_PERIOD_MISSING', {
+          details: { invoice_date: invoice.invoice_date },
+          ...noFiscalYearMessages(invoice.invoice_date, invoice.status === 'draft'),
+        })
       }
       throw err
     }
@@ -637,6 +697,7 @@ async function submitStagedDocument(args: {
           scheme: document.recipient.scheme,
           identifier: document.recipient.identifier,
           reason: lookup.reasonCode,
+          recipient_source: peppolRecipientSource(buyerPeppolRecipient(invoice.customer)),
         },
       }
     }
@@ -654,6 +715,7 @@ async function submitStagedDocument(args: {
           scheme: document.recipient.scheme,
           identifier: document.recipient.identifier,
           reason: 'document_type_not_supported',
+          recipient_source: peppolRecipientSource(buyerPeppolRecipient(invoice.customer)),
         },
       }
     }
@@ -669,10 +731,13 @@ async function submitStagedDocument(args: {
         if (isBookkeepingError(issue.bookingError)) {
           return { ok: false, code: (issue.bookingError as { code: string }).code, error: issue.bookingError }
         }
+        // An invoice date without an open fiscal year names the date and
+        // what to do (invoiceDatePeriodRefusal).
         return {
           ok: false,
           code: issue.errorCode,
-          ...(issue.reason ? { details: { reason: issue.reason } } : {}),
+          ...(issue.details ? { details: issue.details } : issue.reason ? { details: { reason: issue.reason } } : {}),
+          ...(issue.messageSv ? { messageSv: issue.messageSv, messageEn: issue.messageEn } : {}),
         }
       }
       issued = issue

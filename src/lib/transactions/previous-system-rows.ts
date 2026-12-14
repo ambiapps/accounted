@@ -28,6 +28,23 @@
  * (lib/bookkeeping/sie-bank-sweep-pending.ts), every row it is about to pair
  * reads as open, so there are no rows to mark until it has run.
  *
+ * A mailed SIE file (lib/import/sie-mail-proposal.ts) is no previous system:
+ * neither its import nor its verifikat set the cut-off or mark an account
+ * (imported-entries.ts).
+ *
+ * A row on a bank account counts only where the imported books booked that
+ * account: a posted imported verifikat (the ones the cut-off counts) has a
+ * line on the account's ledger account between the account's earliest such
+ * row and the cut-off. The case is a split booking on an account the old
+ * system kept; an account the old books never touched in that time holds no
+ * booking of these rows, and marking them would leave affärshändelser
+ * unbooked (BFL 5 kap 1 §). Such rows stay to be booked, or to be linked once
+ * the account is moved onto the number the old books used
+ * (lib/cash-accounts/ledger-suggestions.ts). A Stripe feed row keeps the
+ * company-wide cut-off, as the booking guard reads it (feed-row-coverage.ts:
+ * the old system booked that money on other accounts), and so does a row
+ * bound to no cash account.
+ *
  * Marking them is the ignore flag the one-row door sets
  * (lib/transactions/ignore.ts): no verifikat, nothing deleted, a locked
  * period does not block it, and each row comes back one by one under Alla,
@@ -40,6 +57,10 @@ import { dbError } from '@/lib/errors/db-error'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { fetchMigrationCoverageEnd } from '@/lib/bookkeeping/migration-coverage-end'
 import { hasPendingSIEBankSweep } from '@/lib/bookkeeping/sie-bank-sweep-pending'
+import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
+import { IMPORTED_ENTRIES, previousSystemOnly } from '@/lib/bookkeeping/imported-entries'
+import { importedVoucherDatedAhead } from '@/lib/bookkeeping/imported-voucher-dated-ahead'
+import { isFeedConnectorRow } from '@/lib/bookkeeping/feed-row-coverage'
 
 /** Ids per `.in()` filter: keeps the PostgREST URL short. */
 const ID_CHUNK = 100
@@ -61,6 +82,8 @@ export interface PreviousSystemRows {
   last_date: string | null
   /** Set while the bank sweep after an import has still to pair rows: none are offered until it has run. */
   relink_pending?: true
+  /** The same rows per bank account (cash_account_id; null for rows without one), most first. */
+  accounts: Array<{ cash_account_id: string | null; count: number }>
 }
 
 interface RowFilter {
@@ -107,39 +130,136 @@ async function linkedIds(supabase: SupabaseClient, companyId: string, ids: strin
   return linked
 }
 
+interface OpenRow {
+  id: string
+  date: string
+  cash_account_id: string | null
+  import_source: string | null
+}
+
+/**
+ * The rows whose account the imported books booked (see the module note):
+ * per bank account, a posted imported verifikat with a line on its ledger
+ * account dated from the account's earliest row up to the cut-off, read as
+ * fetchMigrationCoverageEnd reads them (the omföringsverifikation and
+ * vouchers dated ahead of their import left out). A Stripe feed row and a row
+ * without a cash account pass as before. Throws on a failed read.
+ */
+async function rowsOnAccountsTheImportBooked(
+  supabase: SupabaseClient,
+  companyId: string,
+  rows: OpenRow[],
+  cutoff: string,
+): Promise<OpenRow[]> {
+  const judged = rows.filter((row) => row.cash_account_id && !isFeedConnectorRow(row))
+  if (judged.length === 0) return rows
+  const accountIds = [...new Set(judged.map((row) => row.cash_account_id as string))]
+  const { data: accounts, error } = await supabase
+    .from('cash_accounts')
+    .select('id, ledger_account')
+    .eq('company_id', companyId)
+    .in('id', accountIds)
+  if (error) throw dbError(error, null)
+  const ledgerOf = new Map(
+    ((accounts ?? []) as Array<{ id: string; ledger_account: string | null }>)
+      .filter((account) => account.ledger_account)
+      .map((account) => [account.id, account.ledger_account as string]),
+  )
+  const earliestOn = new Map<string, string>()
+  for (const row of judged) {
+    const ledger = ledgerOf.get(row.cash_account_id as string)
+    if (!ledger) continue
+    const earliest = earliestOn.get(ledger)
+    if (!earliest || row.date < earliest) earliestOn.set(ledger, row.date)
+  }
+  const booked = new Set<string>()
+  if (earliestOn.size > 0) {
+    const from = [...earliestOn.values()].sort()[0]
+    const lines = await fetchEntryLines<{
+      account_number: string
+      journal_entries?: { entry_date: string; created_at: string | null }
+    }>({
+      supabase,
+      entryTable: IMPORTED_ENTRIES,
+      entryColumns: 'id, entry_date, created_at',
+      lineColumns: 'account_number',
+      filterEntries: (query: EntryLinesQuery) =>
+        previousSystemOnly(query)
+          .eq('company_id', companyId)
+          .eq('status', 'posted')
+          .not('description', 'like', 'Omföringsverifikation:%')
+          .gte('entry_date', from)
+          .lte('entry_date', cutoff),
+      filterLines: (query: EntryLinesQuery) => query.in('account_number', [...earliestOn.keys()]),
+    })
+    for (const line of lines) {
+      const entry = line.journal_entries
+      if (!entry || importedVoucherDatedAhead(entry)) continue
+      const earliest = earliestOn.get(line.account_number)
+      if (earliest && entry.entry_date >= earliest) booked.add(line.account_number)
+    }
+  }
+  return rows.filter((row) => {
+    if (!row.cash_account_id || isFeedConnectorRow(row)) return true
+    const ledger = ledgerOf.get(row.cash_account_id)
+    return ledger !== undefined && booked.has(ledger)
+  })
+}
+
 async function selectRows(
   supabase: SupabaseClient,
   companyId: string,
   cutoff: string,
-): Promise<Array<{ id: string; date: string }>> {
-  const open = await fetchAllRows<{ id: string; date: string }>(({ from, to }) =>
-    onOrBeforeCutoffAndUnlinked(supabase.from('open_bank_rows').select('id, date'), companyId, cutoff)
+  cashAccountId?: string,
+): Promise<Array<{ id: string; date: string; cash_account_id: string | null }>> {
+  const open = await fetchAllRows<OpenRow>(({ from, to }) => {
+    let query = onOrBeforeCutoffAndUnlinked(
+      supabase.from('open_bank_rows').select('id, date, cash_account_id, import_source'),
+      companyId,
+      cutoff,
+    )
+    if (cashAccountId) query = query.eq('cash_account_id', cashAccountId)
+    return query
       .order('date', { ascending: true })
       .order('id', { ascending: true })
-      .range(from, to),
-  )
+      .range(from, to)
+  })
   if (open.length === 0) return []
   const linked = await linkedIds(
     supabase,
     companyId,
     open.map((row) => row.id),
   )
-  return open.filter((row) => !linked.has(row.id))
+  const unlinked = open.filter((row) => !linked.has(row.id))
+  return rowsOnAccountsTheImportBooked(supabase, companyId, unlinked, cutoff)
 }
 
-/** The cut-off and the rows on or before it that the previous system booked. Read only; throws on a failed read. */
-export async function findPreviousSystemRows(supabase: SupabaseClient, companyId: string): Promise<PreviousSystemRows> {
+/**
+ * The cut-off and the rows on or before it that the previous system booked, for one bank account
+ * when `cashAccountId` is given. Read only; throws on a failed read.
+ */
+export async function findPreviousSystemRows(
+  supabase: SupabaseClient,
+  companyId: string,
+  options: { cashAccountId?: string } = {},
+): Promise<PreviousSystemRows> {
   const cutoff = await fetchMigrationCoverageEnd(supabase, companyId)
-  if (!cutoff) return { cutoff: null, ids: [], first_date: null, last_date: null }
+  if (!cutoff) return { cutoff: null, ids: [], first_date: null, last_date: null, accounts: [] }
   if (await hasPendingSIEBankSweep(supabase, companyId)) {
-    return { cutoff, ids: [], first_date: null, last_date: null, relink_pending: true }
+    return { cutoff, ids: [], first_date: null, last_date: null, accounts: [], relink_pending: true }
   }
-  const rows = await selectRows(supabase, companyId, cutoff)
+  const rows = await selectRows(supabase, companyId, cutoff, options.cashAccountId)
+  const perAccount = new Map<string | null, number>()
+  for (const row of rows) {
+    const account = row.cash_account_id ?? null
+    perAccount.set(account, (perAccount.get(account) ?? 0) + 1)
+  }
   return {
     cutoff,
     ids: rows.map((row) => row.id),
     first_date: rows[0]?.date ?? null,
     last_date: rows[rows.length - 1]?.date ?? null,
+    accounts: [...perAccount].map(([cash_account_id, count]) => ({ cash_account_id, count })).sort((a, b) => b.count - a.count),
   }
 }
 
@@ -163,8 +283,10 @@ export async function markPreviousSystemRows(
   supabase: SupabaseClient,
   companyId: string,
   seenCutoff: string,
+  options: { cashAccountId?: string } = {},
 ): Promise<MarkPreviousSystemRowsOutcome> {
-  const { cutoff, ids, relink_pending } = await findPreviousSystemRows(supabase, companyId)
+  // The same selection the line showed: one bank account's rows when the page was narrowed to it.
+  const { cutoff, ids, relink_pending } = await findPreviousSystemRows(supabase, companyId, options)
   if (!cutoff) return { ok: false, reason: 'no_import', cutoff: null }
   if (cutoff !== seenCutoff) return { ok: false, reason: 'cutoff_changed', cutoff }
   if (relink_pending) return { ok: false, reason: 'relink_pending', cutoff }

@@ -27,6 +27,11 @@ export function isBasInterestIncomeAccount(account: string): boolean {
   return INTEREST_INCOME_ACCOUNT.test(account)
 }
 
+/** True when the account is a balance-sheet account (BAS class 1-2). */
+export function isBalanceSheetAccount(account: string): boolean {
+  return /^[12]/.test(account)
+}
+
 const RESULT_ACCOUNT = /^[3-8]\d{3}$/
 
 /** A resultatkonto, classes 3-8: what a manual periodisering dissolves into. */
@@ -34,11 +39,25 @@ export function isBasResultAccount(account: string): boolean {
   return RESULT_ACCOUNT.test(account)
 }
 
+const REVENUE_ACCOUNT = /^3\d{3}$/
+
+/** A resultatkonto for rörelsens intäkter, class 3, read on the first four digits. */
+export function isBasRevenueAccount(account: string): boolean {
+  return REVENUE_ACCOUNT.test(account.slice(0, 4))
+}
+
 const COST_ACCOUNT = /^[4-8]\d{3}$/
 
 /** A resultatkonto for costs, classes 4-8: the account an utlägg is stored under (CreateExpenseClaimSchema). */
 export function isBasCostAccount(account: string): boolean {
   return COST_ACCOUNT.test(account)
+}
+
+const PERSONNEL_COST_ACCOUNT = /^7[0-6]\d{2}$/
+
+/** A personalkostnad, 70xx löner to 76xx övriga personalkostnader: what a net salary payout is booked against. */
+export function isBasPersonnelCostAccount(account: string): boolean {
+  return PERSONNEL_COST_ACCOUNT.test(account)
 }
 
 /**

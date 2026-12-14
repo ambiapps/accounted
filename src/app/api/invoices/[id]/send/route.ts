@@ -51,8 +51,6 @@ import { invoiceRequiresPaymentAccount } from '@/lib/cash-accounts/invoice-payme
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { guardSandbox } from '@/lib/sandbox/guard'
-import { requireCapability } from '@/lib/entitlements/has-capability'
-import { CAPABILITY } from '@/lib/entitlements/keys'
 import type {
   AccountingMethod,
   CompanySettings,
@@ -63,6 +61,7 @@ import type {
 } from '@/types'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import { linkBasisColumns } from '@/lib/links/stamp'
+import { freeEmailLimitResponse } from '@/lib/usage/free-email-response'
 
 export const POST = withRouteContext(
   'invoice.send',
@@ -91,8 +90,9 @@ export const POST = withRouteContext(
     const blocked = await guardSandbox(supabase, companyId)
     if (blocked) return blocked
 
-    const capBlocked = await requireCapability(supabase, companyId, CAPABILITY.email_send)
-    if (capBlocked) return capBlocked
+    // Every plan emails: without email_send, up to the month's free emails (lib/usage/free-email.ts).
+    const emailLimit = await freeEmailLimitResponse(companyId, opLog, requestId)
+    if (emailLimit) return emailLimit
 
     const emailService = await getEmailService()
     if (!emailService.isConfigured()) {
@@ -468,17 +468,18 @@ export const POST = withRouteContext(
       issuedJournalEntryId = issueResult.journalEntryId
 
       if (!issueResult.complete) {
-        if (issueResult.journalEntryRequired && !issueResult.journalEntryId) {
-          await supabase
-            .from('invoices')
-            .update({ status: 'draft' })
-            .eq('id', id)
-            .eq('company_id', companyId)
-            .eq('status', 'sent')
-            .is('journal_entry_id', null)
-        }
-        const failure = creditIssueFailureCode(issueResult)
-        return errorResponseFromCode(failure.code, opLog, { requestId, details: failure.details })
+        const draftRestored =
+          issueResult.journalEntryRequired && !issueResult.journalEntryId
+            ? await restoreUnbookedDraft(supabase, companyId!, id, opLog)
+            : false
+        // A credit-note date no fiscal year covers names the date and the
+        // year to create (invoice-date-period-refusal.ts), once the draft is back.
+        const failure = creditIssueFailureCode(issueResult, { draftRestored })
+        return errorResponseFromCode(failure.code, opLog, {
+          requestId,
+          details: failure.details,
+          ...(failure.messageSv ? { messageSv: failure.messageSv, messageEn: failure.messageEn } : {}),
+        })
       }
     }
 
@@ -520,9 +521,12 @@ export const POST = withRouteContext(
           // dimension it requires, or the archived value).
           return errorResponse(issued.bookingError, opLog, { requestId })
         }
+        // An invoice date without an open fiscal year names the date and
+        // what to do (invoiceDatePeriodRefusal).
         return errorResponseFromCode(issued.errorCode, opLog, {
           requestId,
-          ...(issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.details ? { details: issued.details } : issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
         })
       }
       issuedJournalEntryId = issued.journalEntryId

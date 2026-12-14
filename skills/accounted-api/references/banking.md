@@ -316,7 +316,7 @@ Example response `200`:
 ### `POST /api/v1/companies/{companyId}/bank-feed/invites`
 
 **Send the company's firmatecknare a link to connect the bank with BankID, without an Accounted login.**
-`scope:transactions:write · risk:medium · idempotent · dry-run`
+`scope:transactions:bank_invite · risk:medium · idempotent · dry-run`
 
 Creates a signed link, valid 7 days, that opens the Koppla banken flow for this company at /koppla/<token> without a login: the firmatecknare picks the bank (or gets the one named), signs the consent with BankID and chooses the accounts; the link is consumed when the accounts are selected. With recipient_email the link is mailed (template bank_connect_invite); the URL is answered either way for the sender to pass on. Owners and admins only.
 
@@ -533,7 +533,7 @@ Request body:
 ```ts
 {
   name: string,
-  currency: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD",
+  currency: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | "AUD",
   ledger_account?: string,
   invoice_payee?: boolean,
   payee?: {
@@ -862,18 +862,19 @@ Example response `200`:
 
 ### `POST /api/v1/companies/{companyId}/cash-accounts/change-ledgers`
 
-**Change which 19xx ledger account bank accounts book on from now on.**
+**Change which ledger account bank accounts book on from now on (19xx, or a company card liability account).**
 `scope:companies:write · risk:medium · idempotent · dry-run · reversible`
 
-Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Kopplingar, or one account no connection holds (a payment service, a currency account, statement files) to another 1920-1999 account, as the dashboard does under Konton. The Stripe balance (the cash account the Stripe feed binds its rows to) may also move between 1686 and 1920-1999, as under Import och flytt > Stripe, and the feed follows it. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover's old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.
+Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Kopplingar, or one account no connection holds (a payment service, a currency account, statement files) to another 1920-1999 account, as the dashboard does under Konton. The Stripe balance (the cash account the Stripe feed binds its rows to) may also move between 1686 and 1920-1999, as under Import och flytt > Stripe, and the feed follows it. A synced credit card may move to a company card liability account (2480-2489, 2890, 2894, 2896, 2899): it then books as a company card (purchases credit the card ledger), and moving it back to 19xx makes it a bank account again. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover's old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.
 
 **Use when:** A company books a bank account, a PayPal balance, a currency account or its Stripe balance on another account than the one it got.
-**Do not use for:** Clearing accounts other than the Stripe balance, tills and company cards (outside 1920-1999), or rebooking posted verifikat (accounted_correct_entry).
+**Do not use for:** Clearing accounts other than the Stripe balance, tills, company cards added by hand (statement files), or rebooking posted verifikat (accounted_correct_entry).
 
 **Pitfalls:**
 - Accounts named together must be synced by one active bank connection: 400 VALIDATION_ERROR with details.reason several_connections or not_bank_connected; a connection not active answers BANK_LEDGER_CHANGE_NOT_ACTIVE.
 - An account no bank connection holds is named alone (details.reason unconnected_account_alone) and answers connection_id null; a ledger account another row holds returns CASH_ACCOUNT_LEDGER_TAKEN.
-- The Stripe balance outside 1686 and 1920-1999 returns VALIDATION_ERROR with details.reason not_a_provider_balance_account; any other account outside 1920-1999 details.reason not_a_bank_account.
+- The Stripe balance outside 1686 and 1920-1999 returns VALIDATION_ERROR with details.reason not_a_provider_balance_account; an unconnected account outside 1920-1999, or a synced one outside 19xx and the card liability accounts, details.reason not_a_bank_account.
+- A synced account may not become a card when it is the primary account (details.reason card_primary) or where customers pay invoices (card_invoice_payee), nor when a sibling would trade places across bank and card (swap_changes_kind).
 - A ledger account another bank account holds is refused with a sentence naming it; two moves to the same ledger account return BANK_SELECTION_LEDGER_CONFLICT.
 - Owner or admin only: a member key gets 403 FORBIDDEN.
 
@@ -971,7 +972,7 @@ Sets (or clears with cash_account_id null) the default payee account for one cur
 Request body:
 ```ts
 {
-  currency: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD",
+  currency: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | "AUD",
   cash_account_id: string | null
 }
 ```
@@ -1037,7 +1038,7 @@ Accepts a bank statement file (CSV in UTF-8 / UTF-16 / Windows-1252, an Excel wo
 - Duplicate detection is by external_id (composed from format + date + description + amount + row index, or the camt.053 entry reference / Wise transfer id / PayPal transaction id where the file carries one); a re-import of the same file typically deduplicates rather than creating doubles.
 - Rows bind to the cash account the file names when the company already has it. A file covering a period a completed SIE import booked is matched against the imported vouchers and never auto-categorized.
 - A PayPal activity download holds every currency of the PayPal account in one file, and it is the PayPal balance, never the company's bank account. Name each currency's account with `currency_accounts` (USD:1933,EUR:1932,SEK:1935): a file holding a currency it does not name is refused with 400 VALIDATION_ERROR, `details.missing_currencies` naming them, and nothing is imported. Other formats take `currency_accounts` too; their currencies without one bind as before.
-- Read `warnings` on the operation result: what the parser says about the file as a whole, such as PayPal dates that read both month first and day first (read month first, as PayPal writes English).
+- Read `warnings` on the operation result: what the parser says about the file as a whole, such as PayPal dates that read both month first and day first (read month first, since the dates alone do not settle the order: check them).
 - A file with no currency column (most Swedish bank exports) imports in the currency of the cash account its rows bind to, and in SEK when they bind to none. When such a file names a bank account, the SEK cash account of that bank account is taken first. A file that states its currency is never imported onto an account in another currency.
 - A row the parser cannot read is skipped and the rest are imported. The operation still ends succeeded, so read its result: `import_complete: false` means rows are missing, `transactions_skipped` counts them and `skipped_rows` names each with its row and reason. Correct the file and import it again: rows already in are recognised.
 - A generic CSV whose amounts read a thousand apart under the two decimal marks ("349.000"), with no other amount settling which, is refused with 400 VALIDATION_ERROR and imports nothing. Write the amounts with two decimals.
@@ -1279,10 +1280,78 @@ Example response `200`:
 
 ---
 
+### `GET /api/v1/companies/{companyId}/imports/sie`
+
+**List the company's SIE imports.**
+`scope:reports:read · risk:low · idempotent`
+
+The company's SIE imports, newest first, whichever way they came in (the app, the API, an agent or a migration from another system): the file name, the fiscal year, the state and whether the import stands in the books (in_place). Cursor-paginated.
+
+**Use when:** Showing whether a company's books have been read in from SIE and for which fiscal years, or finding an import to undo or resume.
+**Do not use for:** Following an import you just started (GET /operations/{id} carries its progress and result), bank file imports, or the vouchers themselves (GET /journal-entries).
+
+**Pitfalls:**
+- Read in_place, not status, to tell whether a fiscal year is imported: status stays completed while an import is being undone.
+- An append (base_import_id set) is an import of its own beside the import of the year, so a fiscal year can be listed more than once.
+- A company with no SIE import answers an empty list. Its books may have been entered another way.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `cursor` | query | `string` | no | Opaque cursor from the previous page's meta.next_cursor. Omit for the first page. |
+| `limit` | query | `number` | no | Page size, 1-100 (default 50). Larger values are clamped to 100. |
+
+Response `200`:
+```ts
+{
+  data: { import_id: string, filename: string | null, in_place: boolean, status: string, job_state: string | null, fiscal_period_id: string | null, fiscal_year_start: string | null, fiscal_year_end: string | null, vouchers_written: number | null, base_import_id: string | null, error_message: string | null, created_at: string, imported_at: string | null, undone_at: string | null }[],
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": [
+    {
+      "import_id": "7ce97122-264e-49ca-a795-e01dc77425e7",
+      "filename": "bokforing-2026.se",
+      "in_place": true,
+      "status": "completed",
+      "job_state": "completed",
+      "fiscal_period_id": "0b6f2f7e-6b7f-4f0e-9c55-0a7c9b8f1d21",
+      "fiscal_year_start": "2026-01-01",
+      "fiscal_year_end": "2026-12-31",
+      "vouchers_written": 412,
+      "base_import_id": null,
+      "error_message": null,
+      "created_at": "2026-12-01T08:00:00.000Z",
+      "imported_at": "2026-12-01T08:01:12.000Z",
+      "undone_at": null
+    }
+  ],
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12",
+    "next_cursor": null
+  }
+}
+```
+
+---
+
 ### `POST /api/v1/companies/{companyId}/imports/sie`
 
 **Import a SIE4 file.**
-`scope:bookkeeping:write · risk:high · idempotent · reversible`
+`scope:bookkeeping:write · risk:high · idempotent · dry-run · reversible`
 
 Accepts a SIE4 file (CP437 / Windows-1252 / UTF-8 auto-detected, up to 50 MB) as the request body, parses it, checks for duplicate imports by file-hash, and replays every #VER + #TRANS into the company's bookkeeping. Returns an `operation_id` immediately: poll `GET /api/v1/operations/{id}` for status + final result. The byte-equivalent dashboard route at /api/import/sie/execute backs the same lib helper, so a SIE imported via v1 matches what the dashboard would produce.
 
@@ -1297,6 +1366,8 @@ Accepts a SIE4 file (CP437 / Windows-1252 / UTF-8 auto-detected, up to 50 MB) as
 - To add only the file's vouchers the year does not hold yet (the last weeks booked in the old system, a card provider, payroll or POS export), send options.onExistingPeriod=append: they post as their own batch beside the year's import, numbers continuing per series, and undo alone. A voucher with the same source series and number as a posted one is skipped when identical and refuses the whole append when changed (409 SIE_IMPORT_APPEND_CONFLICT, details.conflicts). One with the same date and lines as a posted entry but no matching number is a possible duplicate, skipped unless options.includePossibleDuplicates=true. Also 409: an #IB unlike the year's (SIE_IMPORT_APPEND_OPENING_BALANCE_DIFFERS), an unbalanced or unmapped new voucher (SIE_IMPORT_APPEND_INVALID_VOUCHERS), nothing new (SIE_IMPORT_APPEND_NOTHING_NEW), a closed or locked period (SIE_IMPORT_PERIOD_LOCKED). options.seriesMap books a source series in another ({"K":"A"}). The year's import cannot be undone or replaced while an append is live (409 SIE_IMPORT_HAS_LIVE_APPEND).
 - A file with #VER and no #IB, #UB or #RES (a card provider, payroll or POS export) is never a replacement of an imported year: 409 SIE_IMPORT_VOUCHERS_ONLY_FILE. Never undo the year's import for it: append it (options.onExistingPeriod=append).
 - A file whose #ORGNR is not the company's organisation number answers 409 SIE_IMPORT_ORG_NUMBER_MISMATCH with both numbers in details. Check with the user, then resend with options.confirmOrgNumberMismatch=true to import it anyway. A file without #ORGNR is not checked.
+- Preview first with dry_run=true: send the same request and nothing is archived, queued or booked. 200 answers data.preview: mode (import or append), file (company, fiscal year and counts), fiscal_period_id (null when the import would create the year), org_number_match, validation (errors and warnings, in Swedish) and, for an append, append with counts (total, already_booked, possible_duplicates, to_add), vouchers (at most 500, each with would_add) and series. What the import would refuse is refused with the same code. A file or year that is already imported answers 409 SIE_IMPORT_PERIOD_ALREADY_IMPORTED (resending an identical import for real answers its operation_id again). The import decides again, since the books can change in between. onExistingPeriod=replace cannot be previewed (400).
+- validation.valid=false in a preview says the file has errors, such as vouchers that do not balance: export it again instead of importing it.
 - The operation can take 1-5 minutes for multi-year files. The HTTP response returns immediately with operation_id; poll /operations/{id} every ~2s for status.
 - Chunks are visible while importing. Filing and export are held until completion. Undo uses batch storno and retains accounting history.
 - options (a JSON string field) takes createFiscalPeriod, importOpeningBalances, importTransactions, updateAccountNames (each default true), voucherSeries (for vouchers the file gives no series; default B, as the dashboard), openingBalanceSeries (default: a series the file does not use), markImportedNoDocRequired (default false), onlyUsedAccounts (default false; true leaves out the BAS accounts with no balance and no voucher line in the file, while the file's own non-BAS accounts are still created and the archived file keeps everything), onExistingPeriod (block, replace or append), supersedesImportId, includePossibleDuplicates, seriesMap and confirmOrgNumberMismatch; any other key is 400.
@@ -1305,6 +1376,7 @@ Accepts a SIE4 file (CP437 / Windows-1252 / UTF-8 auto-detected, up to 50 MB) as
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
 | `companyId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
 
 Response `200`:
 ```ts
@@ -1410,7 +1482,7 @@ Example response `200`:
 Queues a batch storno of the import: each verifikat the import posted gets a reversing entry (BFL 5 kap 5 §) and the originals stay in the ledger. Asynchronous: the answer carries state "undoing" and the worker finishes in the background (state "undone"). Refused while another SIE run is active, while a reversal of an imported voucher is already in progress, while an imported voucher has a live correction, or when a date a storno must carry is locked (the fiscal year is closed or locked, or the company lock date covers it). Owner/admin only. Idempotent. Dry-runnable (the dry run counts the entries that would be reversed).
 
 **Use when:** An SIE file was imported into the wrong company or year, or with a wrong mapping, and its entries must be cancelled before a corrected import.
-**Do not use for:** Removing single vouchers (POST /journal-entries/{id}/reverse), bank file imports (POST /imports/bank/{id}/undo), or legacy imports made before durable jobs (409 SIE_IMPORT_LEGACY_REVIEW_REQUIRED: review them in the app).
+**Do not use for:** Removing single vouchers (POST /journal-entries/{id}/reverse), bank file imports (POST /imports/bank/{id}/undo), or legacy imports made before durable jobs (409 SIE_IMPORT_LEGACY_REVIEW_REQUIRED: review them in the app). Nor for starting the books over from a test import: the owner's Gör om migrering in the app (Settings > Company > Company details > Danger zone) archives the company and opens an empty copy, with no storno.
 
 **Pitfalls:**
 - Nothing is deleted: the ledger keeps both the imported entries and their reversals, and voucher numbers are never reused.
@@ -3400,7 +3472,7 @@ Walks all unbooked bank transactions in the requested date range and pairs them 
 - date_from / date_to default to the company's full bank history if omitted. Specify a window for predictable performance.
 - account_number defaults to 1930. Multi-account companies must pass the BAS code of the account they are reconciling (e.g. 1932 for a EUR account), or it silently reconciles 1930.
 - Idempotency-Key is mandatory.
-- Without confidence_threshold, a non-dry run applies EVERY match found, including fuzzy ones at confidence 0.75. Pass confidence_threshold (0.9 recommended, matching accounted_auto_match_period) for unattended runs, or dry-run first and review matches.confidence before applying. Matches below the threshold are returned but not applied (skipped_below_threshold counts them).
+- Without confidence_threshold, a non-dry run applies every match found, including fuzzy ones at confidence 0.75. An exact amount 4-5 days from the entry (auto_date_range at 0.7) is never applied by a run, with or without a threshold: it is returned and counted in skipped_below_threshold for review. Pass confidence_threshold (0.9 recommended, matching accounted_auto_match_period) for unattended runs, or dry-run first and review matches.confidence before applying. Matches below the threshold are returned but not applied (skipped_below_threshold counts them).
 - The 366-day window bound only applies when BOTH date_from and date_to are set; a single-sided or absent window scans full history.
 
 | Parameter | In | Type | Required | Notes |
@@ -4491,15 +4563,15 @@ Example response `200`:
 **Pin a document (receipt, invoice) to a bank transaction as its underlag.**
 `scope:transactions:write · risk:medium · idempotent · dry-run · reversible`
 
-Pins the document to the transaction. On an unbooked transaction the pin rides along when it is categorized; on a booked one the document becomes the verifikat's underlag at once (BFL 5 kap 6 §). The inbox item the document came from is marked matched. A document sits on one transaction at a time: one that another unbooked transaction holds (its pin, or its inbox item matched there) moves here, and that transaction lets go of it (moved_from_transaction_ids). Attaching another document replaces the pin and is logged as a rättelse; on a booked transaction whose pin is already its verifikat's underlag, the pin stays and the document is added to that verifikat as one more underlag. Idempotent. Dry-runnable.
+Pins the document to the transaction. On an unbooked transaction the pin rides along when it is categorized; on a booked one the document becomes the verifikat's underlag at once (BFL 5 kap 6 §). The inbox item the document came from is marked matched. A document sits on one transaction at a time: one that another unbooked transaction holds (its pin, or its inbox item matched there) moves here, and that transaction lets go of it (moved_from_transaction_ids). Attaching another document replaces the pin and is logged as a rättelse; on a booked transaction whose pin is already its verifikat's underlag, the pin stays and the document is added to that verifikat as one more underlag. With copy: true, a document another transaction or verifikat holds stays there and this transaction gets a byte-identical copy of its own (copy_of_document_id), which follows it when it is booked: one statement as underlag for several fee lines. Idempotent. Dry-runnable.
 
 **Use when:** A receipt or invoice in the archive belongs to a bank transaction (same date, amount, counterparty).
 **Do not use for:** Linking a document to a verifikat with no bank transaction (POST /documents/{id}/link) or uploading a file (POST /documents).
 
 **Pitfalls:**
 - A document that asks for more than the transaction paid AND names another seller, or that names its seller and whose money goes the other way (a purchase on money in, a refund or credit note on money out), returns 409 DOC_ROW_MISMATCH with both sides in details; send mismatch_reason when it belongs anyway (an invoice paid in parts, a statement covering several payments).
-- A document already underlag of ANOTHER verifikat, or held by another transaction that is booked (details.held_by_transaction_id), returns 409 DOC_ATTACH_OTHER_VERIFIKAT: it is never taken off a booked transaction. Details name that verifikat (journal_entry_id) and the one the transaction is booked on (transaction_journal_entry_id, null while unbooked). When one document backs both, link a copy to the transaction's verifikat: POST /documents/{id}/link with copy: true.
-- A dry run lists the transactions the document would leave in moves_from_transaction_ids. One invoice paid in several parts does not stay on two unbooked transactions: book them, then link a copy to the second verifikat.
+- A document already underlag of ANOTHER verifikat, or held by another transaction that is booked (details.held_by_transaction_id), returns 409 DOC_ATTACH_OTHER_VERIFIKAT: it is never taken off a booked transaction. Details name that verifikat (journal_entry_id) and the one the transaction is booked on (transaction_journal_entry_id, null while unbooked). When one document backs both, send copy: true.
+- A dry run lists the transactions the document would leave in moves_from_transaction_ids. One document behind several payments (a statement covering several fees, an invoice paid in parts) does not stay on two transactions: send copy: true, and each gets a byte-identical copy of its own (transactions already booked on one verifikat share the copy on it). A document nothing else holds, or already on the verifikat that books this transaction, is attached itself (copy_of_document_id null), so copy is safe on every call. Never re-upload or alter the file to get a second one. A copy is pinned like any document: one moved by hand to another unbooked transaction comes back when the same call is sent again while another transaction or verifikat still holds the source, named in moved_from_transaction_ids in the answer, not in the dry run; when nothing else holds the source, the source itself is pinned here and the copy stays where it is. The copy reads as its source did when it was attached (a correction on the source's inbox item before the source's own extracted_data, which can lag behind it), refreshed by a repeat call while the transaction is unbooked; a copy on a verifikat keeps the reading it has.
 - A pinned document linked to a verifikat other than the transaction's own booking is never replaced: 409 DOC_ATTACH_REPLACES_POSTED. On the transaction's own verifikat the new document is added beside it (preview adds_to_verifikat; answer previous_document_id null).
 - On a booked transaction in a locked period the pin is saved but the verifikat link is refused: 409 DOC_ATTACH_PERIOD_LOCKED. Adding beside a pin in a locked period writes nothing: PERIOD_LOCKED, as does a document that would have moved from another transaction (it stays where it is). A dry run, and so staging, answers PERIOD_LOCKED in all three cases.
 - Check date, amount and counterparty on both sides first: once the transaction is booked the link is immutable.
@@ -4513,7 +4585,7 @@ Pins the document to the transaction. On an unbooked transaction the pin rides a
 
 Request body:
 ```ts
-{ document_id: string, mismatch_reason?: string }
+{ document_id: string, mismatch_reason?: string, copy?: boolean }
 ```
 
 Example request:
@@ -4531,7 +4603,8 @@ Response `200`:
     document_id: string,
     previous_document_id: string | null,
     journal_entry_id: string | null,
-    moved_from_transaction_ids: string[]
+    moved_from_transaction_ids: string[],
+    copy_of_document_id: string | null
   },
   meta: {
     request_id: string,
@@ -4553,7 +4626,8 @@ Example response `200`:
     "document_id": "4f1c…",
     "previous_document_id": null,
     "journal_entry_id": null,
-    "moved_from_transaction_ids": []
+    "moved_from_transaction_ids": [],
+    "copy_of_document_id": null
   },
   "meta": {
     "request_id": "req_…",
@@ -5214,6 +5288,7 @@ Confirms a supplier invoice payment match. Creates the payment journal entry (ac
 - A posted verifikat that already books this payment (same SEK amount on the transaction's settlement account within 7 days, linked to no other transaction, e.g. a payment booked by hand) is refused with 409 MATCH_SI_POSSIBLE_DUPLICATE and nothing is written; details.candidate names it. Link the supplier invoice to that verifikat instead (POST /supplier-invoices/{id}/link-to-voucher), or, when the transaction is a separate payment, resend with force: true and expected_journal_entry_id set to details.candidate.journal_entry_id (a fresh Idempotency-Key). A stale id returns 409 MATCH_SI_FORCE_CANDIDATE_MISMATCH.
 - Transaction must be negative (amount < 0). Positive returns MATCH_SI_NOT_EXPENSE.
 - Supplier invoice must NOT be paid/credited already. paid/credited returns MATCH_SI_ALREADY_PAID; registered/approved/partially_paid/overdue are matchable.
+- An invoice moved to another supplier (POST /supplier-invoices/{id}/change-supplier) between this request's read and its write returns 409 SI_SUPPLIER_CHANGED with details.supplier_id and records no payment: its verifikat named the old supplier and is cancelled, its number documented as a gap. Read the invoice again and retry.
 - A payment the bank holds for the invoice (Betala via banken) is not refused: this row may be that payment. The answer's meta.warnings says so, each warning naming the order (payment_order_id) and the invoice (supplier_invoice_id): SI_SIGNED_BANK_PAYMENT when a payment that is signed or being signed still goes out on its date, so unless this row is that payment the supplier is paid twice (cancel the order with POST /payment-orders/{id}/cancel, or match another row); SI_UNSIGNED_BANK_PAYMENT when it waits unsigned: it never executes, and the status sync asks the bank to cancel it once the invoice no longer needs paying; SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. This endpoint has no dry run. For a SEK row that pays no more than the invoice owes, the dry run of POST /transactions/{id}/match-batch with that one supplier_invoice allocation answers the same warnings; that endpoint refuses a row in another currency (BATCH_FOREIGN_CURRENCY), and a row that pays more needs its fees row.
 - Idempotency-Key is mandatory.
 
@@ -5499,19 +5574,20 @@ Example response `200`:
 
 ### `POST /api/v1/companies/{companyId}/transactions/bulk-book`
 
-**Book several SEK bank transactions as one samlingsverifikat, or link them to one posted verifikat.**
+**Book several SEK bank transactions as one samlingsverifikat, or link them (in SEK or one other currency) to one posted verifikat.**
 `scope:transactions:write · risk:high · idempotent · dry-run`
 
-Puts up to 200 transactions on ONE verifikat (samlingsverifikation, BFL 5 kap 6 §), in exactly one of three ways: existing_journal_entry_id links them to an already-posted voucher whose bank net equals their sum (nothing new is posted; the rows may be of several dates, e.g. a month of Stripe fee rows settled by the verifikat of Stripe's monthly fee invoice); template_id + mode + entry_description expands a booking template per row (one_line_per_tx) or on the sum (sum_per_account); manual_lines + entry_description posts caller-built balanced lines. A new verifikat needs rows of one date. SEK only. The dry run answers the lines and the signed sum (tx_sum). Idempotent. Dry-runnable.
+Puts up to 200 transactions on ONE verifikat (samlingsverifikation, BFL 5 kap 6 §), in exactly one of three ways: existing_journal_entry_id links them to an already-posted voucher whose bank net equals their sum (nothing new is posted; the rows may be of several dates, e.g. a month of Stripe fee rows settled by the verifikat of Stripe's monthly fee invoice); template_id + mode + entry_description expands a booking template per row (one_line_per_tx) or on the sum (sum_per_account); manual_lines + entry_description posts caller-built balanced lines. A new verifikat needs rows of one date and SEK. A link may carry rows of one other currency (a Stripe balance in USD): they are measured against the verifikat's lines on their account in that currency (amount_in_currency), so every such line must state it. The dry run answers the lines and the signed sum (tx_sum, in the rows' currency). Idempotent. Dry-runnable.
 
 **Use when:** Many small same-day rows of one kind (Swish sales, card fees, a daily settlement) should be one verifikat, or one posted verifikat settles rows of several days (a samlingsfaktura of at most a month, such as Stripe's monthly fee invoice).
-**Do not use for:** A new verifikat over rows of several dates (a monthly samlingsverifikat is not legal: one per date), foreign-currency rows (book them one by one), or one row against invoices (POST /transactions/{id}/match-batch).
+**Do not use for:** A new verifikat over rows of several dates (a monthly samlingsverifikat is not legal: one per date), a new verifikat over foreign-currency rows (book them one by one), or one row against invoices (POST /transactions/{id}/match-batch).
 
 **Pitfalls:**
-- All rows must share one direction and currency SEK, and one date unless they are linked to an existing verifikat: BULK_BOOK_DATE_MISMATCH / BULK_BOOK_DIRECTION_MISMATCH / BULK_BOOK_MIXED_CURRENCY / BULK_BOOK_FOREIGN_CURRENCY otherwise.
+- All rows must share one direction and one currency, and one date unless they are linked to an existing verifikat: BULK_BOOK_DATE_MISMATCH / BULK_BOOK_DIRECTION_MISMATCH / BULK_BOOK_MIXED_CURRENCY otherwise. A new verifikat takes SEK rows only (BULK_BOOK_FOREIGN_CURRENCY).
+- Rows in another currency link only to a verifikat whose lines on their account state the amount in that currency, and the amounts must equal the rows' sum in it: BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT / BULK_BOOK_AMOUNT_MISMATCH otherwise.
 - A row that looks already booked returns 409 TRANSACTION_BOOK_POSSIBLE_DUPLICATE naming it; resend with force=true only after reviewing the candidate (each dismissal is logged in behandlingshistorik).
 - manual_lines accounts must be active in the company's chart (BULK_BOOK_INVALID_ACCOUNT) and balance; amounts are kronor, account numbers strings.
-- The lines on 1900-1999 must net to the rows' sum (BULK_BOOK_AMOUNT_MISMATCH), so a transfer between two own cash accounts is refused: categorize the row with account_override set to the other cash account, then link the other row with POST /transactions/{id}/link-journal-entry.
+- For SEK rows the lines on 1900-1999 must net to the rows' sum (BULK_BOOK_AMOUNT_MISMATCH), so a transfer between two own cash accounts is refused: categorize the row with account_override set to the other cash account, then link the other row with POST /transactions/{id}/link-journal-entry. Rows in another currency are measured on their own settlement account only, in that currency.
 - default_dimensions tag the business lines only: the bank side and the moms lines stay untagged. A line's own dimensions are kept as given.
 - A posted samlingsverifikat is permanent: undo with storno (POST /journal-entries/{id}/reverse).
 
@@ -5704,13 +5780,13 @@ Example response `200`:
 **The order and refund rows synced from the company's webshops, newest first.**
 `scope:transactions:read · risk:low · idempotent`
 
-Lists the rows the Shopify, WooCommerce and Zettle syncs store: one per paid order and one per refund (a negative row under its order), with amounts, the VAT split per rate, the country, the payment method and where each row stands (booking_status: to_book, booked, marked_booked, voided, invoiced, hidden, in_transactions, cancelled, unpaid). Filter by booked or unbooked, platform, row type, order date and country. Paginated with limit and offset; total is the full count. Read-only.
+Lists the rows the Shopify, WooCommerce and Zettle syncs store, and the ones sent with PUT /webshop-orders (platform api): one per paid order and one per refund (a negative row under its order), with amounts, the VAT split per rate, the country, the payment method and where each row stands (booking_status: to_book, booked, marked_booked, voided, invoiced, hidden, in_transactions, cancelled, unpaid). Filter by booked or unbooked, platform, row type, order date and country. Paginated with limit and offset; total is the full count. Read-only.
 
 **Use when:** To find the orders to book, or to see which orders a period holds per country.
 **Do not use for:** One order with its line items and suggested booking (GET /webshop-orders/{orderId}).
 
 **Pitfalls:**
-- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again.
+- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again. A row sent over the API (platform api) holds the taxed_country its sender stated.
 - booked=unbooked also returns unpaid, invoiced and cancelled rows. A to_book row can be booked. A cancelled row (the store cancelled the order, platform_status cancelled) with refunded_total 0 is left out of the day booking and books only one at a time, when the customer paid and kept no refund; otherwise a person voids it on the Orders page.
 - voided: marked makulerad on the Orders page after the store cancelled the order. Nothing is booked, and booked=booked leaves it out.
 - hidden: a person hid the open row on the Orders page (Dölj, for a test order or one that is never booked). Nothing is booked or marked; booked=unbooked and the day booking leave it out, and booking it is refused (WEBSHOP_ORDER_HIDDEN) until a person shows it again there.
@@ -5720,7 +5796,7 @@ Lists the rows the Shopify, WooCommerce and Zettle syncs store: one per paid ord
 |---|---|---|---|---|
 | `companyId` | path | `string` | yes |  |
 | `booked` | query | `"booked" \| "unbooked"` | no | booked: booked here or marked as booked outside; unbooked: neither booked nor marked, and not hidden. A voided or hidden row is in neither. |
-| `platform` | query | `"woocommerce" \| "shopify" \| "zettle" \| "kustom"` | no |  |
+| `platform` | query | `"woocommerce" \| "shopify" \| "zettle" \| "kustom" \| "api"` | no | api: the rows sent with PUT /webshop-orders. |
 | `row_type` | query | `"order" \| "refund"` | no |  |
 | `from` | query | `string` | no | First order date, inclusive. |
 | `to` | query | `string` | no | Last order date, inclusive. |
@@ -5732,7 +5808,7 @@ Response `200`:
 ```ts
 {
   data: {
-    orders: { webshop_order_id: string, platform: "woocommerce" | "shopify" | "zettle" | "kustom", store_scope: string, store_label: string | null, row_type: "order" | "refund", parent_webshop_order_id: string | null, order_number: string, platform_status: string, is_paid: boolean, order_date: string, paid_date: string | null, currency: string, total: number, total_tax: number, total_sek: number | null, exchange_rate: number | null, vat_breakdown: { rate: number, net: number, tax: number }[], customer_country: string | null, customer_name: string | null, customer_company: string | null, payment_method: string | null, payment_method_title: string | null, refunded_total: number, booking_status: "booked" | "marked_booked" | "voided" | "invoiced" | "hidden" | "in_transactions" | "cancelled" | "unpaid" | "to_book", journal_entry_id: string | null, invoice_id: string | null, manually_booked_journal_entry_id: string | null, remote_changed_after_freeze: boolean }[],
+    orders: { webshop_order_id: string, platform: "woocommerce" | "shopify" | "zettle" | "kustom" | "api", store_scope: string, store_label: string | null, row_type: "order" | "refund", parent_webshop_order_id: string | null, order_number: string, platform_status: string, is_paid: boolean, order_date: string, paid_date: string | null, currency: string, total: number, total_tax: number, total_sek: number | null, exchange_rate: number | null, vat_breakdown: { rate: number, net: number, tax: number }[], customer_country: string | null, customer_name: string | null, customer_company: string | null, payment_method: string | null, payment_method_title: string | null, refunded_total: number, booking_status: "booked" | "marked_booked" | "voided" | "invoiced" | "hidden" | "in_transactions" | "cancelled" | "unpaid" | "to_book", journal_entry_id: string | null, invoice_id: string | null, manually_booked_journal_entry_id: string | null, remote_changed_after_freeze: boolean }[],
     total: number
   },
   meta: {
@@ -5800,6 +5876,161 @@ Example response `200`:
 
 ---
 
+### `PUT /api/v1/companies/{companyId}/webshop-orders`
+
+**Send a store's orders and refunds, to be listed and booked like a connected store's.**
+`scope:transactions:write · risk:low · idempotent · dry-run`
+
+Stores up to 500 orders and refunds of one store (store_key) as rows of the Orders page, platform api: the rows GET /webshop-orders lists and POST /webshop-orders/{orderId}/book and /book-day book, with the store's payment-method mapping, its accounts per country and the OSS underlag, exactly as for a Shopify or WooCommerce store. Nothing is booked here. A row is keyed by store_key and your order_id or refund_id, so sending it again updates the same row and an identical request changes nothing; no Idempotency-Key is needed. Each row answers with its outcome: inserted, updated, unchanged, frozen (the row is booked, invoiced or marked by hand: its figures stay, and remote_changed_after_freeze says whether yours differ) or held_elsewhere (the order is new here and a WooCommerce or Shopify row of the company already has it, by order number with or without a leading #, currency and total: not written, so the sale is not counted twice; an order that is already stored here is never held). The checks are all or nothing: one row that fails refuses the request with 400 WEBSHOP_ORDERS_IMPORT_INVALID and details.rows (kind, index, source_id, code, field), and nothing is written. Amounts are in the order's currency with at most two decimals; a currency other than SEK gets Riksbanken's rate for the paid day (else the order day), never a rate you state. Dry-runnable: the dry run answers the same rows and writes nothing.
+
+**Use when:** The orders live in your own system, or on a platform without a connection here: send them, then book them with POST /webshop-orders/book-day or per order.
+**Do not use for:** Booking (POST /webshop-orders/{orderId}/book, POST /webshop-orders/book-day), the payment provider's payouts and fees (book those from the bank row), or a store connected with Shopify or WooCommerce, whose orders already arrive.
+
+**Pitfalls:**
+- Dates are Swedish calendar days: send YYYY-MM-DD, or a timestamp with its UTC offset (2026-12-31T23:30:00Z is 1 January in Sweden). A timestamp without an offset is refused (date_without_offset): the wrong day can move a sale to another VAT period or year.
+- taxed_country is required on every order: where the goods are sent, or where the buyer lives when nothing ships. An order taxed outside Sweden books on the store's accounts for that country once a person has chosen them in Accounted (Import and migration > Orders over the API); until then it is suggested on the Swedish accounts (warning foreign_country_without_rules). An order sent with taxed_country null is suggested on the Swedish accounts too (warning taxed_country_unknown).
+- A payment method the store has no account for answers the warning payment_method_unmapped: a person chooses the account per payment method in Accounted (Import and migration > Orders over the API) before the orders are booked.
+- VAT comes as vat_breakdown (rate, net, tax per rate) or as lines that each carry vat_rate; never both, and a rate is never inferred. Each tax must be its rate of its net within rounding (tax_rate_mismatch: one öre, half an öre more per unit of a line with a whole quantity, or 0.2 % of the net), VAT at rate 0 is refused (tax_without_rate), and total must be the sum of net and tax within 1.00 for an order in SEK and within 0.05 in any other currency (sum_mismatch). Shipping, fees and discounts are lines or buckets of their own; a discount is negative.
+- A refund is a row of its own, under its order: total and VAT as positive amounts, dated the day the money went back. Its order must be in the same request or sent before (refund_parent_unknown). An order that answered held_elsewhere is not stored: send its refunds with order_number and currency, and each answers held_elsewhere as well (the connected store delivers it); without them the request is refused. A refund that states a currency other than its order's is refused (currency_mismatch).
+- A store uses one way in. Once a WooCommerce or Shopify integration is connected for a store, stop sending that store here: an order sent here first and imported by the integration afterwards is stored twice.
+- An order with total 0 is refused (total_not_positive): it is no money event, so leave it out.
+- A frozen row is never refused and never changed: it keeps the figures it was booked with. When yours differ, the row is flagged (remote_changed_after_freeze) on the Orders page and a person corrects the booking there.
+- status cancelled with refunded_total 0 reads as cancelled with no money moved: it is left out of the day booking and can be voided on the Orders page. Send refunded_total when money was paid back.
+- A non-SEK row stored before Riksbanken has a rate for its day cannot be booked (row warning fx_unresolved); send it again later.
+- The write is not one transaction: 500 WEBSHOP_ORDERS_IMPORT_FAILED may leave some rows stored. Send the same request again; stored rows answer unchanged.
+- order_id and refund_id are yours to choose and permanent: a changed id is a new row. store_key takes lower-case letters, digits, dot and hyphen, never an underscore. Unknown fields and control characters in any text are refused.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+
+Request body:
+```ts
+{
+  store_key: string,
+  store_label?: string,
+  source?: string,
+  orders?: { order_id: string, order_number: string, order_date: string, paid: boolean, paid_date?: string | null, currency: string, total: number, taxed_country: string | null, payment_method: string, vat_breakdown?: { rate: number, net: number, tax: number }[], lines?: { name: string, quantity?: number, net: number, tax: number, vat_rate: number }[], status?: "cancelled", ships_nothing?: boolean, payment_method_title?: string, gateway_reference?: string, customer?: { name?: string | null, company?: string | null, email?: string | null, org_number?: string | null, vat_number?: string | null, address?: { line1?: string | null, line2?: string | null, postal_code?: string | null, city?: string | null, country?: string | null } }, refunded_total?: number }[],
+  refunds?: { refund_id: string, order_id: string, order_number?: string, currency?: string, refund_date: string, total: number, vat_breakdown?: { rate: number, net: number, tax: number }[], lines?: { name: string, quantity?: number, net: number, tax: number, vat_rate: number }[] }[]
+}
+```
+
+Example request:
+```json
+{
+  "store_key": "exempelbutiken",
+  "store_label": "Exempelbutiken",
+  "source": "egen-butik",
+  "orders": [
+    {
+      "order_id": "ord-1042",
+      "order_number": "#1042",
+      "order_date": "2026-12-01T09:12:00+01:00",
+      "paid": true,
+      "paid_date": "2026-12-01",
+      "currency": "SEK",
+      "total": 1299,
+      "taxed_country": "SE",
+      "payment_method": "card",
+      "payment_method_title": "Kortbetalning",
+      "lines": [
+        {
+          "name": "Skidglasögon",
+          "quantity": 1,
+          "net": 1000,
+          "tax": 250,
+          "vat_rate": 25
+        },
+        {
+          "name": "Frakt",
+          "net": 39.2,
+          "tax": 9.8,
+          "vat_rate": 25
+        }
+      ]
+    }
+  ],
+  "refunds": [
+    {
+      "refund_id": "ref-7",
+      "order_id": "ord-1042",
+      "refund_date": "2026-12-03",
+      "total": 1250,
+      "vat_breakdown": [
+        {
+          "rate": 25,
+          "net": 1000,
+          "tax": 250
+        }
+      ]
+    }
+  ]
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    store_key: string,
+    inserted: number,
+    updated: number,
+    unchanged: number,
+    frozen: number,
+    held_elsewhere: number,
+    rows: { kind: "order" | "refund", index: number, source_id: string, external_id: string, outcome: "inserted" | "updated" | "unchanged" | "frozen" | "held_elsewhere", webshop_order_id: string | null, remote_changed_after_freeze?: boolean, warnings?: ("taxed_country_unknown" | "foreign_country_without_rules" | "payment_method_unmapped" | "fx_unresolved")[] }[]
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "store_key": "exempelbutiken",
+    "inserted": 2,
+    "updated": 0,
+    "unchanged": 0,
+    "frozen": 0,
+    "held_elsewhere": 0,
+    "rows": [
+      {
+        "kind": "order",
+        "index": 0,
+        "source_id": "ord-1042",
+        "external_id": "api_exempelbutiken_order_ord-1042",
+        "outcome": "inserted",
+        "webshop_order_id": "3f2a…"
+      },
+      {
+        "kind": "refund",
+        "index": 0,
+        "source_id": "ref-7",
+        "external_id": "api_exempelbutiken_refund_ref-7",
+        "outcome": "inserted",
+        "webshop_order_id": "7c1d…"
+      }
+    ]
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
 ### `GET /api/v1/companies/{companyId}/webshop-orders/{orderId}`
 
 **One webshop order row with its line items and the booking the Orders page would prefill.**
@@ -5811,7 +6042,7 @@ Everything GET /webshop-orders returns for the row plus its line items and sugge
 **Do not use for:** Listing orders (GET /webshop-orders) or booking (POST /webshop-orders/{orderId}/book).
 
 **Pitfalls:**
-- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again.
+- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again. A row sent over the API (platform api) holds the taxed_country its sender stated.
 - For a Shopify or WooCommerce order shipped outside Sweden the suggested lines use the store's accounts for that country and VAT rate when the store has set them (Settings > Connections, the store's panel), e.g. 3106/2670 for OSS; an order shipped to Sweden uses the store's own sales account for Sweden when it has set one. Otherwise they use Swedish accounts (3001-3004, 2611-2631): for an OSS, export or VOEC sale choose the accounts yourself. The account choice is the caller's.
 - suggestion.lines is null while a non-SEK order has no exchange rate; booking resolves the rate once more and refuses with WEBSHOP_ORDER_FX_UNRESOLVED if it still cannot.
 
@@ -5825,7 +6056,7 @@ Response `200`:
 {
   data: {
     webshop_order_id: string,
-    platform: "woocommerce" | "shopify" | "zettle" | "kustom",
+    platform: "woocommerce" | "shopify" | "zettle" | "kustom" | "api",
     store_scope: string,
     store_label: string | null,
     row_type: "order" | "refund",
@@ -5972,7 +6203,7 @@ Posts one verifikat for the order row through the bookkeeping engine (source_typ
 **Pitfalls:**
 - Send the complete line set; sum debit = sum credit > 0. Start from suggestion.lines of GET /webshop-orders/{orderId} and change the accounts.
 - The account choice is yours: Accounted only checks balance, period, lock and that the accounts exist. Shopify's amounts and VAT are the source; the lines should add up to them.
-- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again.
+- customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again. A row sent over the API (platform api) holds the taxed_country its sender stated.
 - A posted verifikat is permanent: undo it with storno (POST /journal-entries/{id}/reverse), never by editing.
 - An order with booking_status cancelled books only when money moved and stayed: the store cancelled it, so ask the person before booking it as a sale. A voided one is refused (WEBSHOP_ORDER_VOIDED), and so is a refund of a voided order (WEBSHOP_ORDER_REFUND_PARENT_VOIDED).
 - transaction_id links the bank row that paid the order (a Swish payment on the bank account, a Stripe charge on 1686) to the verifikat in the same approval. Refused before anything is posted unless the row is unbooked and unlinked, its amount is the order total in its currency (negative for a refund) and the lines book exactly that amount on the row's account. A link refused after posting leaves the booking standing: transaction_link.linked is false with the refusal; link the row with POST /transactions/{id}/link-journal-entry.
@@ -6064,6 +6295,96 @@ Example response `200`:
 
 ---
 
+### `POST /api/v1/companies/{companyId}/webshop-orders/{orderId}/create-invoice`
+
+**Create a draft customer invoice from one webshop order, linked to the order.**
+`scope:invoices:write · risk:low · idempotent · dry-run · reversible`
+
+Creates an unnumbered draft kundfaktura from the order's lines, VAT rates and currency, exactly as Skapa faktura on the Orders page, and links it to the order: the order's booking_status becomes invoiced, so the order is never booked from the order itself (Bokför, POST /webshop-orders/book-day) and the sale is booked once, by the invoice. The customer is customer_id when given, else the company's customer with the order's email, else a new customer from the order's buyer (or from `customer`, for a store that sends no names), which needs customers:write as well. With paid_at_issue the draft is for a kontantfaktura: the order must be paid, and the invoice is dated the day it was paid. Nothing is booked or sent here. Dry-runnable: the dry run answers the draft it would create and writes nothing.
+
+**Use when:** A webshop order should be invoiced rather than booked as a sale, e.g. a business customer who wants an invoice for an order paid by card. For a kontantfaktura: this with paid_at_issue=true, then POST /invoices/{id}/mark-sent with paid_at_issue, then POST /invoices/{id}/send-payment-confirmation to email it.
+**Do not use for:** Booking the order as a sale (POST /webshop-orders/{orderId}/book or book-day), refunds (credit the invoice instead), or an order that is already booked, invoiced, marked as booked or hidden.
+
+**Pitfalls:**
+- Refused when the order is already invoiced (409 WEBSHOP_ORDER_ALREADY_INVOICED with details.invoice_id), booked, marked as booked, voided, hidden, a refund, or still in the transactions feed.
+- A sync from the store that changes the order while the draft is made leaves nothing behind: 409 CONFLICT (details.cause order_changed_by_sync); call again.
+- paid_at_issue=true on an unpaid order is refused (WEBSHOP_ORDER_NOT_PAID).
+- The draft has no number until it is sent or marked sent; review its lines and VAT before that. Deleting the draft releases the order.
+- Issuing it paid with POST /invoices/{id}/mark-sent needs paid_at_issue.account_number: the account the customer paid to, usually the one the store books the order's payment method to (1686 for a card payment provider, 19xx for a bank account).
+- A new customer gets the order's billing address when the store sent one; a scraped organisation number is never written to the customer card.
+- Creating that customer is a customer write: a key without customers:write gets 403 INSUFFICIENT_SCOPE (details.required_scope customers:write), dry run too, unless customer_id is given or a customer already has the order's email.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `orderId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+
+Request body:
+```ts
+{
+  customer_id?: string,
+  customer?: { name?: string | null, company?: string | null, email?: string | null },
+  paid_at_issue?: boolean
+}
+```
+
+Example request:
+```json
+{
+  "paid_at_issue": true
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    webshop_order_id: string,
+    invoice_id: string,
+    invoice_status: "draft",
+    customer_id: string,
+    customer_created: boolean,
+    invoice_date: string,
+    due_date: string,
+    currency: string,
+    total: number
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "webshop_order_id": "3f2a…",
+    "invoice_id": "0e9c…",
+    "invoice_status": "draft",
+    "customer_id": "7c1d…",
+    "customer_created": false,
+    "invoice_date": "2026-10-14",
+    "due_date": "2026-11-13",
+    "currency": "SEK",
+    "total": 1250
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
 ### `POST /api/v1/companies/{companyId}/webshop-orders/book-day`
 
 **Book a store's orders and refunds of one day and one payment method as one verifikat, with a day summary as underlag.**
@@ -6090,7 +6411,7 @@ Posts one verifikat (source_type webshop_order, dated the day) for every unbooke
 Request body:
 ```ts
 {
-  platform: "woocommerce" | "shopify" | "zettle" | "kustom",
+  platform: "woocommerce" | "shopify" | "zettle" | "kustom" | "api",
   store_scope: string,
   date: string,
   payment_method: string,
@@ -6172,7 +6493,7 @@ Example response `200`:
 **Underlag for the OSS declaration (unionsordningen): a quarter's sales to consumers in other EU countries, per country and VAT rate, in euro.**
 `scope:reports:read · risk:low · idempotent`
 
-Adds up what is booked on the OSS accounts (VAT code oss, the OSS output VAT account, accounts a store's country rule names for OSS, and 26xx accounts that name an OSS country) in a calendar quarter: per country and VAT rate the sales without VAT and the VAT, in euro at the ECB rate for the last day of the quarter (the next publication day when the ECB published none) and in kronor as booked. A verifikat that books a webshop order takes country and rate from the order. One that books no order takes them from its accounts, when the sales account names a country and a rate (accounts.oss-countries): the VAT follows the sales it is booked with. Refunds of an earlier quarter's orders, and stornos and rättelser of an earlier quarter's verifikat, are corrections of that quarter (country, quarter, VAT). unaccounted lists the verifikat with neither an order nor a country on their accounts: they count in ledger_vat_sek but in no row or total. accounts lists the OSS accounts that name a country, those a verifikat waits for (blocks_vouchers) and what their names suggest. warnings names what is missing or needs a look. Read-only; nothing is filed.
+Adds up what is booked on the OSS accounts (VAT code oss, the OSS output VAT account, accounts a store's country rule names for OSS, and 26xx accounts that name an OSS country) in a calendar quarter: per country, goods or services, and VAT rate the sales without VAT and the VAT, in euro at the ECB rate for the last day of the quarter (the next publication day when the ECB published none) and in kronor as booked. A verifikat that books a webshop order takes country and rate from the order, and goods or services from what the order's store states (supply: services when it says that nothing on the order ships, goods when it says that every line does, null when it does not say or the order holds both). One that books no order takes country and rate from its accounts, when the sales account names both (accounts.oss-countries), with supply null: the VAT follows the sales it is booked with. Refunds of an earlier quarter's orders, and stornos and rättelser of an earlier quarter's verifikat, are corrections of that quarter (country, quarter, VAT). unaccounted lists the verifikat with neither an order nor a country on their accounts: they count in ledger_vat_sek but in no row or total. accounts lists the OSS accounts that name a country, those a verifikat waits for (blocks_vouchers) and what their names suggest. warnings names what is missing or needs a look. Read-only; nothing is filed.
 
 **Use when:** Before filing the quarterly OSS declaration in Skatteverket's e-tjänst, or to check what the OSS accounts hold per country.
 **Do not use for:** The Swedish momsdeklaration (OSS sales are outside it), EU sales taxed in Sweden below the distance-selling threshold, or invoices (they carry Swedish VAT only).
@@ -6183,8 +6504,10 @@ Adds up what is booked on the OSS accounts (VAT code oss, the OSS output VAT acc
 - The VAT is declared with two decimals, never rounded. A nil_return quarter still needs a declaration.
 - nil_return is true only when nothing is left outside the underlag: no unaccounted verifikat, no warning about a missing order, no VAT on the OSS accounts. Empty rows with nil_return false is NOT a nil return: a sale booked as a manual voucher on an account that names no country has nothing to take its country from (warnings vouchers_without_order), so the account is given its country or the sale is declared by hand from the sales records.
 - A correction uses the ECB rate of the quarter it corrects, so a full refund takes back exactly what was declared.
-- refund_vouchers are refunds booked as verifikat of their own, placed by their accounts: they are taken off the quarter they are booked in (warnings refund_vouchers_netted). One that belongs to an earlier quarter is declared as a correction of that quarter instead.
+- refund_vouchers are refunds booked as verifikat of their own, placed by their accounts: they are taken off the quarter they are booked in, on the row with supply null for their country and rate (warnings refund_vouchers_netted). When the sale is on the goods or services row, take the refund off there instead. One that belongs to an earlier quarter is declared as a correction of that quarter instead.
 - rate_mismatch on a row (warnings vat_rate_mismatch): the VAT its verifikat book is not the row's rate of their sales. A wrong rate on the account, a wrong VAT amount, or VAT booked on an account that names no OSS country.
+- The declaration lists goods and services separately (ML 22 kap. 37 §). supply is what the order's store states: a Shopify order says goods when every line of it ships and services when none does, an order sent over the API says services when ships_nothing is true and never says goods. So a service set up as a physical product in Shopify says goods: check the store's products before filing.
+- supply null on a row (warnings supply_not_stated): its orders or verifikat do not say which. A WooCommerce order, an order sent over the API without ships_nothing true, an order that holds both, a Shopify order fetched before its answer was stored and a verifikat placed by its accounts say neither. Split the row from the sales records, never by assumption, and take a negative one off the goods or services row it is for, at the same VAT rate. The warning names the orders in order_numbers when they are at most 100; a verifikat placed by its accounts has no order number there.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -6197,7 +6520,7 @@ Response `200`:
 {
   data: {
     period: { year: number, quarter: number, label: string, start: string, end: string, deadline: string },
-    rows: { country: string, vat_rate: number, net_eur: number | null, vat_eur: number | null, net_sek: number, vat_sek: number, order_count: number, voucher_count: number, rate_mismatch: boolean }[],
+    rows: { country: string, supply: "goods" | "services" | null, vat_rate: number, net_eur: number | null, vat_eur: number | null, net_sek: number, vat_sek: number, order_count: number, voucher_count: number, rate_mismatch: boolean }[],
     corrections: { country: string, period: { year: number, quarter: number, label: string }, vat_eur: number | null, vat_sek: number, refund_count: number, voucher_count: number }[],
     totals: { net_eur: number | null, vat_eur: number | null, corrections_vat_eur: number | null, net_sek: number, vat_sek: number, corrections_vat_sek: number },
     rates: { currency: string, for_date: string, rate: number | null, rate_date: string | null, unavailable: boolean }[],
@@ -6235,8 +6558,9 @@ Example response `200`:
     "rows": [
       {
         "country": "DE",
+        "supply": "goods",
         "vat_rate": 19,
-        "net_eur": 88.26,
+        "net_eur": 88.25,
         "vat_eur": 16.77,
         "net_sek": 1000,
         "vat_sek": 190,
@@ -6247,7 +6571,7 @@ Example response `200`:
     ],
     "corrections": [],
     "totals": {
-      "net_eur": 88.26,
+      "net_eur": 88.25,
       "vat_eur": 16.77,
       "corrections_vat_eur": 0,
       "net_sek": 1000,

@@ -71,6 +71,7 @@ import { fetchWithTimeout } from '@/lib/http/fetch-with-timeout'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
 import { useAssistantAvailable, useAssistantChatEnabled, useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { RemovedItemsLink } from '@/components/inkorg/RemovedItems'
+import { UnsavedArrivalsLine } from '@/components/inkorg/UnsavedArrivalsLine'
 import { useUndoRemoval } from '@/components/inkorg/use-undo-removal'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import { useBranding } from '@/lib/branding/brand-context'
@@ -86,6 +87,8 @@ import {
 } from '@/lib/documents/inbox-kind'
 import { newEditorHref } from '@/lib/invoices/editor/new-editor-params'
 import BookDirectlyDialog from '@/components/extensions/general/BookDirectlyDialog'
+import { planVatCode } from '@/components/inkorg/plan-vat-code'
+import { useBookingPlan } from '@/components/inkorg/use-booking-plan'
 import RegisterExpenseDialog, { type ExpensePayer } from '@/components/extensions/general/RegisterExpenseDialog'
 import { PayerChoiceSelect, type PayerChoice } from '@/components/expenses/PayerChoiceSelect'
 import NewSupplierInvoiceDialog from '@/components/supplier-invoices/NewSupplierInvoiceDialog'
@@ -274,8 +277,10 @@ interface InboxAddress {
 // at read time, and the filed item ids are what the panel links to.
 interface InboundMailAttachment {
   id: string
-  outcome: 'filed' | 'duplicate' | 'rejected' | 'failed' | 'ignored'
+  outcome: 'filed' | 'proposed' | 'duplicate' | 'rejected' | 'failed' | 'ignored'
   inbox_item_id?: string
+  /** The proposal in Att godkänna an SIE file became, or that a copy of one joined. */
+  pending_operation_id?: string
   reason?: string
   mime?: string
 }
@@ -542,6 +547,15 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   const [isRotating, setIsRotating] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [bookDirectOpen, setBookDirectOpen] = useState(false)
+  // Bokför direkt opens with the omvänd moms the purchase carries, read for
+  // each opening: a reading or a category corrected in between changes it.
+  const [bookDirectRead, setBookDirectRead] = useState(0)
+  const { bookingPlan: bookDirectPlan, pending: bookDirectPlanPending } = useBookingPlan(
+    selected?.id ?? '',
+    bookDirectOpen && selected !== null,
+    `${selected?.id}:${bookDirectRead}`,
+    {},
+  )
   // "Vem betalade?" answered with a person: the utlägg confirm step.
   const [registerExpensePayer, setRegisterExpensePayer] = useState<ExpensePayer | null>(null)
   // The layout computes the Utlägg nav gate (hasExpenseClaims) on the server;
@@ -556,7 +570,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
   // "Skapa leverantörsfaktura" modal for the selected underlag: opens in
   // place (instead of navigating to a form page) so the user lands right back
   // here to pick the next document.
-  const [createSupplierInvoiceOpen, setCreateSupplierInvoiceOpen] = useState(false)
+  // 'credit': a credit note registered on its own, its amounts below zero.
+  const [createSupplierInvoiceAs, setCreateSupplierInvoiceAs] = useState<null | 'invoice' | 'credit'>(null)
   // Cash method users see "Bokför direkt" as the primary CTA; accrual users
   // see "Skapa leverantörsfaktura". Defaults to 'accrual' until we've read
   // the company settings so we don't flicker the CTA order on first paint.
@@ -1557,6 +1572,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         </div>
       </header>
 
+      {/* Mailed files that were not saved, and why (the Inkorg page shows the same line). */}
+      <UnsavedArrivalsLine className="mx-4 mt-3" onOpenItem={(id) => void handleSelect(id)} />
       {routedToArkiv.length > 0 && (
         <div className="mx-4 mt-3">
           <AttnLine action={arkivSection ? { label: tArkiv('underlag_routed_open'), href: '/arkiv' } : undefined}>
@@ -1992,8 +2009,12 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
               onArkivMore={(q) => setArkivDecision(decisionDocumentFor(q))}
               onArkivAnswered={() => void fetchArkivQuestions()}
               onDelete={() => handleDelete(selected.id)}
-              onBookDirect={() => setBookDirectOpen(true)}
-              onCreateSupplierInvoice={() => setCreateSupplierInvoiceOpen(true)}
+              onBookDirect={() => {
+                setBookDirectRead((n) => n + 1)
+                setBookDirectOpen(true)
+              }}
+              onCreateSupplierInvoice={() => setCreateSupplierInvoiceAs('invoice')}
+              onRegisterCredit={() => setCreateSupplierInvoiceAs('credit')}
               onRegisterExpense={(payer) => setRegisterExpensePayer(payer)}
               onMatchTransaction={() => setMatchPickerOpen(true)}
               onUnmatchTransaction={async () => {
@@ -2067,6 +2088,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         item={selected}
         docUrl={docUrl}
         docMime={docMime}
+        purchaseVatCode={planVatCode(bookDirectPlan?.plan ?? null)}
+        purchaseVatPending={bookDirectPlanPending}
         onSuccess={async () => {
           await Promise.all([fetchItems(), handleSelect(selected.id)])
         }}
@@ -2088,14 +2111,23 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
     )}
     {selected && (
       <NewSupplierInvoiceDialog
-        open={createSupplierInvoiceOpen}
-        onOpenChange={setCreateSupplierInvoiceOpen}
+        open={createSupplierInvoiceAs !== null}
+        onOpenChange={(next) => {
+          if (!next) setCreateSupplierInvoiceAs(null)
+        }}
         inboxItemId={selected.id}
         documentId={selected.document_id}
-        onCreated={async () => {
+        asCredit={createSupplierInvoiceAs === 'credit'}
+        onCreated={async (invoiceId) => {
+          const registered = createSupplierInvoiceAs
+          setCreateSupplierInvoiceAs(null)
+          // On to the credit's own page, where it is set off against the supplier's invoices.
+          if (registered === 'credit' && invoiceId) {
+            router.push(`/supplier-invoices/${invoiceId}`)
+            return
+          }
           // Stay in the inbox (the whole point of the modal): close, then
           // refresh the list + the selected item so it shows as converted.
-          setCreateSupplierInvoiceOpen(false)
           await Promise.all([fetchItems(), handleSelect(selected.id)])
         }}
       />
@@ -2170,7 +2202,7 @@ function InboundMailRow({
         .map((tag) => `${mail.inbox_local_part}${tag ? `+${tag}` : ''}@${domain}`)
         .join(', ')
     : t('inbound_mail_former_address')
-  const counts = { filed: 0, duplicate: 0, rejected: 0, failed: 0, ignored: 0 }
+  const counts = { filed: 0, proposed: 0, duplicate: 0, rejected: 0, failed: 0, ignored: 0 }
   for (const a of mail.attachments ?? []) {
     // A text/plain part, or a calendar invite or mail signature, next to the
     // mail's other parts is ignored too, but it is no signature image and
@@ -2186,6 +2218,7 @@ function InboundMailRow({
   else if (mail.outcome === 'fan_out_capped') parts.push(t('inbound_outcome_fan_out_capped'))
   else {
     if (counts.filed > 0) parts.push(t('inbound_outcome_filed', { count: counts.filed }))
+    if (counts.proposed > 0) parts.push(t('inbound_outcome_proposed', { count: counts.proposed }))
     if (counts.duplicate > 0) parts.push(t('inbound_outcome_duplicate', { count: counts.duplicate }))
     if (counts.rejected > 0) parts.push(t('inbound_outcome_rejected', { count: counts.rejected }))
     if (counts.failed > 0) parts.push(t('inbound_outcome_failed', { count: counts.failed }))
@@ -2222,6 +2255,11 @@ function InboundMailRow({
             {openable.length === 1 ? t('inbound_open') : t('inbound_open_nth', { n: i + 1 })}
           </button>
         ))}
+        {(mail.attachments ?? []).some((a) => a.pending_operation_id) && (
+          <Link href="/pending" className={cn(QUIET_LINK_CLASS, 'underline')}>
+            {t('inbound_open_proposals')}
+          </Link>
+        )}
       </div>
       {mail.tag_conflict && <AttnLine>{t('inbound_tag_conflict')}</AttnLine>}
     </li>
@@ -2886,6 +2924,7 @@ function FieldsRail({
   onDelete,
   onBookDirect,
   onCreateSupplierInvoice,
+  onRegisterCredit,
   onRegisterExpense,
   onMatchTransaction,
   onUnmatchTransaction,
@@ -2909,6 +2948,8 @@ function FieldsRail({
   onDelete: () => void
   onBookDirect: () => void
   onCreateSupplierInvoice: () => void
+  /** A credit note registered on its own, as a supplier invoice below zero. */
+  onRegisterCredit: () => void
   onRegisterExpense: (payer: ExpensePayer) => void
   onMatchTransaction: () => void
   onUnmatchTransaction: () => Promise<void>
@@ -2969,6 +3010,36 @@ function FieldsRail({
     setFieldsExpanded(false)
   }, [item.id])
   const t = useTranslations('inbox_workspace')
+  const tInkorg = useTranslations('inkorg')
+  const { dialogProps: markDialogProps, confirm: confirmMark } = useDestructiveConfirm()
+  // A självfaktura read with its customer as the seller: the person says the
+  // seller is the company itself (PATCH /items/:id/fields, sellerIsOwnCompany),
+  // which empties the seller on the reading, so it asks first. The rail then
+  // shows it as the company's own invoice.
+  const markSelfBilled = () =>
+    confirmMark(
+      {
+        title: tInkorg('mark_self_billed_confirm_title'),
+        description: tInkorg('mark_self_billed_confirm_body'),
+        confirmLabel: tInkorg('mark_self_billed_confirm_label'),
+        variant: 'warning',
+      },
+      async () => {
+        const res = await fetch(`/api/extensions/ext/invoice-inbox/items/${item.id}/fields`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sellerIsOwnCompany: true }),
+        })
+        if (!res.ok) {
+          const failure = await resolveFailure(res)
+          toast({ variant: 'destructive', title: tInkorg('mark_self_billed_failed'), description: failure.message })
+          throw new Error('mark self-billed failed')
+        }
+        const json = await res.json()
+        if (json.data?.extracted_data) onFieldsUpdated(json.data.extracted_data as InvoiceExtractionResult)
+        toast({ title: tInkorg('marked_self_billed') })
+      },
+    )
   // A stored error the reader cannot use as written (English, a raw file type) in plain words.
   const errorText = inboxErrorText(item.error_message)
   // "Vem betalade?": the one question that decides how an unmatched underlag
@@ -3465,14 +3536,14 @@ function FieldsRail({
         ) : resolvedKind === 'credit_note' ? (
           <>
             {/* A supplier's credit note credits the invoice it references
-                (issue #2980): never a payable of its own. The verifikat
-                editor stays below for a partial credit note. */}
+                (issue #2980), or is registered on its own. */}
             <InboxCreditNotePanel
               itemId={item.id}
               extracted={(data ?? null) as Record<string, unknown> | null}
               onCredited={async () => {
                 await onBookedLocally?.()
               }}
+              onRegisterOwn={onRegisterCredit}
               onFieldsUpdated={(next) => onFieldsUpdated(next as unknown as InvoiceExtractionResult)}
             />
             <button
@@ -3519,6 +3590,15 @@ function FieldsRail({
             >
               {t('payer_open_editor')}
             </button>
+            {resolvedKind === 'supplier_invoice' && (
+              <button
+                type="button"
+                onClick={() => void markSelfBilled()}
+                className="w-full text-xs text-muted-foreground hover:text-foreground hover:underline pt-1"
+              >
+                {tInkorg('action_mark_self_billed')}
+              </button>
+            )}
           </>
         )}
         <Button
@@ -3627,6 +3707,7 @@ function FieldsRail({
           />
         </DialogContent>
       </Dialog>
+      <DestructiveConfirmDialog {...markDialogProps} />
     </div>
   )
 }

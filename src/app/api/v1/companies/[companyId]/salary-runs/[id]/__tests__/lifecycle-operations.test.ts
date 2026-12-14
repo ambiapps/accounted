@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   rotateLinkForEmployee: vi.fn(),
   isSandboxCompany: vi.fn(),
   hasCapability: vi.fn(),
+  freeEmailLimitRefusal: vi.fn(),
   emit: vi.fn(),
   payslipMailboxBlock: vi.fn(),
   deliverPayslipsToMailbox: vi.fn(),
@@ -72,6 +73,8 @@ vi.mock('@/lib/sandbox/guard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/sandbox/guard')>()),
   isSandboxCompany: mocks.isSandboxCompany,
 }))
+// Payslip links are emails on every plan: the run asks the month's free emails.
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal: mocks.freeEmailLimitRefusal }))
 vi.mock('@/lib/entitlements/has-capability', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/entitlements/has-capability')>()),
   hasCapability: mocks.hasCapability,
@@ -89,6 +92,7 @@ vi.mock('@/lib/events', async (importOriginal) => ({
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
 }))
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
@@ -182,6 +186,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.isSandboxCompany.mockResolvedValue(false)
   mocks.hasCapability.mockResolvedValue(true)
+  mocks.freeEmailLimitRefusal.mockResolvedValue(null)
   mocks.rotateLinkForEmployee.mockResolvedValue({ token: 'T'.repeat(43) })
   mocks.sendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' })
   mocks.emit.mockResolvedValue(undefined)
@@ -267,12 +272,19 @@ describe('POST /salary-runs/:id/send-payslips', () => {
     expect(wrote(c)).toBe(false)
   })
 
-  it('403 SALARY_PAYSLIPS_SEND_CAPABILITY_BLOCKED without the email_send capability', async () => {
-    mocks.hasCapability.mockResolvedValue(false)
+  it('409 EMAIL_FREE_LIMIT_REACHED when the month\'s free emails cannot hold the run, sending nothing', async () => {
+    mocks.freeEmailLimitRefusal.mockResolvedValue({
+      ok: false,
+      code: 'EMAIL_FREE_LIMIT_REACHED',
+      details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+      messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+    })
     mockServiceClient.mockReturnValue(client())
     const res = await post()
-    expect(res.status).toBe(403)
-    expect((await res.json()).error.code).toBe('SALARY_PAYSLIPS_SEND_CAPABILITY_BLOCKED')
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('EMAIL_FREE_LIMIT_REACHED')
+    // One email per employee with an address on the run.
+    expect(mocks.freeEmailLimitRefusal).toHaveBeenCalledWith(expect.any(String), { requested: 1 })
     expect(mocks.sendEmail).not.toHaveBeenCalled()
   })
 
@@ -429,7 +441,7 @@ describe('POST /salary-runs/:id/send-payslips', () => {
         ok: false,
         code: 'USAGE_LIMIT_REACHED',
         details: { kind: 'kivra_send', period: '2026-11', used: 0, included: 0, requested: 2, unit_price_ore: 300 },
-        messageSv: 'Utskick till Kivra kostar 3,00 kr st. Begär det under Inställningar, Abonnemang, Användning, så öppnar vi.',
+        messageSv: 'Utskick till Kivra kostar 3,00 kr st. En ägare eller administratör öppnar det under Inställningar, Abonnemang, Användning.',
       })
       const c = client()
       mockServiceClient.mockReturnValue(c)

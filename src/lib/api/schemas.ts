@@ -83,6 +83,7 @@ import {
   validateExtraTax,
 } from '@/lib/salary/extra-tax'
 import { VACATION_DAYS_MINIMUM, vacationDaysBelowMinimum } from '@/lib/salary/employee-update-rules'
+import { AGI_TEXT50_MAX, AGI_TEXT50_PATTERN, companyWorkplaceIssue, workplaceAnswerIssue } from '@/lib/salary/agi/workplace'
 import { SalaryCalculationPolicySchema } from '@/lib/salary/calculation-policy'
 import {
   RECURRING_LINE_ITEM_TYPES,
@@ -146,12 +147,13 @@ import {
   mentionsPeriodPlaceholder,
   PERIOD_PLACEHOLDER_REQUIRES_START_MESSAGE,
 } from '@/lib/invoices/recurring-placeholders'
-import { stockholmYearMonth, todayIsoStockholm } from '@/lib/dates/iso'
+import { accrualPeriodProblem } from '@/lib/invoices/recurring-accrual'
 import { lineQuantityIssue, LINE_QUANTITY_MESSAGES } from '@/lib/invoices/line-quantity'
 import { amountOnlyIssueField, amountOnlyLineIssue, AMOUNT_ONLY_LINE_MESSAGES } from '@/lib/invoices/amount-only-line'
 import { SEND_ORDER_WAYS } from '@/lib/invoices/send-order'
 import { CUSTOMER_PEPPOL_ID_MESSAGES, parseCustomerPeppolId } from '@/lib/invoices/peppol-identifiers'
 import { VoucherWhoFilterSchema } from '@/lib/bookkeeping/voucher-actor'
+import { PAY_TYPE_ITEM_TYPES } from '@/lib/salary/pay-type-item-types'
 
 export const SIECreateAccountsSchema = z.object({
   accounts: z.array(z.object({ number: accountNumberSchema, name: z.string().max(500) })).min(1).max(10_000),
@@ -1143,13 +1145,42 @@ export type InvoicePreviewInput = z.infer<typeof InvoicePreviewSchema>
 // Rot/rut begäran om utbetalning (Skatteverkets husavdragstjänst)
 // ============================================================
 
-export const RotRutPayoutFileSchema = z.object({
-  // rot and rut make the HUS file, gron_teknik the grön teknik Begaran file.
-  deduction_type: z.enum(DEDUCTION_TYPES),
-  invoice_ids: z.array(uuid).min(1).max(500),
-  // NamnPaBegaran: the XSD caps it at 16 chars; omitted → generated.
-  name: z.string().min(1).max(16).optional(),
+/**
+ * The two answers for one invoice of a begäran: whether underentreprenörer
+ * and bemanningsföretag have or have not been used for the work. Both are
+ * required in an entry, with no default: they are given on heder och samvete
+ * (lag 2009:194 9 § 6, lag 2020:1066 9 § 7, from 2027-01-01).
+ */
+export const RotRutBegaranAnswerSchema = z.object({
+  invoice_id: uuid,
+  underentreprenor: z.boolean(),
+  bemanningsforetag: z.boolean(),
 })
+
+export const RotRutPayoutFileSchema = z
+  .object({
+    // rot and rut make the HUS file, gron_teknik the grön teknik Begaran file.
+    deduction_type: z.enum(DEDUCTION_TYPES),
+    invoice_ids: z.array(uuid).min(1).max(500),
+    // NamnPaBegaran: the XSD caps it at 16 chars; omitted → generated.
+    name: z.string().min(1).max(16).optional(),
+    // From 2027-01-01 every invoice needs its answers (the file builder
+    // refuses one without them); a begäran made before that day states none.
+    answers: z.array(RotRutBegaranAnswerSchema).max(500).optional(),
+  })
+  .superRefine((value, ctx) => {
+    const selected = new Set(value.invoice_ids)
+    const seen = new Set<string>()
+    value.answers?.forEach((entry, index) => {
+      if (!selected.has(entry.invoice_id)) {
+        ctx.addIssue({ code: 'custom', path: ['answers', index, 'invoice_id'], message: 'Not one of invoice_ids' })
+      }
+      if (seen.has(entry.invoice_id)) {
+        ctx.addIssue({ code: 'custom', path: ['answers', index, 'invoice_id'], message: 'Answered twice' })
+      }
+      seen.add(entry.invoice_id)
+    })
+  })
 
 export const RotRutRequestPatchSchema = z.object({
   status: z.enum(['submitted', 'paid', 'partially_paid', 'rejected', 'cancelled']),
@@ -1283,12 +1314,19 @@ export const SelfBillingInvoiceItemSchema = z.object({
     .optional(),
 })
 
+export const SelfBilledExternalInvoiceNumberSchema = z
+  .string()
+  .max(64)
+  .trim()
+  .min(1, 'External invoice number is required')
+  .describe('Invoice number on the document issued by the customer.')
+
 export const CreateSelfBillingInvoiceSchema = z.object({
   customer_id: uuid,
   // The VAT per rate the customer's document states (percent rates, like the
   // items). Omitted: the VAT on the summed base per rate (crm#1367).
   vat_breakdown: SelfBilledVatBreakdownSchema.optional(),
-  external_invoice_number: z.string().min(1, 'External invoice number is required').max(64),
+  external_invoice_number: SelfBilledExternalInvoiceNumberSchema,
   self_billing_agreement_ref: z.string().max(128).optional(),
   invoice_date: isoDate,
   received_date: isoDate,
@@ -1335,8 +1373,21 @@ export const RecurringScheduleItemSchema = z
     // belongs to the company; the spawn copies it onto the invoice line with
     // the article's number and revenue account. Ignored on text rows.
     article_id: uuid.nullable().optional(),
+    // Every generated invoice periodiserar this line to the billing period
+    // it covers: the schedule's period_start and interval_months
+    // (lib/invoices/recurring-accrual.ts).
+    accrue_to_period: z.boolean().optional(),
   })
   .superRefine((item, ctx) => {
+    if (item.accrue_to_period) {
+      for (const refusal of invoiceLineAccrualRefusals(item)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['accrue_to_period'],
+          message: ACCRUAL_LINE_REFUSAL_MESSAGES[refusal],
+        })
+      }
+    }
     if (item.line_type === 'text') return
     if (item.description.trim().length === 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['description'], message: 'Item description is required' })
@@ -1412,6 +1463,10 @@ export function refineCreateRecurringSchedule(
       path: ['period_start'],
       message: PERIOD_PLACEHOLDER_REQUIRES_START_MESSAGE,
     })
+  }
+  const accrualProblem = accrualPeriodProblem({ items: data.items, periodStart: data.period_start })
+  if (accrualProblem) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['period_start'], message: accrualProblem })
   }
 }
 
@@ -1591,6 +1646,9 @@ export const SendInvoiceSchema = MarkInvoiceSentSchema.extend({
     path: ['additional_cc'],
   },
 )
+
+/** POST /api/sales-orders/[id]/confirmation/send: the order confirmation's own subject and message, for this send. */
+export const SendOrderConfirmationSchema = z.object(InvoiceEmailOverrideShape)
 
 /**
  * POST /api/invoices/[id]/attachments: attach documents already in the
@@ -3090,7 +3148,7 @@ export const BookTransactionSchema = z
 
 // ── Webshop orders (Orders page) ──────────────────────────────
 
-export const WebshopPlatformSchema = z.enum(['woocommerce', 'shopify', 'zettle', 'kustom'])
+export const WebshopPlatformSchema = z.enum(['woocommerce', 'shopify', 'zettle', 'kustom', 'api'])
 
 export const WebshopOrdersListQuerySchema = z.object({
   platform: WebshopPlatformSchema.optional(),
@@ -4012,8 +4070,9 @@ const InvoicePaymentAccountSchema = z.object({
     .nullable()
     .optional()
     .or(z.literal('')),
-  // Foreign non-IBAN routing (USD ABA routing number, GBP sort code): digits
-  // with optional dashes, 6-9 digits after stripping (ABA = 9, sort code = 6).
+  // Foreign non-IBAN routing (USD ABA routing number, GBP sort code, AUD BSB):
+  // digits with optional dashes, 6-9 digits after stripping (ABA = 9, sort
+  // code and BSB = 6).
   bank_code: z.string()
     .transform((value) => value.replace(/\s/g, ''))
     .pipe(z.string().regex(/^\d{2,3}(-?\d{2,3}){1,2}$|^\d{6,9}$/, 'Ogiltig bankkod'))
@@ -4214,7 +4273,7 @@ const InvoicePaymentAccountsSchema = z
     for (const [currency, account] of Object.entries(accounts)) {
       if (currency === 'SEK' || !account) continue
       if (account.iban) continue
-      // Non-IBAN banking systems (US, UK): bank code + account number + BIC
+      // Non-IBAN banking systems (US, UK, Australia): bank code + account number + BIC
       // identifies the account. Requiring an IBAN there forced users to paste
       // one from another currency, which then printed on the invoice.
       const nonIban = NON_IBAN_CURRENCIES.includes(currency as Currency)
@@ -4289,6 +4348,14 @@ export const SkattekontoTransferDraftSchema = z.object({
   entry_date: saneIsoDate.optional(),
 })
 
+/** AGI TEXT50 (fält 245, 246): 1 to 50 characters, not only spaces, no < or >. */
+const WorkplaceTextSchema = z
+  .string()
+  .trim()
+  .min(1, 'Ange adressen eller lämna fältet tomt')
+  .max(AGI_TEXT50_MAX, 'Högst 50 tecken (arbetsgivardeklarationens gräns)')
+  .regex(AGI_TEXT50_PATTERN, 'Adressen får inte innehålla < eller >')
+
 export const UpdateSettingsSchema = z.object({
   entity_type: EntityTypeSchema.optional(),
   company_name: z.string().optional(),
@@ -4334,6 +4401,10 @@ export const UpdateSettingsSchema = z.object({
   // The first förfallodag in Skatteverket's decision on debiterad
   // preliminärskatt: no F-skatt payment deadline for a month before it.
   preliminary_tax_first_due_date: saneIsoDate.nullable().optional(),
+  // The last day Skatteverket's befrielse from särskild uppgift covers
+  // (SFL 33 kap. 4 §, SKV 2501): no INK3 deadline for a räkenskapsår that
+  // ends on or before it.
+  ink3_exempt_through: saneIsoDate.nullable().optional(),
   // Share capital per Bolagsverket (annual report aktiekapital note).
   aktiekapital: z.number().int('Aktiekapital anges i hela kronor').positive('Aktiekapital måste vara större än 0').nullable().optional(),
   antal_aktier: z.number().int('Antal aktier måste vara ett heltal').positive('Antal aktier måste vara större än 0').nullable().optional(),
@@ -4488,6 +4559,14 @@ export const UpdateSettingsSchema = z.object({
     .boolean()
     .optional()
     .describe("true: the invoice PDF prints the invoice's project (dimension 6 in default_dimensions, its code and name) as its own row under Vår referens. Default false."),
+  // The seller's org number on invoices to private persons (migration
+  // 20261211005647, lib/invoices/seller-org-number.ts). Default on.
+  invoice_show_org_number: z
+    .boolean()
+    .optional()
+    .describe(
+      'Default true. false: an enskild firma that is not VAT-registered leaves its org number (the personnummer) and the bank-app QR code, which carries it, off invoices, and the mails about them, to private persons in Sweden. No effect for other companies, on ROT/RUT/grön teknik invoices, or on quotes, proformas and delivery notes. Keep true when selling building services (ML 17 kap. 11 §), or when a private person pays SEK 10,000 or more a year for work (SFL 10 kap. 12 §).',
+    ),
   // Superseded by the fixed invoice layout (company name in Från and the
   // footer on every invoice): still accepted and stored so existing callers
   // keep working, but no settings UI writes them any more. The describe
@@ -4532,6 +4611,13 @@ export const UpdateSettingsSchema = z.object({
   // all overrides. Without this entry the generic PUT would silently strip
   // the field (the schema is the de-facto column whitelist).
   invoice_email_texts: InvoiceEmailTextsSchema.nullable().optional(),
+  // The plain invoice email (lib/email/invoice-templates.ts). Default off.
+  invoice_email_simple: z
+    .boolean()
+    .optional()
+    .describe(
+      'true: the invoice email is only the greeting, message and sign-off (invoice_email_texts) and the company details line, with the invoice as a PDF: no heading, summary table or payment details, which the PDF states. An invoice with a payment link keeps its pay-online button. Applies to ordinary invoices, not credit notes, quotes, proformas or delivery notes. Default false.',
+    ),
   invoice_email_cc_addresses: invoiceEmailAddressList.nullable().optional(),
   invoice_email_bcc_addresses: invoiceEmailAddressList.nullable().optional(),
   // Reply-To for invoice mail; null falls back to the company email, then the
@@ -4644,7 +4730,8 @@ export const UpdateSettingsSchema = z.object({
   salary_payslip_show_employer_cost: z.boolean().optional(),
   salary_payslip_show_breakdown: z.boolean().optional(),
   // Regionalt stöd (migration 20261026110000, lib/salary/regional-support.ts):
-  // employees work at a fast driftställe in a stödområde. Runs calculated
+  // the company has a fast driftställe in a stödområde, and
+  // employees.regional_support says who works there. Runs calculated
   // afterwards declare FK471/FK476 and book the avdrag.
   salary_regional_support: z.boolean().optional(),
   // Calculation conventions (migration 20260919120100): partial-month
@@ -4656,11 +4743,24 @@ export const UpdateSettingsSchema = z.object({
   // Avvikelseperiod (migration 20260918120000): which month's absence and
   // worked days a new run reads. Snapshotted onto each run at creation.
   salary_deviation_period: z.enum(['same_month', 'previous_month']).optional(),
+  // The month's draft salary run created by itself this many days before
+  // salary_pay_day (migration 20261213201000, lib/salary/auto-run.ts); null
+  // turns it off. The save records who turned it on (salary_auto_run_by).
+  salary_auto_run_days_before: z.number().int().min(1).max(20).nullable().optional(),
   // Vacation year basis (payroll gap-closure 3.1): the statutory Apr 1 - Mar
   // 31 split (a new company's default) or the sammanfallande calendar year.
   // The settings route blocks changing this while open vacation-ledger rows
   // exist.
   salary_vacation_year_basis: z.enum(['calendar', 'statutory_apr_mar']).optional(),
+  // The company's tjänsteställe for the arbetsgivardeklaration (AGI fält 245
+  // and 246; SFL 26 kap. 19 a § första stycket 7; migration 20261211152913):
+  // the answer for an employee without one of their own. Street and ort
+  // together or neither (S_186, S_187), TEXT50; null clears both.
+  agi_workplace_street: WorkplaceTextSchema.nullable().optional(),
+  agi_workplace_city: WorkplaceTextSchema.nullable().optional(),
+}).superRefine((data, ctx) => {
+  const issue = companyWorkplaceIssue(data)
+  if (issue) ctx.addIssue({ code: z.ZodIssueCode.custom, ...issue })
 }).refine(
   (data) => (
     (data.invoice_email_cc_addresses?.length ?? 0)
@@ -5039,15 +5139,12 @@ export const AccountBalancesQuerySchema = z.object({
     .string()
     .transform((s) => s.split(',').map((a) => a.trim()).filter(Boolean))
     .pipe(z.array(accountNumber).min(1).max(50)),
-  // Reject future dates: a saldo "as of tomorrow" would include unposted
-  // future entries (if any) and mislead the bookkeeper about the true
-  // pre-entry state of the ledger. Compared in Europe/Stockholm so a Swedish
-  // bookkeeper working in the 00:00-02:00 CET window (after midnight UTC has
-  // not yet passed) isn't rejected for entering their local today's date.
-  as_of: isoDate.refine(
-    (d) => d <= todayIsoStockholm(),
-    { message: 'as_of cannot be in the future' },
-  ),
+  // The voucher date, a real calendar date; one after today included. A
+  // voucher dated after today (the year-end voucher on 31 December, booked
+  // in December) books against the balance on its own date, and only posted
+  // verifikat count toward it, so the route answers that date. A date no
+  // fiscal year holds gets no balance (null), never 0.
+  as_of: saneIsoDate,
 })
 
 // ============================================================
@@ -5176,7 +5273,8 @@ const efPfondFonderParam = z
   )
 
 export const EfDeclarationPreviewQuerySchema = z.object({
-  category: z.enum(['full', 'pensioner', 'passive']).optional(),
+  // EGENAVGIFT_CATEGORIES (lib/bokslut/enskild-firma/egenavgifter-calculator.ts).
+  category: z.enum(['full', 'pensioner', 'none', 'passive']).optional(),
   kapitalunderlag: emptyStringAsUndefined(z.coerce.number()),
   sparatFordelningsbelopp: emptyStringAsUndefined(z.coerce.number().nonnegative()),
   expansionsfondKapitalunderlag: emptyStringAsUndefined(z.coerce.number()),
@@ -5186,6 +5284,7 @@ export const EfDeclarationPreviewQuerySchema = z.object({
   pfondExistingFonder: emptyStringAsUndefined(efPfondFonderParam),
   expansionsfondExistingBalance: emptyStringAsUndefined(z.coerce.number().nonnegative()),
   expansionsfondDesiredChange: emptyStringAsUndefined(z.coerce.number()),
+  pensionPremiums: emptyStringAsUndefined(z.coerce.number().nonnegative()),
 })
 
 /** Semesterskuld: as of a fiscal period's end (period_id) or Dec 31 of `year`. */
@@ -5238,6 +5337,15 @@ export const JournalEntryListQuerySchema = z.object({
 /** GET /api/bookkeeping/voucher-series-summary: the series line of one räkenskapsår. */
 export const VoucherSeriesSummaryQuerySchema = z.object({
   fiscal_period_id: uuid,
+})
+
+/** GET /api/bookkeeping/purchases: Alla inköp, a page of the purchases of one räkenskapsår. */
+export const PurchaseListQuerySchema = z.object({
+  fiscal_period_id: uuid,
+  kind: z.enum(['supplier_invoice', 'bank', 'expense', 'other']).optional(),
+  q: z.string().max(120).optional(),
+  offset: z.coerce.number().int().min(0).default(0),
+  limit: z.coerce.number().int().min(1).max(1000).default(300),
 })
 
 export const SaveGapExplanationSchema = z.object({
@@ -5429,6 +5537,24 @@ export const ArticleImportExecuteSchema = z.object({
   update_duplicates: z.boolean(),
 })
 
+// One employee row of the register import (lib/import/employees). The
+// employee and its ingående saldon are checked per row by the execute route
+// with CreateEmployeeSchema and OpeningBalancesFieldsSchema, so a bad row
+// fails alone with the dialog's sentence instead of refusing the file.
+const ImportedEmployeeRowSchema = z.object({
+  row_index: z.number().int().min(1),
+  name: z.string().max(401),
+  employee: z.record(z.string(), z.unknown()),
+  // The payload keys the file states: an update writes only these.
+  stated: z.array(z.string().max(40)).max(40),
+  opening_balances: z.record(z.string(), z.unknown()).nullable(),
+})
+
+export const EmployeeImportExecuteSchema = z.object({
+  rows: z.array(ImportedEmployeeRowSchema).min(1, 'At least one row is required').max(1000),
+  update_duplicates: z.boolean(),
+})
+
 // The keys a browser-parsed article file is matched on (POST
 // /api/import/articles/match). The client sends a larger file in batches.
 export const ArticleImportMatchSchema = z.object({
@@ -5485,7 +5611,13 @@ export const SalaryLineItemTypeSchema = z.enum([
   'gross_deduction_pension', 'gross_deduction_other',
   'benefit_car', 'benefit_housing', 'benefit_meals', 'benefit_wellness', 'benefit_bike', 'benefit_other',
   'sick_karens', 'sick_day2_14', 'sick_day15_plus',
-  'vab', 'parental_leave', 'vacation', 'semesterersattning',
+  'vab', 'parental_leave',
+  // A tjänstledighet deduction. An ordinary run derives it from the absence
+  // register and refuses it by hand (calculated-line-items.ts); a run whose
+  // pay lines are given (external-pay-lines.ts) is sent it like the other
+  // absence types.
+  'unpaid_leave',
+  'vacation', 'semesterersattning',
   'traktamente_taxfree', 'traktamente_taxable',
   'mileage_taxfree', 'mileage_taxable',
   'expense_reimbursement',
@@ -5497,11 +5629,66 @@ export const SalaryLineItemTypeSchema = z.enum([
   'text',
 ])
 
+// ── Company pay types (löneartsregister, lib/salary/pay-types.ts) ────
+//
+// A pay type is a company-named preset over one payslip line type: what the
+// line does to the pay follows that type, never the pay type. Every type a
+// person or another system can send, never the derived öresavrundning or a
+// text row (salary_pay_types_item_type_check).
+export const SalaryPayTypeItemTypeSchema = z.enum(PAY_TYPE_ITEM_TYPES)
+
+/** The code another system sends: 1 to 20 letters, digits, dot, underscore or hyphen, first a letter or digit (salary_pay_types_code_format). */
+export const SalaryPayTypeCodeSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/,
+    'Koden är 1 till 20 tecken: bokstäver a-z, siffror, punkt, understreck eller bindestreck, och börjar med en bokstav eller siffra',
+  )
+
+export const CreateSalaryPayTypeSchema = z.object({
+  code: SalaryPayTypeCodeSchema.describe('The code a time or HR system sends, unique in the company whatever its case, e.g. "OB1". Cannot change later.'),
+  name: z.string().trim().min(1).max(80).describe('The name printed on the payslip, e.g. "OB kväll".'),
+  item_type: SalaryPayTypeItemTypeSchema.describe('The payslip line type it is built on; tax, avgifter, AGI field and vacation basis follow it.'),
+  account_number: accountNumber
+    .nullable()
+    .optional()
+    .describe('BAS account a line of this pay type books on, as a string; must be active in the chart. Null or omitted: the default of the line type.'),
+  default_unit_price: z
+    .number()
+    .nullable()
+    .optional()
+    .describe('SEK per unit filled in when a line names the pay type without a unit_price; null or omitted for none.'),
+  is_active: z.boolean().optional().describe('false creates it switched off. Default true.'),
+})
+
+// code is the key other systems send, so it never changes: a new code is a
+// new pay type. item_type changes only while no line uses the pay type
+// (lib/salary/pay-types.ts).
+export const UpdateSalaryPayTypeSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  item_type: SalaryPayTypeItemTypeSchema.optional(),
+  account_number: accountNumber.nullable().optional(),
+  default_unit_price: z.number().nullable().optional(),
+  is_active: z.boolean().optional(),
+})
+
 // Base employee object (no refinements, safe for .partial())
 const EmployeeSchemaBase = z.object({
   first_name: z.string().min(1).max(200),
   last_name: z.string().min(1).max(200),
   personnummer: z.string().regex(/^\d{12}$/, 'Personnummer måste vara 12 siffror (ÅÅÅÅMMDDNNNN)'),
+  // Anställningsnummer (migration 20261211100000): the key a time system, a
+  // payroll app or a PAXml file (anstid) names the employee by. Trimmed, 1
+  // to 30 characters, no control characters; one per company whatever its
+  // case (EMPLOYEE_NUMBER_TAKEN).
+  employee_number: z
+    .string()
+    .trim()
+    .min(1, 'Anställningsnumret kan inte vara tomt')
+    .max(30, 'Anställningsnumret får vara högst 30 tecken')
+    .regex(/^[^\p{Cc}]+$/u, 'Anställningsnumret får inte innehålla styrtecken')
+    .optional(),
   employment_type: EmploymentTypeSchema.default('employee'),
   personnel_category: PersonnelCategorySchema.default('tjansteman'),
   employment_start: isoDate,
@@ -5561,9 +5748,27 @@ const EmployeeSchemaBase = z.object({
   // Dimensions PR8: bag applied to the employee's P&L cost lines when a
   // salary run is booked. {} clears (the UI always sends the field).
   default_dimensions: DimensionsBagSchema.optional(),
+  // Arbetsplatsens adress (AGI fält 245 and 246; SFL 26 kap. 19 a § första
+  // stycket 7; migration 20261211104417): the street and ort of the
+  // employee's one tjänsteställe, both or neither (kontroller S_186, S_187),
+  // TEXT50. workplace_several: several tjänsteställen, so no address. Which
+  // is the employer's to say; neither is "not answered".
+  workplace_street: WorkplaceTextSchema.optional(),
+  workplace_city: WorkplaceTextSchema.optional(),
+  workplace_several: z.boolean().default(false),
+  // Arbetsställenummer (AGI fält 060, from SCB): for an employer with more
+  // than one arbetsställe.
+  arbetsstallenummer: z.number().int('Arbetsställenumret är ett heltal').min(0).max(99999, 'Arbetsställenumret är högst 99999').optional(),
+  // Regionalt stöd (migration 20261213114634, lib/salary/regional-support.ts):
+  // the employee works at a fast driftställe in a stödområde. Counts only
+  // while the company's salary_regional_support is on. No default here: left
+  // out, the database says false.
+  regional_support: z.boolean().optional(),
 })
 
 export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) => {
+  const workplaceIssue = workplaceAnswerIssue(data)
+  if (workplaceIssue) ctx.addIssue({ code: z.ZodIssueCode.custom, ...workplaceIssue })
   // Salary amount required based on salary_type
   if (data.salary_type === 'monthly' && (data.monthly_salary === undefined || data.monthly_salary === null || data.monthly_salary <= 0)) {
     ctx.addIssue({
@@ -5682,6 +5887,11 @@ export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) =
 // needs a salary, A-skatt needs a table, Växa-stöd needs a start date) are
 // checked by every door through lib/salary/employee-update-rules.ts.
 const EmployeeSchemaPatchBase = EmployeeSchemaBase.extend({
+  employee_number: EmployeeSchemaBase.shape.employee_number.nullable(),
+  workplace_street: EmployeeSchemaBase.shape.workplace_street.nullable(),
+  workplace_city: EmployeeSchemaBase.shape.workplace_city.nullable(),
+  workplace_several: z.boolean(),
+  arbetsstallenummer: EmployeeSchemaBase.shape.arbetsstallenummer.nullable(),
   employment_end: EmployeeSchemaBase.shape.employment_end.nullable(),
   monthly_salary: EmployeeSchemaBase.shape.monthly_salary.nullable(),
   hourly_rate: EmployeeSchemaBase.shape.hourly_rate.nullable(),
@@ -6227,6 +6437,10 @@ export const CreateSalaryRunSchema = z.object({
   // (dashboard, v1, MCP) gets identical errors.
   deviation_period_start: isoDate.optional(),
   deviation_period_end: isoDate.optional(),
+  // The payslip lines come finished from another system (lib/salary/
+  // external-pay-lines.ts): no pay row is derived and every line is taken as
+  // given. Set at creation only; a correction run inherits it.
+  external_pay_lines: z.boolean().optional(),
 })
 
 // One-click variant for the dashboard route: all fields optional - the route
@@ -6270,8 +6484,19 @@ export const CreateSalaryLineItemSchema = z.object({
   // verifikat by exactly its amount (the DB balance trigger then rejects the
   // booking). Every other derived type is absorbed by the base remainder and
   // stays harmless to create by hand.
-  item_type: SalaryLineItemTypeSchema.exclude(['oresavrundning']),
-  description: z.string().min(1).max(500),
+  // Required unless the line names a company pay type (pay_type_id or
+  // pay_type_code), which gives the type, and then must match it. The shared
+  // line commands (lib/salary/payslip-lines.ts) answer 400 for a line with
+  // neither.
+  item_type: SalaryLineItemTypeSchema.exclude(['oresavrundning']).optional(),
+  // Required unless the line names a pay type: its name is the default.
+  description: z.string().min(1).max(500).optional(),
+  // A company pay type (lib/salary/pay-types.ts), by id (the app) or by its
+  // code (another system): it gives the item_type and defaults description,
+  // account_number and unit_price; with a quantity and no amount the line is
+  // priced at quantity x unit_price (payslip-lines.ts). Active pay types only.
+  pay_type_id: uuid.optional(),
+  pay_type_code: SalaryPayTypeCodeSchema.optional(),
   quantity: z.number().optional(),
   unit_price: z.number().optional(),
   // Required on every row but a text row (item_type 'text', words only),
@@ -6303,6 +6528,12 @@ export const CreateSalaryLineItemSchema = z.object({
   // the salary (Semesterlagen 2 a § andra stycket), recorded in audit_log.
   // The calculation then counts the row as already paid.
   settles_variable_vacation_pay: z.boolean().optional(),
+  // The line's own dimensions ({sie_dim_no: code}, e.g. {"6": "P001"} for a
+  // project, {"1": "KS01"} for a kostnadsställe), merged over the employee's
+  // default_dimensions when the run is booked, the line winning per key
+  // (lib/salary/salary-entries.ts). The employee's avgifter, vacation accrual,
+  // pension and SLP follow the same split as the wages. A text row carries none.
+  dimensions: DimensionsBagSchema.optional(),
 })
 
 // account_number is an override only (lib/salary/account-mapping.ts): null
@@ -6354,6 +6585,11 @@ export const CreateEmployeeAbsenceRequestSchema = z.object({
   message: 'Startdatum måste vara före eller lika med slutdatum',
   path: ['date_from'],
 })
+  // Vacation is whole days (Semesterlagen 3 a §).
+  .refine((data) => data.absence_type !== 'vacation' || data.hours_per_day == null, {
+    message: 'Semester anmäls i hela dagar, utan timmar per dag',
+    path: ['hours_per_day'],
+  })
 
 export const AcceptEmployeeLoginSchema = z.object({
   token: z.string().trim().min(20).max(200),
@@ -6367,6 +6603,30 @@ export const DecideEmployeeAbsenceRequestSchema = z.object({
 export const EmployeeAbsenceRequestsQuerySchema = z.object({
   employee_id: uuid.optional(),
 })
+
+// ── Hours an employee reports through their own login ───────────────
+// (lib/salary/worked-hours-reports.ts): one day per report.
+
+export const CreateEmployeeWorkedHoursReportSchema = z
+  .object({
+    // A real calendar day: 2026-02-30 is a 400, not a failed insert.
+    work_date: saneIsoDate,
+    // The employee states the hours: no "a full scheduled day" default.
+    hours: z.number().positive().max(24),
+    // The shift, for the shift-premium rules: both or neither, as in the calendar.
+    start_time: clockTime.nullable().optional(),
+    end_time: clockTime.nullable().optional(),
+    note: z.string().trim().max(500).nullable().optional(),
+  })
+  .refine((data) => (data.start_time == null) === (data.end_time == null), {
+    message: 'Ange både start- och sluttid eller låt båda vara tomma',
+    path: ['start_time'],
+  })
+
+/** The same decision as an absence report's. */
+export const DecideEmployeeWorkedHoursReportSchema = DecideEmployeeAbsenceRequestSchema
+
+export const EmployeeWorkedHoursReportsQuerySchema = EmployeeAbsenceRequestsQuerySchema
 
 // ── Employee opening balances (payroll cutover) ─────────────────────
 //
@@ -6443,15 +6703,10 @@ const openingBalancesRefine = (
         path: ['cutover_date'],
       })
     }
+    // Whether cutover_date lies in the current or the previous year is judged
+    // in setOpeningBalancesBulk: a locked employee's stored date is kept, and
+    // a förskott edit years later re-sends it.
     const cutoverYear = Number(data.cutover_date.slice(0, 4))
-    const currentYear = stockholmYearMonth().year
-    if (cutoverYear < currentYear - 1 || cutoverYear > currentYear) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'cutover_date måste ligga i innevarande eller föregående år',
-        path: ['cutover_date'],
-      })
-    }
     if (data.ytd_tax > data.ytd_gross) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

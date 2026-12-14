@@ -115,6 +115,7 @@ const RETAINED = new Set([
   'capital_changes.created_by', // Who recorded a change of aktiekapital; the company keeps it with its registration.
   'ku31_filings.famansforetag_confirmed_by', // Who confirmed the fåmansföretag answer a KU31 filing rests on; the company keeps the record.
   'ku31_filings.last_generated_by', // Who last made the KU31 file; the company keeps the record of its filing.
+  'ku_file_identifiers.never_filed_by', // Who said a downloaded KU31 or KU20 file was never filed, so no borttag went out; the company keeps the record of its filing.
   'k10_owner_inputs.updated_by', // Who last entered an owner's K10 figures; the company keeps the record behind the underlag.
   'owner_loans.created_by', // Who registered an owner loan; the company keeps the register (the ABL 21:10 list ten years).
   'owner_loan_interest.updated_by', // Who entered a year's interest on an owner loan; the company keeps the record KU20 rests on.
@@ -127,6 +128,8 @@ const RETAINED = new Set([
   'company_attest_substitutes.user_id', // The attester a substitute stands in for; company configuration, a departed member stops counting.
   'company_attest_substitutes.substitute_user_id', // Who stands in; a departed member's attest stops counting.
   'company_attest_substitutes.created_by', // Who named the substitute; the company keeps the record.
+  'salary_payslip_checks.checked_by', // Who checked a payslip before approval (lib/salary/run-review.ts); the company keeps the record with the run.
+  'company_settings.salary_auto_run_by', // The person the month's draft salary run is created as (lib/salary/auto-run.ts); company configuration, a departed member stops counting: the job creates nothing without their membership.
   'company_capability_config.decided_by', // Who approved a package switch (a processing-rule change); the company keeps the record.
   'legal_acceptances.user_id', // Which document version a person accepted and when: the evidence of the agreement outlives the account.
   'company_grants.accepted_by', // Who accepted a rule for automatic booking (a dated processing rule); the company keeps the record.
@@ -144,6 +147,7 @@ const RETAINED = new Set([
   'self_billing_drafts.created_by', // Who saved a självfaktura draft before it is issued; the company's record (SET NULL on a hard delete).
   'company_payment_verifications.started_by', // Who created the payment provider's verification form link; the company keeps the record.
   'supplier_payee_confirmations.decided_by', // Who confirmed or rejected a supplier account; the company keeps the payment control record.
+  'pending_operation_bankid_links.decided_by', // Who decided a proposal with BankID through its link; the signature is evidence the company keeps.
   'vat_check_reviews.actor', // Who accepted or withdrew a VAT warning for a period; the company keeps the review record.
   'vat_momsredovisning_marks.actor', // Who marked a verifikat as a correction, not a momsredovisning, or withdrew it; it decides what the declaration read, the company keeps it.
   'cash_forecast_rows.created_by', // Who added a row to the liquidity forecast; company planning data, the company keeps it.
@@ -168,12 +172,14 @@ const RETAINED = new Set([
   'event_log.user_id',
   'fiscal_period_tax_adjustments.user_id',
   'ink3_underlag_inputs.updated_by', // Who last saved a förening's INK3 inputs; the company keeps the record.
+  'ink2_declaration_inputs.updated_by', // Who last saved a company's INK2 answers; the company keeps the record.
   'ne_declaration_inputs.updated_by', // Who last saved an enskild firma's NE-bilaga inputs; the company keeps the record.
   'tax_loss_carryforwards.updated_by', // Who last saved a year of the underskottsregister; the company keeps the record.
   'fiscal_periods.user_id',
   'journal_entries.user_id',
   'rattelse_actor_names.user_id', // The name of who corrected an entry, kept until that year's bevarandetid ends (BFL 5 kap. 5 §), then deleted daily.
   'journal_entry_no_doc_required.user_id',
+  'journal_entry_eu_buyers.user_id', // Who named the buyer of an EU sale on a verifikat; part of the periodisk sammanställning's basis.
   'operations.user_id',
   'payment_match_log.user_id',
   'pending_operations.user_id',
@@ -209,6 +215,7 @@ const RETAINED = new Set([
   'payment_order_events.actor_user_id',
   'payment_orders.approved_by',
   'payment_orders.cancelled_by',
+  'payment_orders.expense_claims_released_by', // Who let an executed utlägg payment's claims go: the payment's own record.
   'payment_orders.submitted_by',
   'payment_orders.user_id',
   'peppol_access.requested_by',
@@ -236,6 +243,8 @@ const RETAINED = new Set([
   // tombstone cannot sign in, so the link reaches nothing.
   'employee_absence_requests.decided_by',
   'employee_absence_requests.requested_by',
+  'employee_worked_hours_reports.decided_by',
+  'employee_worked_hours_reports.requested_by',
   'employee_logins.invited_by',
   'employee_logins.revoked_by',
   'employee_logins.user_id',
@@ -258,6 +267,7 @@ const RETAINED = new Set([
   'vacation_year_closures.closed_by',
   // Annual reports and Bolagsverket
   'annual_report_profiles.user_id',
+  'annual_report_step_approvals.approved_by', // Who approved a step of the nine-step årsredovisning: the review trail before the lock.
   'annual_report_validation_runs.user_id',
   'annual_report_versions.finalized_by',
   'annual_report_versions.user_id',

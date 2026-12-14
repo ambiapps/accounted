@@ -7,8 +7,9 @@
  * calendar. Approving writes the days through upsertAbsenceRange
  * (./absence.ts), the same path the calendar uses, so the register locks,
  * late days and run invalidation all apply; a refusal there leaves the
- * request waiting. Rejecting keeps the row, with the decision. The employee
- * may withdraw a request while it waits.
+ * request waiting (being approved, when the claim took over a lapsed one:
+ * see decideAbsenceRequest). Rejecting keeps the row, with the decision.
+ * The employee may withdraw a request while it waits.
  *
  * The employee's side runs on the service client, pinned to the link
  * resolveEmploymentForUser found from the signed-in user id, and reads and
@@ -19,13 +20,25 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { packageStartRefusal } from '@/lib/modules/package-gate'
-import { expandDateRange, upsertAbsenceRange } from './absence'
+import { assertEmployee, expandDateRange, listAbsenceDays, upsertAbsenceRange } from './absence'
 import type { AbsenceType } from './absence-types'
 import type { ResolvedEmployment } from './employee-logins'
+import { withEmployeeNames } from './employee-names'
+import { isWorkday } from './late-days'
+import { undeterminedVacationWeeks } from './register-vacation-days'
+import { approvalWriteWindow, failedWriteOutcome } from './report-claim'
+import { defaultDayHours } from './work-schedule'
 
 export type AbsenceRequestResult<T> =
   | { ok: true; data: T }
-  | { ok: false; code: string; details?: Record<string, unknown> }
+  | {
+      ok: false
+      code: string
+      details?: Record<string, unknown>
+      /** The refusal worded for this request, in place of the registry's text. */
+      messageSv?: string
+      messageEn?: string
+    }
 
 /** approving: claimed by an approver while the days are written (decideAbsenceRequest). */
 export type AbsenceRequestStatus = 'pending' | 'approving' | 'approved' | 'rejected' | 'withdrawn'
@@ -44,9 +57,14 @@ export interface AbsenceRequestRow {
   created_at: string
 }
 
-/** A request as the employer's list shows it: with the employee's name. */
+/**
+ * A request as the employer's list shows it: with the employee's name, and
+ * own when the person reading the list made it through an employee login of
+ * their own, which they do not decide (decide_employee_absence_request).
+ */
 export interface CompanyAbsenceRequestRow extends AbsenceRequestRow {
   employee_name: string
+  own: boolean
 }
 
 export interface NewAbsenceRequest {
@@ -101,6 +119,27 @@ export async function createAbsenceRequest(
   const refusal = await packageStartRefusal(service, employment.companyId, 'payroll')
   if (refusal) return { ok: false, code: 'EMPLOYEE_ABSENCE_CLOSED' }
 
+  // Vacation the salary run could not count is refused here, where the person
+  // who knows which days they work can answer (register-vacation-days.ts).
+  if (input.absence_type === 'vacation') {
+    if (!days.some(isWorkday)) return { ok: false, code: 'EMPLOYEE_ABSENCE_REQUEST_NO_WEEKDAYS' }
+    const employee = await assertEmployee(service, employment.companyId, employment.employeeId)
+    if (!employee.ok) return { ok: false, code: 'INTERNAL_ERROR' }
+    const weeks = undeterminedVacationWeeks(days, employee.data.workdays_per_week)
+    if (weeks.length > 0) {
+      return {
+        ok: false,
+        code: 'EMPLOYEE_ABSENCE_REQUEST_VACATION_HOLIDAY_WEEK',
+        messageSv:
+          `Du arbetar färre än fem dagar i veckan, och veckan från ${weeks.join(', ')} har en helgdag. ` +
+          'Anmäl den veckan för sig, med bara de dagar du skulle ha arbetat.',
+        messageEn:
+          `You work fewer than five days a week, and the week from ${weeks.join(', ')} has a public holiday. ` +
+          'Report that week on its own, with only the days you would have worked.',
+      }
+    }
+  }
+
   const note = input.note?.trim() ? input.note.trim() : null
   const { data, error } = await service
     .from('employee_absence_requests')
@@ -153,14 +192,18 @@ export async function withdrawAbsenceRequest(
   return { ok: false, code: existing ? 'EMPLOYEE_ABSENCE_REQUEST_DECIDED' : 'EMPLOYEE_ABSENCE_REQUEST_NOT_FOUND' }
 }
 
-/** The company's waiting requests (and any being approved), oldest first, optionally for one employee. Member's session. */
+/**
+ * The company's waiting requests (and any being approved), oldest first,
+ * optionally for one employee, each marked own when userId made it. Member's
+ * session.
+ */
 export async function listPendingAbsenceRequests(
   supabase: SupabaseClient,
-  args: { companyId: string; employeeId?: string },
+  args: { companyId: string; employeeId?: string; userId: string },
 ): Promise<AbsenceRequestResult<CompanyAbsenceRequestRow[]>> {
   let query = supabase
     .from('employee_absence_requests')
-    .select('id, employee_id, date_from, date_to, absence_type, hours_per_day, note, status, decided_at, decision_note, created_at')
+    .select('id, employee_id, date_from, date_to, absence_type, hours_per_day, note, status, decided_at, decision_note, created_at, requested_by')
     .eq('company_id', args.companyId)
     // An approving request is listed too: a claim whose server stopped
     // mid-way lapses and is approved again from here.
@@ -170,22 +213,14 @@ export async function listPendingAbsenceRequests(
   if (args.employeeId) query = query.eq('employee_id', args.employeeId)
   const { data, error } = await query
   if (error) return { ok: false, code: 'INTERNAL_ERROR' }
-  const rows = (data ?? []) as AbsenceRequestRow[]
-  if (rows.length === 0) return { ok: true, data: [] }
-
-  const { data: employees, error: employeesError } = await supabase
-    .from('employees')
-    .select('id, first_name, last_name')
-    .eq('company_id', args.companyId)
-    .in('id', [...new Set(rows.map((r) => r.employee_id))])
-  if (employeesError) return { ok: false, code: 'INTERNAL_ERROR' }
-  const names = new Map(
-    ((employees ?? []) as Array<{ id: string; first_name: string; last_name: string }>).map((e) => [
-      e.id,
-      `${e.first_name} ${e.last_name}`.trim(),
-    ]),
+  return withEmployeeNames(
+    supabase,
+    args.companyId,
+    ((data ?? []) as Array<AbsenceRequestRow & { requested_by: string }>).map(({ requested_by, ...row }) => ({
+      ...row,
+      own: requested_by === args.userId,
+    })),
   )
-  return { ok: true, data: rows.map((r) => ({ ...r, employee_name: names.get(r.employee_id) ?? '' })) }
 }
 
 /** What decide_employee_absence_request answers: the request after the step. */
@@ -199,6 +234,8 @@ interface DecidedRequest {
   note: string | null
   status: AbsenceRequestStatus
   decided_at: string | null
+  /** The claim took over a lapsed one, whose days may be registered: it is never released. */
+  took_over?: boolean
 }
 
 /** The registry code a refusal of decide_employee_absence_request names first in its message. */
@@ -207,6 +244,8 @@ export function decisionRefusalCode(error: { message?: string } | null): string 
   if (message.includes('EMPLOYEE_ABSENCE_REQUEST_NOT_FOUND')) return 'EMPLOYEE_ABSENCE_REQUEST_NOT_FOUND'
   if (message.includes('EMPLOYEE_ABSENCE_REQUEST_IN_PROGRESS')) return 'EMPLOYEE_ABSENCE_REQUEST_IN_PROGRESS'
   if (message.includes('EMPLOYEE_ABSENCE_REQUEST_DECIDED')) return 'EMPLOYEE_ABSENCE_REQUEST_DECIDED'
+  if (message.includes('EMPLOYEE_ABSENCE_REQUEST_DAYS_REGISTERED')) return 'EMPLOYEE_ABSENCE_REQUEST_DAYS_REGISTERED'
+  if (message.includes('EMPLOYEE_ABSENCE_REQUEST_OWN')) return 'EMPLOYEE_ABSENCE_REQUEST_OWN'
   if (message.includes('FORBIDDEN')) return 'FORBIDDEN'
   return 'INTERNAL_ERROR'
 }
@@ -247,7 +286,34 @@ async function decisionStep(
  * the days are registered (upsertAbsenceRange, an idempotent upsert), and
  * only then is the request approved. A calendar refusal (a run already read
  * the dates) releases the claim, so the request waits again and keeps no
- * days. Rejecting takes a pending request only and writes no days.
+ * days. Rejecting takes a pending request and writes no days. The person
+ * who reported the absence decides none of it, also when they write in the
+ * company (EMPLOYEE_ABSENCE_REQUEST_OWN).
+ *
+ * The days' write names the claim (upsertAbsenceRange reportClaim), and the
+ * database lets it through only while the claim is still the request's, in
+ * the write's own transaction under a share lock on the request
+ * (salary_absence_days_request_claim_held): a write that arrives after the
+ * claim lapsed, or after a colleague took it over or rejected the request,
+ * is refused (ABSENCE_CLAIM_LOST, answered as IN_PROGRESS) and writes
+ * nothing, however long the request stalled. Before that, a request that has
+ * spent a minute since asking for the claim stops on its own
+ * (approvalWriteWindow) and answers
+ * EMPLOYEE_ABSENCE_REQUEST_APPROVAL_TIMED_OUT.
+ *
+ * A write that failed may all the same have registered the days, its answer
+ * lost: the database releases no claim whose days are in the calendar as
+ * reported, and the request is approved instead (failedWriteOutcome).
+ *
+ * A claim that took over a lapsed one is never released: the lapsed claim
+ * may have registered the days before its server stopped, or may still be
+ * writing them. On a refusal it approves when every day of the request is in
+ * the calendar as reported (registeredRequestDays), and otherwise leaves the
+ * request approving and answers the refusal, or
+ * EMPLOYEE_ABSENCE_REQUEST_DAYS_KEPT when the days are there with other
+ * hours. Such a request can be rejected once its claim has lapsed too and
+ * none of its days is in the calendar; the database checks both under the
+ * row lock and answers EMPLOYEE_ABSENCE_REQUEST_DAYS_REGISTERED otherwise.
  */
 export async function decideAbsenceRequest(
   supabase: SupabaseClient,
@@ -268,6 +334,7 @@ export async function decideAbsenceRequest(
     return { ok: true, data: { id: rejected.data.id, status: 'rejected', days_registered: 0 } }
   }
 
+  const stillOnTime = approvalWriteWindow()
   const claimed = await decisionStep(service, { ...step, action: 'claim' })
   if (!claimed.ok) return claimed
   const request = claimed.data
@@ -280,12 +347,19 @@ export async function decideAbsenceRequest(
     absenceType: request.absence_type,
     hoursPerDay: request.hours_per_day ?? undefined,
     notes: request.note,
+    stillOnTime,
+    reportClaim: { reportId: request.id, claimedAt: request.decided_at ?? '' },
   })
   if (!written.ok) {
-    // No day was written (the upsert is one statement): the request waits
-    // again. Should the release itself fail, the claim lapses on its own.
-    await decisionStep(service, { ...step, action: 'release', claimedAt: request.decided_at })
-    return written
+    const outcome = await failedWriteOutcome({
+      tookOver: request.took_over === true,
+      claimLost: written.code === 'ABSENCE_CLAIM_LOST',
+      release: () => decisionStep(service, { ...step, action: 'release', claimedAt: request.decided_at }),
+      registeredCode: 'EMPLOYEE_ABSENCE_REQUEST_DAYS_REGISTERED',
+      inCalendar: () => registeredRequestDays(supabase, args.companyId, request),
+    })
+    if (outcome === 'kept') return { ok: false, code: 'EMPLOYEE_ABSENCE_REQUEST_DAYS_KEPT' }
+    if (outcome === 'refuse') return { ...written, code: absenceWriteRefusalCode(written.code) }
   }
 
   const approved = await decisionStep(service, {
@@ -295,5 +369,57 @@ export async function decideAbsenceRequest(
     note: args.note,
   })
   if (!approved.ok) return approved
-  return { ok: true, data: { id: request.id, status: 'approved', days_registered: written.data.count } }
+  const daysRegistered = written.ok ? written.data.count : requestDates(request).length
+  return { ok: true, data: { id: request.id, status: 'approved', days_registered: daysRegistered } }
+}
+
+/**
+ * The registry code for a refusal of the days' write: a write stopped past
+ * the claim's deadline and a write whose claim is no longer the request's,
+ * which the registry names for this flow; the rest (register locks, late
+ * days, the 24-hour cap, permissions) are registry codes already.
+ */
+function absenceWriteRefusalCode(code: string): string {
+  if (code === 'ABSENCE_WRITE_TOO_LATE') return 'EMPLOYEE_ABSENCE_REQUEST_APPROVAL_TIMED_OUT'
+  // Someone else holds or decided the request now: this request wrote nothing.
+  if (code === 'ABSENCE_CLAIM_LOST') return 'EMPLOYEE_ABSENCE_REQUEST_IN_PROGRESS'
+  return code
+}
+
+/** The dates an approval of the request registers: each weekday of its range, as upsertAbsenceRange writes them. */
+function requestDates(request: DecidedRequest): string[] {
+  return expandDateRange(request.date_from, request.date_to) ?? []
+}
+
+/**
+ * Whether the request's days are in the calendar as an approval writes them:
+ * its type on each of its dates (requestDates), with the reported hours, or
+ * one scheduled day of the employee when they gave none. registered when
+ * every day is there; other when every date is there but a day's hours
+ * differ; missing when a date is missing or a read fails. Member's session.
+ */
+async function registeredRequestDays(
+  supabase: SupabaseClient,
+  companyId: string,
+  request: DecidedRequest,
+): Promise<'registered' | 'other' | 'missing'> {
+  const dates = requestDates(request)
+  if (dates.length === 0) return 'missing'
+  let hours = request.hours_per_day
+  if (hours == null) {
+    const employee = await assertEmployee(supabase, companyId, request.employee_id)
+    if (!employee.ok) return 'missing'
+    hours = defaultDayHours(employee.data.hours_per_week, employee.data.workdays_per_week)
+  }
+  const listed = await listAbsenceDays(supabase, {
+    companyId,
+    employeeId: request.employee_id,
+    from: request.date_from,
+    to: request.date_to,
+    absenceType: request.absence_type,
+  })
+  if (!listed.ok) return 'missing'
+  const hoursOn = new Map(listed.data.map((day) => [day.absence_date, Number(day.hours)]))
+  if (!dates.every((date) => hoursOn.has(date))) return 'missing'
+  return dates.every((date) => hoursOn.get(date) === Number(hours)) ? 'registered' : 'other'
 }

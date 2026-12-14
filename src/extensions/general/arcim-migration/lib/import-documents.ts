@@ -17,6 +17,11 @@
  *    dedup across vouchers. This matters because a receipt linked to a posted
  *    verifikat becomes räkenskapsinformation and is undeletable
  *    (BFL 7 kap 2§ / WORM triggers).
+ *  - A Bokio upload an earlier run recorded against its file
+ *    (record_bokio_upload) is known to be on its verifikat without a
+ *    download. It used to be fetched again just to compare its content, so a
+ *    re-run of a whole archive met Bokio's rate limit and named a file that
+ *    was in place as one that could not be fetched.
  *  - Never adds to a verifikat that already carries underlag from another
  *    path (the underlag wizard, an API client, a manual upload): those are
  *    skipped without a download. Only this import's own earlier files let a
@@ -90,6 +95,18 @@
  * number against the amount when it linked the invoice: the copy goes on the
  * verifikat of that link, or on the invoice only.
  *
+ * Bokio's own PDF of each invoice and credit note the migration imported is
+ * the second Bokio source, beside the uploads (bokioSource), placed as from
+ * Visma: on the verifikat the migration linked, or on the invoice only. Its
+ * uploads are only the files behind each verifikat, so without it an old
+ * invoice the customer never uploaded a file for had no copy at all. A
+ * refusal of the invoice registers is reported, and the uploads carry on.
+ * Bokio renders an invoice only while it is in published status, so a
+ * credited invoice's copy is refused (400 operation-not-allowed), and no
+ * other endpoint of its company API serves it: that answer is kept like
+ * Fortnox's (customer-invoice-copy-refusals.ts) and the invoice is named as
+ * one to keep from Bokio.
+ *
  * Resumable: one call works through the provider's attachment list (sorted
  * by provider id so the order is stable between calls) until `timeBudgetMs`
  * is spent, then returns `partial: true` with `nextCursor` = the id of the
@@ -114,8 +131,10 @@ import {
   fetchBokioUploads,
   fetchBokioVoucherIndex,
   downloadBokioUpload,
+  downloadBokioSalesDocumentPdf,
   type BokioUpload,
 } from '@/lib/providers/bokio/attachments'
+import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import {
   FortnoxApiError,
   FortnoxClient,
@@ -173,7 +192,12 @@ import { createLogger } from '@/lib/logger'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import { recordDocumentArrival } from '@/lib/intake/arrivals'
 import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
-import { continuationCursor, type DocumentImportRunSummary } from './document-import-run'
+import {
+  continuationCursor,
+  MAX_FAILED_SAMPLES,
+  type DocumentImportRunSummary,
+  type FailedUnderlagSample,
+} from './document-import-run'
 import {
   COPY_REFUSAL_RETRY_AFTER_MS,
   copyRefusalCauses,
@@ -322,6 +346,13 @@ export interface ImportDocumentsResult {
   dryRun: boolean
   /** A few unmatched voucher labels, to aid diagnosis without dumping all. */
   unmatchedSamples: { uploadId: string; voucher: string; date: string; reason: UnmatchedReason }[]
+  /**
+   * The files behind `failed`, up to MAX_FAILED_SAMPLES per call, so the page
+   * can say which verifikat or invoice is still missing its file. A count
+   * alone left a byrå unable to find the few among thousands of verifikat
+   * without underlag, and so unable to tell that the move was complete.
+   */
+  failedSamples: FailedUnderlagSample[]
   /** Provider attachments linked to a voucher in total (all calls). */
   total: number
   /** True when the time budget ran out before the end of the list. */
@@ -356,7 +387,7 @@ export type UnmatchedReason =
   | UnresolvedRefReason
 
 /**
- * Customer invoice copies (Fortnox's or Visma's PDF of each imported invoice). Each one
+ * Customer invoice copies (Fortnox's, Visma's or Bokio's PDF of each imported invoice). Each one
  * is also in the general counts: linked and invoiceOnly in `linked`, skipped,
  * locked and failed in theirs.
  */
@@ -377,10 +408,11 @@ export interface CustomerInvoiceCopyCounts {
   /** Could not be fetched or stored (counted, not thrown). */
   failed: number
   /**
-   * Among `failed`: Fortnox answered that it will not hand this invoice out
-   * (a client error on the one invoice), in this run or in an earlier one
-   * that is still remembered (customer-invoice-copy-refusals.ts). Asking
-   * again does not help, so these are not asked on every run.
+   * Among `failed`: the provider (Fortnox, Bokio) answered that it will not
+   * hand this invoice out (a client error on the one invoice), in this run
+   * or in an earlier one that is still remembered
+   * (customer-invoice-copy-refusals.ts). Asking again does not help, so
+   * these are not asked on every run, and their failed samples say so.
    */
   refused: number
 }
@@ -422,17 +454,21 @@ interface ProviderAttachment {
   ref: AttachmentRef | null
   /** The ref needs one more provider read (resolveRef) before it is known. */
   refPending?: boolean
-  /** A migrated customer invoice whose own PDF the sweep archives (Fortnox, Visma). */
+  /** The document an earlier run recorded this very file as (Bokio uploads). */
+  recordedDocumentId?: string
+  /** A migrated customer invoice whose own PDF the sweep archives (Fortnox, Visma, Bokio). */
   customerInvoice?: CustomerInvoiceCopy
 }
 
-/** A customer invoice the migration imported from Fortnox or Visma. */
+/** A customer invoice the migration imported from Fortnox, Visma or Bokio. */
 interface CustomerInvoiceCopy {
   invoiceId: string
   /** The printed invoice number. From Fortnox also the preview's key (DocumentNumber). */
   documentNumber: string
-  /** The provider's own key for the invoice when it is not the printed number: Visma's invoice Id. */
+  /** The provider's own key for the invoice when it is not the printed number: Visma's or Bokio's invoice id. */
   providerInvoiceId?: string
+  /** Bokio: a credit note, whose PDF its own register renders. */
+  creditNote?: boolean
   /** The registration verifikat the migration linked, when it did. */
   journalEntryId: string | null
   /** The invoice already holds its imported copy: skipped before any call. */
@@ -465,9 +501,22 @@ function vismaRefusedRegister(error: unknown): boolean {
   return error instanceof VismaApiError && error.statusCode === 403
 }
 
+/**
+ * Bokio refused an invoice's or credit note's PDF for lack of rights (403).
+ * Not a BokioApiError, so the sweep does not take it for a refused
+ * connection: the copies are an addition to the uploads, and a token without
+ * the invoice scopes still brings every upload.
+ */
+class BokioInvoiceCopiesRefusedError extends Error {
+  constructor() {
+    super('BOKIO_INVOICE_COPIES_REFUSED')
+    this.name = 'BokioInvoiceCopiesRefusedError'
+  }
+}
+
 /** The provider refuses the customer invoice register, not one invoice. */
 function customerInvoiceRegisterRefused(error: unknown): boolean {
-  return isFortnoxPermissionError(error) || vismaRefusedRegister(error)
+  return isFortnoxPermissionError(error) || vismaRefusedRegister(error) || error instanceof BokioInvoiceCopiesRefusedError
 }
 
 function unreachableFrom(
@@ -480,7 +529,7 @@ function unreachableFrom(
     scope,
     reason: isFortnoxPermissionError(error)
       ? providerRefusalReason(error)
-      : vismaRefusedRegister(error)
+      : vismaRefusedRegister(error) || error instanceof BokioInvoiceCopiesRefusedError
         ? 'permission'
         : 'error',
     providerMessage: fortnoxErrorMessage(error),
@@ -534,9 +583,43 @@ function fileNameFor(
     : `${sanitized}.${ext}`
 }
 
+/**
+ * The document each Bokio upload was archived as by an earlier run, by upload
+ * id: what record_bokio_upload keeps, one document per upload for good.
+ */
+async function recordedBokioUploads(
+  supabase: SupabaseClient,
+  companyId: string,
+  accountKey: string,
+): Promise<Map<string, string>> {
+  const records = await fetchAllRows<{ id: string; source_id: string; target_id: string }>(({ from, to }) =>
+    supabase
+      .from('migration_source_records')
+      .select('id, source_id, target_id')
+      .eq('company_id', companyId)
+      .eq('provider', 'bokio')
+      .eq('account_key', accountKey)
+      .eq('resource', 'uploads')
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
+  return new Map(records.map((record) => [record.source_id, record.target_id]))
+}
+
+/**
+ * Bokio: the uploads behind each verifikat, and the customer invoices' and
+ * credit notes' own PDFs (importedCustomerInvoiceCopies). No resolveRef: a
+ * copy goes on the verifikat the migration linked the invoice to, or on the
+ * invoice only. The copies' listing and the recorded uploads are database
+ * reads; a failed one fails the call, which is retried as a whole.
+ */
 function bokioSource(
   client: BokioClient,
   resolved: ResolvedConsent,
+  supabase: SupabaseClient,
+  companyId: string,
+  /** The migration's account key for this connection (migration_source_records.account_key). */
+  accountKey: string,
 ): ProviderAttachmentSource {
   const { accessToken, providerCompanyId } = resolved
   if (!providerCompanyId) {
@@ -545,9 +628,11 @@ function bokioSource(
 
   return {
     async list() {
-      const [uploads, voucherIndex] = await Promise.all([
+      const [uploads, voucherIndex, customerInvoiceCopies, recordedUploads] = await Promise.all([
         fetchBokioUploads(client, accessToken, providerCompanyId),
         fetchBokioVoucherIndex(client, accessToken, providerCompanyId),
+        importedCustomerInvoiceCopies(supabase, companyId, 'bokio', accountKey),
+        recordedBokioUploads(supabase, companyId, accountKey),
       ])
 
       const attachments = uploads
@@ -560,11 +645,28 @@ function bokioSource(
           fileNameIsBaseName: true,
           declaredContentType: upload.contentType,
           ref: voucherIndex.get(upload.journalEntryId as string) ?? null,
+          recordedDocumentId: recordedUploads.get(upload.id),
         }))
-      return { attachments, unreachable: [] }
+      return { attachments: [...attachments, ...customerInvoiceCopies], unreachable: [] }
     },
-    download(attachment) {
-      return downloadBokioUpload(client, accessToken, providerCompanyId, attachment.fileId ?? attachment.id)
+    async download(attachment) {
+      const copy = attachment.customerInvoice
+      if (!copy) {
+        return downloadBokioUpload(client, accessToken, providerCompanyId, attachment.fileId ?? attachment.id)
+      }
+      if (!copy.providerInvoiceId) throw new Error('BOKIO_INVOICE_COPY_WITHOUT_ID')
+      try {
+        return await downloadBokioSalesDocumentPdf(
+          client,
+          accessToken,
+          providerCompanyId,
+          copy.providerInvoiceId,
+          copy.creditNote === true,
+        )
+      } catch (error) {
+        if (error instanceof BokioApiError && error.statusCode === 403) throw new BokioInvoiceCopiesRefusedError()
+        throw error
+      }
     },
   }
 }
@@ -619,6 +721,16 @@ function importedCopyReference(copy: CustomerInvoiceCopy): string {
 }
 
 /**
+ * The key a provider's refusal of a copy is kept under: the key the copy is
+ * fetched by. That is the provider's own id where it has one (Bokio: an
+ * invoice and a credit note may share a printed number), else the document
+ * number (Fortnox's DocumentNumber).
+ */
+function copyRefusalKey(copy: CustomerInvoiceCopy): string {
+  return copy.providerInvoiceId ?? copy.documentNumber
+}
+
+/**
  * One attachment per customer invoice this connection's migration imported:
  * the invoice's own PDF. Read from the migration's source records, so a
  * native invoice, or one from another connection, is never touched. Read from
@@ -626,13 +738,14 @@ function importedCopyReference(copy: CustomerInvoiceCopy): string {
  * marked so the sweep skips them without a provider call.
  *
  * Fortnox keys an invoice by its DocumentNumber, the printed number. Visma
- * keys it by its invoice Id: the printed number is read from the invoice, and
- * the Id is kept as the key the PDF is fetched by.
+ * and Bokio key it by their own invoice id: the printed number is read from
+ * the invoice, and the id is kept as the key the PDF is fetched by. Bokio
+ * renders a credit note from a register of its own, so its copy says which.
  */
 async function importedCustomerInvoiceCopies(
   supabase: SupabaseClient,
   companyId: string,
-  provider: 'fortnox' | 'visma',
+  provider: 'fortnox' | 'visma' | 'bokio',
   accountKey: string,
 ): Promise<ProviderAttachment[]> {
   const sourceRecords = await fetchAllRows<{ id: string; source_id: string; target_id: string }>(
@@ -651,7 +764,14 @@ async function importedCustomerInvoiceCopies(
 
   const sourceIdByInvoice = new Map(sourceRecords.map((record) => [record.target_id, String(record.source_id).trim()]))
   const invoiceIds = [...sourceIdByInvoice.keys()]
-  type ImportedInvoice = { id: string; status: string | null; journal_entry_id: string | null; invoice_number: string | null }
+  type ImportedInvoice = {
+    id: string
+    status: string | null
+    journal_entry_id: string | null
+    invoice_number: string | null
+    total: number | null
+    credited_invoice_id: string | null
+  }
   const invoices: ImportedInvoice[] = []
   for (let index = 0; index < invoiceIds.length; index += INVOICE_ID_CHUNK) {
     const chunk = invoiceIds.slice(index, index + INVOICE_ID_CHUNK)
@@ -659,7 +779,7 @@ async function importedCustomerInvoiceCopies(
       ...(await fetchAllRows<ImportedInvoice>(({ from, to }) =>
         supabase
           .from('invoices')
-          .select('id, status, journal_entry_id, invoice_number')
+          .select('id, status, journal_entry_id, invoice_number, total, credited_invoice_id')
           .eq('company_id', companyId)
           .in('id', chunk)
           .order('id', { ascending: true })
@@ -676,7 +796,9 @@ async function importedCustomerInvoiceCopies(
     const documentNumber = provider === 'fortnox' ? sourceId : String(invoice.invoice_number ?? '').trim()
     if (provider === 'fortnox' ? !/^\d+$/.test(documentNumber) : !documentNumber || !sourceId) continue
     attachments.push({
-      id: `${CUSTOMER_INVOICE_ATTACHMENT_PREFIX}${documentNumber}`,
+      // Bokio's id, not the printed number: its credit notes may number
+      // apart from its invoices, and the id is the sweep's cursor.
+      id: `${CUSTOMER_INVOICE_ATTACHMENT_PREFIX}${provider === 'bokio' ? sourceId : documentNumber}`,
       fileName: `Faktura ${documentNumber}.pdf`,
       fileNameIsBaseName: false,
       declaredContentType: 'application/pdf',
@@ -684,7 +806,8 @@ async function importedCustomerInvoiceCopies(
       customerInvoice: {
         invoiceId: invoice.id,
         documentNumber,
-        ...(provider === 'visma' ? { providerInvoiceId: sourceId } : {}),
+        ...(provider === 'fortnox' ? {} : { providerInvoiceId: sourceId }),
+        ...(provider === 'bokio' ? { creditNote: isCreditNoteDocument(invoice) } : {}),
         journalEntryId: invoice.journal_entry_id,
         archived: archived.has(invoice.id),
       },
@@ -968,7 +1091,7 @@ interface ExistingAttachmentRow {
 /**
  * Every document_attachments row of the company, in id order, for the dedup
  * sets each slice builds. Keyset pages: each page is the next thousand ids
- * after the last one read, a range of idx_document_attachments_company_id_id.
+ * after the last one read, a range of document_attachments_company_id_id_key.
  * The offset pages this replaces made every page fetch and sort all of the
  * company's rows again (27 pages of 26 000 rows in 7 300 heap blocks for the
  * largest archive), and a page that met a cold cache passed the 8 s
@@ -1032,6 +1155,7 @@ export async function importProviderDocuments(
     lockedPeriods: [],
     dryRun,
     unmatchedSamples: [],
+    failedSamples: [],
     total: 0,
     partial: false,
     nextCursor: null,
@@ -1046,7 +1170,7 @@ export async function importProviderDocuments(
     failed: 0,
     refused: 0,
   }
-  if (provider === 'fortnox' || provider === 'visma') result.customerInvoicePdfs = copyCounts
+  if (provider === 'fortnox' || provider === 'visma' || provider === 'bokio') result.customerInvoicePdfs = copyCounts
 
   // Unsupported providers are a no-op rather than an error
   // so a mixed-provider caller can invoke this unconditionally. The migration
@@ -1086,7 +1210,7 @@ export async function importProviderDocuments(
       : null
   const source = (): ProviderAttachmentSource =>
     provider === 'bokio'
-      ? bokioSource(bokioClient as BokioClient, resolved)
+      ? bokioSource(bokioClient as BokioClient, resolved, supabase, companyId, migrationAccountKey)
       : provider === 'visma'
         ? (visma as ProviderAttachmentSource)
         : (fortnox as ProviderAttachmentSource)
@@ -1204,6 +1328,25 @@ export async function importProviderDocuments(
       .filter((r) => r.journal_entry_id != null)
       .map((r) => [attachmentKey(r.sha256_hash, r.journal_entry_id as string), r.id]),
   )
+  const existingById = new Map(existingAttachments.map((row) => [row.id, row]))
+  /**
+   * The document that holds this attachment on that verifikat, known from what
+   * an earlier run recorded and not from a download. By the recorded file's
+   * content: after a re-sync the record keeps naming the document on the
+   * reversed copy, while the live copy holds the same content in its own.
+   */
+  const recordedOn = (
+    attachment: ProviderAttachment,
+    journalEntryId: string,
+  ): { documentId: string; sha256: string } | null => {
+    const row = attachment.recordedDocumentId ? existingById.get(attachment.recordedDocumentId) : undefined
+    if (!row) return null
+    const documentId =
+      row.journal_entry_id === journalEntryId
+        ? row.id
+        : seenAttachments.get(attachmentKey(row.sha256_hash, journalEntryId))
+    return documentId ? { documentId, sha256: row.sha256_hash } : null
+  }
   // Content an earlier run archived on a copy a re-run migration has since
   // reversed (#51). The run before the re-run recorded each Bokio upload
   // against that document, and record_bokio_upload keeps an upload's first
@@ -1238,6 +1381,20 @@ export async function importProviderDocuments(
       result.unmatchedSamples.push({ uploadId, voucher, date, reason })
     }
   }
+  // Every file counted failed is also named (up to MAX_FAILED_SAMPLES), with
+  // the date of the verifikat it was meant for when that is known.
+  const recordFailed = (
+    uploadId: string,
+    kind: FailedUnderlagSample['kind'],
+    label: string,
+    journalEntryId: string | null,
+    refused = false,
+  ) => {
+    result.failed++
+    if (result.failedSamples.length >= MAX_FAILED_SAMPLES) return
+    const date = journalEntryId ? (entryDateById.get(journalEntryId) ?? '').slice(0, 10) : ''
+    result.failedSamples.push({ uploadId, kind, label, date, journalEntryId, ...(refused ? { refused: true as const } : {}) })
+  }
 
   // Scopes Fortnox refused for supplier-invoice files in this call: the rest
   // of those files are not tried again (each would be refused the same way),
@@ -1265,6 +1422,11 @@ export async function importProviderDocuments(
     journalEntryId: string,
   ): Promise<boolean> => {
     try {
+      const recorded = recordedOn(attachment, journalEntryId)
+      if (recorded) {
+        await recordUpload(attachment.id, recorded.documentId, recorded.sha256)
+        return true
+      }
       const { bytes } = await withUnauthorizedRefresh(() =>
         source().download(attachment),
       )
@@ -1283,7 +1445,7 @@ export async function importProviderDocuments(
     }
   }
 
-  // ── Customer invoice copies (Fortnox, Visma) ──
+  // ── Customer invoice copies (Fortnox, Visma, Bokio) ──
   // Live migrated verifikat: the only ones an invoice's own link may hand its
   // copy to (isLiveCopy: never a reversed copy left by an SIE re-sync).
   const liveEntryIds = new Set(vouchers.filter(isLiveCopy).map((voucher) => voucher.id))
@@ -1303,13 +1465,14 @@ export async function importProviderDocuments(
     })
   }
 
-  // Copies Fortnox would not hand out (customer-invoice-copy-refusals.ts):
-  // the ones an earlier run was told about are counted without a call, the
-  // ones this call is told about are kept for the next run. Best effort both
-  // ways: without the memory every copy is simply asked, as before.
+  // Copies the provider would not hand out (customer-invoice-copy-refusals.ts,
+  // which decides what counts as such an answer): the ones an earlier run
+  // was told about are counted without a call, the ones this call is told
+  // about are kept for the next run. Best effort both ways: without the
+  // memory every copy is simply asked, as before.
   const copyRefusalScope = { companyId, userId, accountKey: migrationAccountKey }
   let knownCopyRefusals = new Map<string, CopyRefusal>()
-  if (provider === 'fortnox' && attachments.some((a) => a.customerInvoice && !a.customerInvoice.archived)) {
+  if (attachments.some((a) => a.customerInvoice && !a.customerInvoice.archived)) {
     try {
       knownCopyRefusals = await readCopyRefusals(supabase, companyId, migrationAccountKey, now())
     } catch (error) {
@@ -1334,15 +1497,21 @@ export async function importProviderDocuments(
     }
   }
   /**
-   * A failed copy: counted, and when Fortnox's answer is about this one
-   * invoice and final, remembered instead of logged. One line per call names
-   * the answers (below the sweep); an error per invoice per run said nothing
-   * new 297 times in two days.
+   * A failed copy: counted, and when the provider's answer is about this one
+   * invoice and final, remembered instead of logged, and named as refused. One
+   * line per call names the answers (below the sweep); an error per invoice
+   * per run said nothing new 297 times in two days.
    */
-  const copyFailed = async (copy: CustomerInvoiceCopy, error: unknown, what: string, uploadId: string) => {
-    result.failed++
-    copyCounts.failed++
+  const copyFailed = async (
+    copy: CustomerInvoiceCopy,
+    error: unknown,
+    what: string,
+    uploadId: string,
+    journalEntryId: string | null,
+  ) => {
     const refused = permanentCopyRefusal(error, now())
+    recordFailed(uploadId, 'customer_invoice', copy.documentNumber, journalEntryId, refused !== null)
+    copyCounts.failed++
     if (!refused) {
       log.error(what, error as Error, {
         uploadId,
@@ -1353,7 +1522,7 @@ export async function importProviderDocuments(
       return
     }
     copyCounts.refused++
-    newCopyRefusals.set(copy.documentNumber, refused)
+    newCopyRefusals.set(copyRefusalKey(copy), refused)
     // Kept in batches too, so a sweep that ends on a refused connection
     // still leaves most of what it learned.
     if (newCopyRefusals.size - copyRefusalsUnkept >= 50) await keepNewCopyRefusals()
@@ -1445,13 +1614,19 @@ export async function importProviderDocuments(
     if (copy.archived) {
       result.skipped++
       copyCounts.skipped++
-      if (knownCopyRefusals.has(copy.documentNumber)) settledCopies.add(copy.documentNumber)
+      if (knownCopyRefusals.has(copyRefusalKey(copy))) settledCopies.add(copyRefusalKey(copy))
       return
     }
     if (customerInvoiceCopiesRefused) return
-    // Fortnox refused this very invoice lately: counted, not asked again.
-    if (knownCopyRefusals.has(copy.documentNumber)) {
-      result.failed++
+    // The provider refused this very invoice lately: counted, not asked again.
+    if (knownCopyRefusals.has(copyRefusalKey(copy))) {
+      recordFailed(
+        attachment.id,
+        'customer_invoice',
+        copy.documentNumber,
+        copy.journalEntryId && liveEntryIds.has(copy.journalEntryId) ? copy.journalEntryId : null,
+        true,
+      )
       copyCounts.failed++
       copyCounts.refused++
       return
@@ -1467,7 +1642,7 @@ export async function importProviderDocuments(
       journalEntryId = copy.journalEntryId
     } else if (!source().resolveRef) {
       // The provider names no verifikat the import may trust on its own
-      // (Visma): without the migration's link the copy goes on the invoice.
+      // (Visma, Bokio): without the migration's link the copy goes on the invoice.
       invoiceOnlyReason = 'no_voucher_ref'
     } else {
       // The dry run spends no provider calls past the listing.
@@ -1482,7 +1657,7 @@ export async function importProviderDocuments(
           refuseCustomerInvoiceCopies(error)
           return
         }
-        await copyFailed(copy, error, 'failed to read a customer invoice voucher', attachment.id)
+        await copyFailed(copy, error, 'failed to read a customer invoice voucher', attachment.id, null)
         return
       }
       const resolution = ref
@@ -1608,7 +1783,7 @@ export async function importProviderDocuments(
         refuseCustomerInvoiceCopies(error)
         return
       }
-      await copyFailed(copy, error, 'failed to import a customer invoice copy', attachment.id)
+      await copyFailed(copy, error, 'failed to import a customer invoice copy', attachment.id, journalEntryId)
     }
   }
 
@@ -1695,7 +1870,7 @@ export async function importProviderDocuments(
           refuseSupplierInvoiceScope('supplierinvoice', error)
           continue
         }
-        result.failed++
+        recordFailed(attachment.id, 'supplier_invoice', attachment.supplierInvoiceNumber ?? '', null)
         log.error('failed to resolve a supplier invoice voucher', error as Error, {
           uploadId: attachment.id,
         })
@@ -1759,14 +1934,23 @@ export async function importProviderDocuments(
       continue
     }
 
+    const recorded = recordedOn(attachment, journalEntryId)
     if (dryRun) {
       // We can resolve the target without spending a download: count it as a
       // would-link so the preview reflects the real plan.
-      result.linked++
+      if (recorded) result.skipped++
+      else result.linked++
       continue
     }
 
     const importAttachment = async () => {
+      if (recorded) {
+        // Recorded again all the same: a supplier invoice that came in since
+        // gets its document from this record.
+        await recordUpload(attachment.id, recorded.documentId, recorded.sha256)
+        result.skipped++
+        return
+      }
       const { bytes, contentType } = await source().download(attachment)
 
       const sha256 = await computeSHA256(bytes)
@@ -1841,7 +2025,7 @@ export async function importProviderDocuments(
         throw new FortnoxDocumentScopesRequiredError(error)
       }
 
-      result.failed++
+      recordFailed(attachment.id, 'voucher', `${target.series}${target.number}`, journalEntryId)
       log.error('failed to import a receipt', error as Error, {
         uploadId: attachment.id,
         voucher: `${target.series}${target.number}`,
@@ -1865,10 +2049,11 @@ export async function importProviderDocuments(
 
   await keepNewCopyRefusals()
   if (newCopyRefusals.size > 0) {
-    // Once per call, with Fortnox's own code and sentence: what is needed to
-    // know the cause. No invoice is named.
-    log.warn('fortnox would not hand out customer invoice copies: kept, not asked again for a while', {
+    // Once per call, with the provider's own code (and Fortnox's sentence):
+    // what is needed to know the cause. No invoice is named.
+    log.warn('provider would not hand out customer invoice copies: kept, not asked again for a while', {
       companyId,
+      provider,
       refused: newCopyRefusals.size,
       retryAfterDays: COPY_REFUSAL_RETRY_AFTER_MS / 86_400_000,
       causes: copyRefusalCauses(newCopyRefusals.values()),

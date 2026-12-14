@@ -332,6 +332,14 @@ function isDatabaseAuthoredCode(code: string): boolean {
   return code.startsWith('PGRST') || ['22', '23', '42'].includes(code.slice(0, 2))
 }
 
+/** The finance lease register's refusals, each written where it is refused with the lease or the account named. */
+const FINANCE_LEASE_NAMED_REFUSALS: ReadonlySet<string> = new Set([
+  'FINANCE_LEASE_START_NOT_BOOKED',
+  'FINANCE_LEASE_STARTED_BEFORE_K3',
+  'FINANCE_LEASE_START_YEAR_BOOKED',
+  'FINANCE_LEASE_ACCOUNT_VAT',
+])
+
 /**
  * Whether `code` is registered but its entry is not in this runtime yet: in
  * the browser, a code outside FIRST_LOAD_ERROR_CODES in the moment before
@@ -844,14 +852,22 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       // same: it says why this person may not (readOnlyRefusal), and without
       // its own sentence it carries the registry's. So is a mailbox send
       // refused while sending is off, waits for the provider or was declined,
-      // and an underlag file the import kept off a verifikat because its bytes
-      // are already underlag on another (it names both).
+      // an underlag file the import kept off a verifikat because its bytes
+      // are already underlag on another (it names both), an invoice
+      // issued on a date no fiscal year covers (it names the date), a
+      // finance lease the register refuses (it names the lease or the
+      // account), and a giro payment Nordea takes from another account (it
+      // names that account).
       if (
         locale === 'en' &&
-        (structured.code === 'SALARY_RUN_VACATION_PAY_UNDETERMINED' ||
+        (FINANCE_LEASE_NAMED_REFUSALS.has(structured.code as string) ||
+          structured.code === 'SALARY_RUN_VACATION_PAY_UNDETERMINED' ||
           structured.code === 'SALARY_RUN_PAYMENT_FILE_MISSING_BANK_DETAILS' ||
           structured.code === 'DIGITAL_MAILBOX_SENDING_NOT_ACTIVE' ||
           structured.code === 'UNDERLAG_ALREADY_ELSEWHERE' ||
+          structured.code === 'INVOICE_BOOK_NO_FISCAL_PERIOD' ||
+          structured.code === 'PEPPOL_FISCAL_PERIOD_MISSING' ||
+          structured.code === 'PAYMENT_ORDERS_PLUSGIRO_ACCOUNT_REQUIRED' ||
           structured.code === 'FORBIDDEN') &&
         typeof structured.message_en === 'string' &&
         structured.message_en.trim()

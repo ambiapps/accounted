@@ -56,6 +56,7 @@ import {
   openingBalancesSplitPreview,
 } from './opening-balances'
 import {
+  salaryRunsApprove,
   salaryRunsAttachExpenseClaims,
   salaryRunsRevert,
   salaryRunsSendPayslips,
@@ -85,6 +86,23 @@ import {
   employeesWorkedDaysList,
   employeesWorkedDaysUpsert,
 } from './salary-employee-setup'
+import { salaryPayInputsDelete, salaryPayInputsList, salaryPayInputsUpsert } from './salary-pay-inputs'
+import {
+  salaryAbsenceRequestsDecide,
+  salaryAbsenceRequestsList,
+  salaryWorkedHoursReportsDecide,
+  salaryWorkedHoursReportsList,
+} from './salary-employee-reports'
+import {
+  salaryPremiumRulesCreate,
+  salaryPremiumRulesDelete,
+  salaryPremiumRulesList,
+  salaryPremiumRulesUpdate,
+  salaryRunsDelete,
+} from './salary-premium-rules'
+import { salaryCycleGet } from './salary-cycle'
+import { salaryRunsReviewGet } from './salary-run-review'
+import { salaryPayTypesCreate, salaryPayTypesList, salaryPayTypesUpdate } from './salary-pay-types'
 import { salaryRunsPaymentFilesList } from './salary-payment-files'
 import { salaryRunsPrepareBankPayment } from './salary-run-bank-payment'
 import { salaryForaReportGet } from './salary-fora-report'
@@ -97,6 +115,7 @@ import {
 import { invoicesCancel } from './invoice-cancel'
 import { invoicesLinkCreditNote } from './invoice-credit-link'
 import { invoicesUnderlagAttach, invoicesUnderlagDetach, invoicesUnderlagList } from './invoice-underlag'
+import { invoicesSendPaymentConfirmation } from './invoice-payment-confirmation'
 import { invoicesAttachmentsAttach, invoicesAttachmentsDetach, invoicesAttachmentsList } from './invoice-attachments'
 import { invoicesLatePaymentInterestGet } from './late-payment-interest'
 import {
@@ -123,6 +142,7 @@ import {
   supplierInvoicesUpdate,
   supplierInvoicesUpdateItemAccount,
 } from './supplier-invoice-actions'
+import { supplierInvoicesMatchReadyPayments } from './supplier-ready-payments'
 import {
   selfBillingDraftsCreate,
   selfBillingDraftsDelete,
@@ -149,10 +169,12 @@ import {
 } from './supplier-payment-batches'
 import {
   paymentOrdersApprove,
+  paymentOrdersAttest,
   paymentOrdersCancel,
   paymentOrdersGet,
   paymentOrdersList,
   paymentOrdersPrepare,
+  paymentOrdersRequestApproval,
   paymentOrdersUnapprove,
   paymentsAvailability,
   paymentsSigningLink,
@@ -216,10 +238,12 @@ import {
   journalEntriesRattelseLog,
   journalEntriesRedate,
   journalEntriesSetNoDocumentRequired,
+  journalEntriesSetEuSaleBuyer,
   journalEntriesSetNote,
   journalEntriesStrikeLines,
   journalEntriesUpdateDraft,
   journalEntriesCancelDraft,
+  journalEntriesPostDraft,
 } from './journal-entries'
 import { accrualSchedulesCancel, accrualSchedulesCreate, accrualSchedulesReplan } from './accrual-schedules'
 import {
@@ -251,6 +275,7 @@ import { agiFilingsMark } from './agi-filings'
 import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesList } from './deadlines'
 import { byraTasksComplete, byraTasksCreate, byraTasksRemove, byraTasksUpdate } from './byra-tasks'
 import { counterpartyTemplatesRename, counterpartyTemplatesUpdate } from './counterparty-templates'
+import { arsredovisningFiles } from './arsredovisning-files'
 import {
   arsredovisningAddSignatory,
   arsredovisningCreateVersion,
@@ -262,6 +287,8 @@ import {
   arsredovisningUpdateNarrative,
   arsredovisningValidateIxbrl,
 } from './arsredovisning'
+import { arsredovisningFile } from './arsredovisning-filing'
+import { arsredovisningStatus } from './arsredovisning-status'
 import { reportsForenklatArsbokslut } from './forenklat-arsbokslut'
 import { MEASURE_OPERATIONS } from './measures'
 import { CASH_FORECAST_OPERATIONS } from './cash-forecast'
@@ -283,7 +310,7 @@ import {
   posSalesUpdateSettings,
   posSalesVenuesList,
 } from './pos-sales'
-import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersGet, webshopOrdersList, webshopOrdersOssUnderlag } from './webshop-orders'
+import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersCreateInvoice, webshopOrdersGet, webshopOrdersImport, webshopOrdersList, webshopOrdersOssUnderlag } from './webshop-orders'
 import { SPEND_OPERATIONS_LIST } from './spend'
 import { COLLECTIONS_OPERATION_LIST } from './collections'
 import { PACKAGE_OPERATIONS } from './packages'
@@ -361,6 +388,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // salary-run-lifecycle
   salaryRunsSendPayslips,
   salaryRunsRevert,
+  // MCP only, staged: v1 :approve keeps its hand-written route over the same service
+  salaryRunsApprove,
   salaryRunsUnapprove,
   salaryRunsAttachExpenseClaims,
   // salary-run-structure (MCP only: the v1 doors are the hand-written salary-run routes)
@@ -394,6 +423,29 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   employeesRecurringLinesUpdate,
   employeesRecurringLinesDelete,
   employeesDelete,
+  // salary-pay-types (löneartsregister)
+  salaryPayTypesList,
+  salaryPayTypesCreate,
+  salaryPayTypesUpdate,
+  // salary-pay-inputs (löneunderlag from other systems)
+  salaryPayInputsList,
+  salaryPayInputsUpsert,
+  salaryPayInputsDelete,
+  // salary-employee-reports (what employees report through their own login)
+  salaryAbsenceRequestsList,
+  salaryAbsenceRequestsDecide,
+  salaryWorkedHoursReportsList,
+  salaryWorkedHoursReportsDecide,
+  // salary-premium-rules (OB and övertid rules; deleting a draft run)
+  salaryPremiumRulesList,
+  salaryPremiumRulesCreate,
+  salaryPremiumRulesUpdate,
+  salaryPremiumRulesDelete,
+  salaryRunsDelete,
+  // salary-cycle (the month's payroll as a checklist)
+  salaryCycleGet,
+  // salary-run-review (Kontroll before approval)
+  salaryRunsReviewGet,
   // invoice-booking
   invoicesBook,
   invoicesBulkBook,
@@ -408,6 +460,7 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   invoicesUnderlagList,
   invoicesUnderlagAttach,
   invoicesUnderlagDetach,
+  invoicesSendPaymentConfirmation,
   // files emailed with an invoice (its Bilagor): changed on a draft only, under invoices:draft
   invoicesAttachmentsList,
   invoicesAttachmentsAttach,
@@ -442,6 +495,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   supplierInvoicesUpdateItemAccount,
   supplierInvoicesChangeSupplier,
   supplierInvoicesMarkBankEntered,
+  // MCP only: Att bokföra's ready-made supplier payments, many under one approval
+  supplierInvoicesMatchReadyPayments,
   // self-billing-drafts (#4105)
   selfBillingDraftsList,
   selfBillingDraftsGet,
@@ -466,11 +521,15 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   supplierPaymentBatchesGet,
   supplierPaymentBatchesFile,
   supplierPaymentBatchesCancel,
-  // payment-orders (bank payments; approve is v1 only, signing is a person's act: no door starts a BankID signing)
+  // payment-orders (bank payments; signing is a person's act: no door starts a BankID signing)
   paymentOrdersList,
   paymentOrdersGet,
   paymentOrdersPrepare,
   paymentOrdersApprove,
+  // MCP only, staged: an agent approves drafts to accounts paid before (v1 keeps payment-orders.approve)
+  paymentOrdersAttest,
+  // MCP only, staged: a person approves drafts to an account nobody confirmed, with BankID or in the app
+  paymentOrdersRequestApproval,
   paymentOrdersUnapprove,
   paymentOrdersCancel,
   // Bankgiro Lookup (premium, behind OPENPAYMENTS_BANKGIRO_LOOKUP): reads only.
@@ -533,7 +592,9 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // journal-entries
   journalEntriesUpdateDraft,
   journalEntriesCancelDraft,
+  journalEntriesPostDraft,
   journalEntriesSetNote,
+  journalEntriesSetEuSaleBuyer,
   journalEntriesCorrectMetadata,
   journalEntriesStrikeLines,
   journalEntriesRedate,
@@ -590,6 +651,7 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   counterpartyTemplatesRename,
   counterpartyTemplatesUpdate,
   // arsredovisning
+  arsredovisningFiles,
   arsredovisningUpdateNarrative,
   arsredovisningUpdateCompliance,
   arsredovisningCreateVersion,
@@ -599,6 +661,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   arsredovisningRequestSignatures,
   arsredovisningRemoveSignatory,
   arsredovisningValidateIxbrl,
+  arsredovisningFile,
+  arsredovisningStatus,
   // forenklat-arsbokslut (ideell förening, BFNAR 2010:1)
   reportsForenklatArsbokslut,
   // measures: defined figures equal to their report, explained down to every line (lib/measures)
@@ -622,11 +686,14 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   posSalesDayBook,
   posSalesClearingBalance,
   posSalesFetch,
-  // webshop-orders (Shopify, WooCommerce, Zettle): read the synced rows, book one with the caller's lines,
-  // book a day and payment method as one verifikat, and the OSS underlag the booked orders add up to
+  // webshop-orders (Shopify, WooCommerce, Zettle, and stores that send their own): read the rows, send a
+  // store's orders and refunds (v1 only), book one with the caller's lines, book a day and payment method as
+  // one verifikat, and the OSS underlag the booked orders add up to
   webshopOrdersList,
   webshopOrdersGet,
+  webshopOrdersImport,
   webshopOrdersBook,
+  webshopOrdersCreateInvoice,
   webshopOrdersBookDay,
   webshopOrdersOssUnderlag,
   // spend (company card and spend platforms via Accounted Connect; connecting is browser-only, the fetch is v1 only)

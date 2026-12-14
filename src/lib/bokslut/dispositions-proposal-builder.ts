@@ -15,8 +15,17 @@ import {
   type ExistingFond,
 } from './reserves/periodiseringsfond-service'
 import { calculateOveravskrivningar } from './reserves/overavskrivningar-calculator'
-import { buildDeferredTaxProposal, closingDeficitOf } from './tax-provision/deferred-tax-service'
+import {
+  buildDeferredTaxProposal,
+  closingDeficitOf,
+  DeferredTaxClosingRateMissingError,
+  deferredTaxClosingRateWarning,
+  deferredTaxWithoutTaxPlanWarning,
+} from './tax-provision/deferred-tax-service'
 import { buildDevelopmentFundProposal } from './development-fund'
+import { pendingBalansdagRevaluation, type MissingClosingRate } from '@/lib/bookkeeping/currency-revaluation'
+import { frameworkForYear } from '@/lib/bokslut/framework-for-year'
+import { laterTaxPlanWarning } from '@/lib/bokslut/assets/building-tax'
 import { explainZeroedTax } from './zeroed-tax'
 import type {
   BolagsskattBasis,
@@ -26,10 +35,11 @@ import type {
   ProposedDisposition,
 } from './types'
 import { formatCurrency } from '@/lib/utils'
-import { roundOre } from '@/lib/money'
+import { roundOre, sumOre } from '@/lib/money'
 import type { EntityType } from '@/types'
 import { generateINK2Declaration } from '@/lib/reports/ink2/ink2-engine'
 import { priorYearDeficit, priorYearDeficitWarning } from '@/lib/reports/ink2/prior-year-deficit'
+import { schablonintaktForTaxYear } from '@/lib/reports/ink2/schablonintakt'
 import {
   computePeriodiseringsfondUppraekning,
   hasFondReversal,
@@ -57,6 +67,8 @@ export interface DispositionState {
   buildingTaxAdjustment: number
   /** First day of the fiscal year: the 4.6d uppräkning rule reads it. */
   periodStart: string
+  /** Last day of the fiscal year: with periodStart, the length the 4.6a schablonintäkt is adjusted for. */
+  periodEnd: string
   /** The company's räkenskapsår, read only when fonder were held at the year's start (4.6d). */
   taxYears: TaxYearSpan[]
 }
@@ -71,13 +83,7 @@ export async function loadDispositionState(
     readYearResult(supabase, companyId, period.id),
     loadTaxAdjustmentSnapshot(supabase, companyId, period.id, form),
     getBookedBolagsskatt(supabase, companyId, period.id),
-    listExistingPeriodiseringsfonder(
-      supabase,
-      companyId,
-      period.period_end,
-      period.period_start,
-      period.opening_balance_entry_id,
-    ),
+    listExistingPeriodiseringsfonder(supabase, companyId, period),
     loadBuildingTaxAdjustment(supabase, companyId, period),
   ])
   const heldFonder = existingFonder.some((fond) => fond.opening_balance > 0)
@@ -90,6 +96,7 @@ export async function loadDispositionState(
     existingFonder,
     buildingTaxAdjustment: Math.trunc(buildingTax.net),
     periodStart: period.period_start,
+    periodEnd: period.period_end,
     taxYears: heldFonder ? await loadTaxYearSpans(supabase, companyId) : [],
   }
 }
@@ -117,21 +124,61 @@ export function fondUppraekning(
   })
 }
 
-/** The återföringar (and the schablonintäkt on the fonder's opening balance). */
+/**
+ * INK2S 4.6a on the fonder held at the start of the year, computed as the
+ * declaration computes it (schablonintaktForTaxYear in lib/reports/ink2/
+ * schablonintakt): the closing year's rate times the fonder, adjusted for a
+ * räkenskapsår that is not twelve months (IL 30 kap. 6 a § andra stycket).
+ * A year whose length or start the rule does not settle gets none here
+ * either, with a warning; a rate missing from the table still stops the
+ * step. In the tax and in the 25 % cap base, like the uppräkning.
+ */
+export function fondSchablonintakt(
+  state: DispositionState,
+  rateOverride?: number,
+): { amount: number; warnings: string[] } {
+  // Without fonder at the start of the year the SLR table is never read; with
+  // them a rate missing from it still fails closed (resolveSchablonintaktRate).
+  const rate = resolveSchablonintaktRate(state.fiscalYear, state.existingFonder, rateOverride)
+  const base = sumOre(state.existingFonder.map((fond) => Math.max(0, fond.opening_balance)))
+  if (rate === 0 || base === 0) return { amount: 0, warnings: [] }
+  const year = schablonintaktForTaxYear(base, state.periodStart, state.periodEnd, () => rate)
+  if (!year.settled) {
+    return {
+      amount: 0,
+      warnings: [
+        year.reason === 'not_whole_months'
+          ? 'Schablonintäkten på periodiseringsfonder räknas bara ut när räkenskapsåret börjar den första dagen i en månad, slutar den sista dagen i en månad och är högst 18 månader. Bolagsskatten här är beräknad utan den.'
+          : 'Schablonintäkten på periodiseringsfonder räknas inte ut för räkenskapsår som började före 2019. Bolagsskatten här är beräknad utan den.',
+      ],
+    }
+  }
+  return {
+    amount: year.amount,
+    warnings: year.months === 12 || year.amount === 0
+      ? []
+      : [`Schablonintäkten på periodiseringsfonder är justerad för ett räkenskapsår på ${year.months} månader (${year.months}/12 av helårsbeloppet). Kontrollera beloppet.`],
+  }
+}
+
+/** The återföringar, and the schablonintäkt on the fonder's opening balance. */
 export function ateforingDispositions(
   state: DispositionState,
   options: { returns?: Record<string, number>; schablonintaktRate?: number } = {},
 ) {
-  const ateforing = proposeAteforing(state.existingFonder, {
-    returns: options.returns,
-    schablonintaktRate: resolveSchablonintaktRate(state.fiscalYear, state.existingFonder, options.schablonintaktRate),
-  })
+  const schablonintakt = fondSchablonintakt(state, options.schablonintaktRate)
+  const ateforing = proposeAteforing(state.existingFonder, { returns: options.returns })
   const pendingReturns = new Map<string, number>()
   for (const proposal of ateforing.proposals) {
     const fondLine = proposal.lines.find((line) => line.debit_amount > 0)
     if (fondLine) pendingReturns.set(fondLine.account_number, proposal.amount)
   }
-  return { ...ateforing, uppraekning: fondUppraekning(state, pendingReturns) }
+  return {
+    ...ateforing,
+    schablonintaktAmount: schablonintakt.amount,
+    schablonintaktWarnings: schablonintakt.warnings,
+    uppraekning: fondUppraekning(state, pendingReturns),
+  }
 }
 
 /** This year's avsättning already booked on its cohort account (it consumes the 25 % cap). */
@@ -219,6 +266,114 @@ export async function bolagsskattOnLedger(
   companyId: string,
   fiscalPeriodId: string,
 ): Promise<number> {
+  const { state } = await dispositionStateOnLedger(supabase, companyId, fiscalPeriodId)
+  return bolagsskattDisposition(state, { pendingResultEffect: 0, ...reserveTaxEffects(state) }).amount
+}
+
+/**
+ * The year's closing underskott as the year-end close leaves it, with no
+ * proposal pending (closingDeficitAfterClose): the loss carried forward the
+ * deferred tax step posts with (the dispositions route) and the one the K3
+ * årsredovisning holds the balance sheet against, before the close and
+ * after it. Read without the year's own bokslutsverifikation
+ * (readYearResult).
+ */
+export async function closingDeficitOnLedger(
+  supabase: SupabaseClient,
+  companyId: string,
+  fiscalPeriodId: string,
+): Promise<number> {
+  const { period, state } = await dispositionStateOnLedger(supabase, companyId, fiscalPeriodId)
+  return closingDeficitAfterClose(supabase, companyId, period, state, {
+    pendingResultEffect: 0,
+    ...reserveTaxEffects(state),
+  })
+}
+
+/**
+ * The year's closing underskott as the year-end close leaves it
+ * (closingDeficitOf): the bolagsskatt computation with `pendingResultEffect`
+ * (dispositions proposed and not posted yet) and the balansdag revaluation
+ * the close posts on the year's result after this step, while it is pending
+ * (pendingBalansdagRevaluation: the preview the close posts from, and the
+ * result effect of the stornoes it posts before it for the halves of month
+ * end pairs left standing alone). The
+ * revaluation is part of the taxable result the declaration reads, so the
+ * underskott the deferred tax step proposes and posts is the one the K3
+ * årsredovisning reads once the year is closed. After the close the ledger
+ * holds the revaluation, and a reopen's storno makes it pending again: the
+ * same figure throughout. A currency without a closing rate is left out of
+ * the preview, so the deferred tax is not posted until it has one
+ * (closingRatesMissingForDeferredTax).
+ */
+export async function closingDeficitAfterClose(
+  supabase: SupabaseClient,
+  companyId: string,
+  period: { id: string; period_end: string },
+  state: DispositionState,
+  options: { pendingResultEffect: number; schablonintaktAmount: number; uppraekningAmount?: number },
+): Promise<number> {
+  const revaluation = await pendingBalansdagRevaluation(supabase, companyId, period)
+  return closingDeficitOf(
+    bolagsskattDisposition(state, {
+      ...options,
+      pendingResultEffect:
+        options.pendingResultEffect + (revaluation?.netEffect ?? 0) + (revaluation?.monthEndRepairResultEffect ?? 0),
+    }),
+  )
+}
+
+/**
+ * The closing rates a K3 year's deferred tax waits for: those missing from
+ * the pending balansdag revaluation closingDeficitAfterClose reads. The close
+ * refuses to run without them (executeCurrencyRevaluation): monetary items in
+ * foreign currency are valued at the balansdag rate (K3 30.3) and the
+ * difference is the year's result (K3 30.6), so the revaluation it posts
+ * once the rates are published moves the underskott, and a deferred tax
+ * posted before it would not match the computation the K3 årsredovisning
+ * holds it against after the close. None once the revaluation is posted, and
+ * none in a K2 year, which has no deferred tax (the step answers that itself,
+ * DeferredTaxNotApplicableError). The proposal warns of them and the posting
+ * refuses (requireClosingRatesForDeferredTax).
+ */
+export async function closingRatesMissingForDeferredTax(
+  supabase: SupabaseClient,
+  companyId: string,
+  period: { id: string; period_end: string },
+): Promise<readonly MissingClosingRate[]> {
+  const revaluation = await pendingBalansdagRevaluation(supabase, companyId, period)
+  if (!revaluation || revaluation.missingClosingRates.length === 0) return []
+  if ((await frameworkForYear(supabase, companyId, period.id)) !== 'k3') return []
+  return revaluation.missingClosingRates
+}
+
+/**
+ * Refuse a K3 year's deferred tax while the close lacks a closing rate
+ * (closingRatesMissingForDeferredTax). The dispositions route asks before
+ * anything in its batch posts.
+ */
+export async function requireClosingRatesForDeferredTax(
+  supabase: SupabaseClient,
+  companyId: string,
+  period: { id: string; period_end: string },
+): Promise<void> {
+  const missing = await closingRatesMissingForDeferredTax(supabase, companyId, period)
+  if (missing.length > 0) throw new DeferredTaxClosingRateMissingError(missing)
+}
+
+/** The schablonintäkt and the 4.6d uppräkning of the fonder as booked, nothing proposed. */
+function reserveTaxEffects(state: DispositionState): { schablonintaktAmount: number; uppraekningAmount: number } {
+  return {
+    schablonintaktAmount: ateforingDispositions(state).schablonintaktAmount,
+    uppraekningAmount: fondUppraekning(state).amount,
+  }
+}
+
+async function dispositionStateOnLedger(
+  supabase: SupabaseClient,
+  companyId: string,
+  fiscalPeriodId: string,
+): Promise<{ period: { id: string; period_start: string; period_end: string; opening_balance_entry_id: string | null }; state: DispositionState }> {
   const { data: period, error } = await supabase
     .from('fiscal_periods')
     .select('id, period_start, period_end, opening_balance_entry_id')
@@ -227,12 +382,7 @@ export async function bolagsskattOnLedger(
     .single()
   if (error || !period) throw new Error('Fiscal period not found')
   const form = await resolveCompanyEntityType(supabase, companyId)
-  const state = await loadDispositionState(supabase, companyId, period, form)
-  return bolagsskattDisposition(state, {
-    pendingResultEffect: 0,
-    schablonintaktAmount: ateforingDispositions(state).schablonintaktAmount,
-    uppraekningAmount: fondUppraekning(state).amount,
-  }).amount
+  return { period, state: await loadDispositionState(supabase, companyId, period, form) }
 }
 
 /**
@@ -343,6 +493,7 @@ export async function buildDispositionsProposal(
     )
   }
   const ateforingTotal = ateforing.proposals.reduce((sum, p) => sum + p.amount, 0)
+  warnings.push(...ateforing.schablonintaktWarnings)
   warnings.push(...ateforing.uppraekning.warnings)
 
   const overavskrivningar = await calculateOveravskrivningar({
@@ -423,12 +574,13 @@ export async function buildDispositionsProposal(
   //   − SLP        (7533, kostnad)
   // Without this, the previewed tax ignores the avsättning (tax too high) and
   // diverges from what the sequential commit books and from ÅR/INK2.
-  const bolagsskatt = bolagsskattDisposition(state, {
+  const bolagsskattOptions = {
     pendingResultEffect:
       ateforingTotal + chosenOveravskrivningarEffect - (chosenAvsattning?.amount ?? 0) - (chosenSlp?.amount ?? 0),
     schablonintaktAmount: ateforing.schablonintaktAmount,
     uppraekningAmount: ateforing.uppraekning.amount,
-  })
+  }
+  const bolagsskatt = bolagsskattDisposition(state, bolagsskattOptions)
   const pending = pendingTaxBaseDispositions({
     ateforing: ateforing.proposals,
     overavskrivningar: overavskrivningar.proposal,
@@ -475,15 +627,27 @@ export async function buildDispositionsProposal(
   // (8940 is income tax: added back with 8900-8989 when booked by hand, and
   // this flow's own posting is year_end, outside the result), and the loss
   // carried forward it may recognise is the bolagsskatt computation's
-  // closing underskott.
+  // closing underskott as the close leaves it, its balansdag revaluation in
+  // it (closingDeficitAfterClose), read only for a K3 year.
   const deferred = await buildDeferredTaxProposal(supabase, companyId, fiscalPeriodId, {
-    closingDeficit: closingDeficitOf(bolagsskatt),
+    closingDeficit: () => closingDeficitAfterClose(supabase, companyId, period, state, bolagsskattOptions),
   })
   if (deferred?.proposal) proposals.push(deferred.proposal)
   if (deferred?.snapshot.needsInputs) {
     warnings.push(
       `Bokföringen har uppskjuten skatt (netto ${deferred.snapshot.opening} kr på 2240 och 1370) men inget underlag för uppskjuten skatt är sparat för året. Ingen uppskjuten skatt föreslås förrän underlaget är sparat, så att saldot inte återförs mot 8940 av misstag (K3 kap. 29).`,
     )
+  }
+  if (deferred && deferred.snapshot.withoutTaxPlan.length > 0) {
+    warnings.push(deferredTaxWithoutTaxPlanWarning(deferred.snapshot.withoutTaxPlan))
+  }
+  if (deferred && deferred.snapshot.laterTaxPlan.length > 0) {
+    warnings.push(laterTaxPlanWarning(deferred.snapshot.laterTaxPlan))
+  }
+  // Said before the posting refuses it, from the same check.
+  if (deferred) {
+    const missingRates = await closingRatesMissingForDeferredTax(supabase, companyId, period)
+    if (missingRates.length > 0) warnings.push(deferredTaxClosingRateWarning(missingRates))
   }
 
   // The fond för utvecklingsutgifter (K3, ÅRL 4 kap. 2 §): an equity

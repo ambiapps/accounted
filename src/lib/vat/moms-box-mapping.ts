@@ -10,6 +10,8 @@
  * https://www.skatteverket.se/foretag/moms/deklareramoms/fyllaimomsdeklarationen
  */
 
+import { ORE_ROUNDING_ACCOUNT } from '@/lib/money'
+
 /** Momsdeklaration box number */
 export type MomsBox =
   | '05'  // Momspliktig försäljning (taxable sales)
@@ -211,6 +213,31 @@ export const ACCOUNT_TO_BOX: Readonly<Record<string, MomsBox>> = Object.fromEntr
   Object.entries(VAT_ACCOUNT_TABLE).map(([account, row]) => [account, row.box]),
 )
 
+/**
+ * Class 3 accounts that are not omsättning at all and that Accounted's own
+ * flows book without moms on ordinary sales and payments: 3740 Öres- och
+ * kronutjämning (invoice and payment rounding, the momsredovisning's own
+ * rounding line) and 3960 Valutakursvinster (exchange differences on
+ * receivables and payables). Neither belongs in any ruta and no momskod fits
+ * them, so listing them in REVENUE_ACCOUNT_WITHOUT_RUTA would fire for nearly
+ * every invoicing company every period with advice that cannot be followed.
+ * Any other account that is not a sale is silenced by setting momssats 0 %.
+ */
+const NON_TURNOVER_REVENUE_ACCOUNTS: ReadonlySet<string> = new Set([
+  ORE_ROUNDING_ACCOUNT,
+  '3960',
+])
+
+/**
+ * A class 3 account the declaration needs no momskod for: a ruta sums it by
+ * its number (a declared row of VAT_ACCOUNT_TABLE, which is what ACCOUNT_RUTA
+ * holds), or it carries no omsättning.
+ */
+export function isRevenueAccountReadByNumber(account: string): boolean {
+  const row = VAT_ACCOUNT_TABLE[account]
+  return (row !== undefined && row.declared !== false) || NON_TURNOVER_REVENUE_ACCOUNTS.has(account)
+}
+
 const BASIS_ACCOUNTS: ReadonlyArray<{ account: string; kind: VatBasisKind; rate: VatBasisRate }> =
   Object.entries(VAT_ACCOUNT_TABLE).flatMap(([account, row]) => (row.basis ? [{ account, ...row.basis }] : []))
 
@@ -282,6 +309,41 @@ export const BOX_LABELS: Record<MomsBox, string> = {
 /** Get the momsdeklaration box for a BAS account number */
 export function getBoxForAccount(accountNumber: string): MomsBox | undefined {
   return ACCOUNT_TO_BOX[accountNumber]
+}
+
+/**
+ * Vinstmarginalbeskattning (VMB) on the BAS accounts, kept beside
+ * VAT_ACCOUNT_TABLE because ruta 07 is no single account's balance: it is the
+ * beskattningsunderlag, the vinstmarginal less the moms in it (80 % of the
+ * margin at 25 %), never the sales price. Skatteverket's bookkeeping guidance
+ * for normal VMB (Handledning för mervärdesskatt 2014, avsnitt 42.3.2) books the
+ * sale gross on 3211 Försäljning positiv VMB 25 %, moves the moms on the
+ * margin from 3211 to 2616, and moves the sold goods' purchase price from
+ * 1465 Lager av varor VMB to 4211 Sålda varor positiv VMB 25 %: "Det
+ * beskattningsunderlag som ska anges i ruta 07 ... kan beräknas genom att
+ * saldot på kontot Försäljning positiv VMB 25 procent minskas med kontot
+ * Sålda varor positiv VMB 25 procent". So 3211 with the VMB momskod brings
+ * 4211 into ruta 07, read on the credit side: its debit, the purchase price,
+ * lowers the box (addVmbSoldGoodsAccounts in lib/reports/vat-revenue-accounts.ts).
+ *
+ * A sale at a loss is booked on the negative pair, 3212 Försäljning negativ
+ * VMB 25 % and 4212 Sålda varor negativ VMB 25 %. A negative margin gives no
+ * underlag and is never set off against another sale's (the same section,
+ * and Skatteverket's "Vinstmarginalbeskattning av begagnade varor med mera"),
+ * so the pair reaches no ruta, 3212 with the VMB momskod included
+ * (resolveVatTreatmentRuta in ./account-vat-treatment.ts).
+ */
+const VMB_SOLD_GOODS_ACCOUNT: Readonly<Record<string, string>> = { '3211': '4211' }
+const VMB_NEGATIVE_MARGIN_ACCOUNTS: ReadonlySet<string> = new Set(['3212', '4212'])
+
+/** The BAS account a VMB sales account's sold goods are costed on (3211: 4211), or null. */
+export function vmbSoldGoodsAccount(salesAccount: string): string | null {
+  return VMB_SOLD_GOODS_ACCOUNT[salesAccount] ?? null
+}
+
+/** BAS 3212 and 4212, the negative-margin VMB pair, which no ruta reads. */
+export function isVmbNegativeMarginAccount(accountNumber: string): boolean {
+  return VMB_NEGATIVE_MARGIN_ACCOUNTS.has(accountNumber)
 }
 
 /**

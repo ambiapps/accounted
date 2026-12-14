@@ -17,10 +17,13 @@ import { saneIsoDateSchema } from '@/lib/invariants/zod'
 import { bolagetGate } from '@/lib/bolaget/gate'
 import { loadK10Year, saveK10Inputs, type K10OwnerInputs, type K10YearView } from '@/lib/bolaget/owner-tax/k10'
 import { K10_LINE_KEYS } from '@/lib/bolaget/owner-tax/k10-math'
-import { loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { ku20StatusForMember, loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { requireCompanyAdmin } from './access'
 import { createOwnerLoan, setLoanInterest, updateOwnerLoan } from '@/lib/bolaget/owner-tax/loans'
 import { loadOwnerLoansView } from '@/lib/bolaget/owner-tax/loans-view'
 import { K10InputsBody, LoanInterestBody, OwnerLoanCreateBody, OwnerLoanUpdateBody } from '@/lib/bolaget/owner-tax/schemas'
+import { KuWithdrawalOut } from '@/lib/bolaget/capital/schemas'
+import { kuWithdrawalsForApi } from '@/lib/bolaget/capital/ku-file-identifiers'
 import { DEFAULT_LOAN_ACCOUNTS, LOAN_DIRECTIONS, LOAN_EXCEPTIONS, LOAN_KINDS, LOAN_RELATIONS, LOAN_STATUSES } from '@/lib/bolaget/owner-tax/types'
 import { defineOperation, type OperationContext, type OperationOutcome } from './types'
 import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
@@ -79,6 +82,23 @@ const K10ResultOut = z.object({
   saved_space_carried_forward: z.number(),
 })
 
+const K10BlankettOut = z
+  .object({
+    blankett: z.string().describe('The blankettblock, e.g. K10-2026P4.'),
+    edition: z.string().describe('Skatteverket\'s field-name table the fields follow (SKV 269).'),
+    filoverforing_opens: z.string().describe('The day Skatteverket\'s Filöverföring takes the blankettblock\'s period (2027-01-07 for 2026P4).'),
+    fields: z.array(
+      z.object({
+        point: z.string().nullable().describe('The point on the blankett (1.1); null for the fields above section A.'),
+        code: z.string().describe('The fältkod.'),
+        label_sv: z.string(),
+        value: z.number().int().describe('Hela kronor (öre dropped), or a number of shares for 4531 and 4532.'),
+      }),
+    ),
+    owner_completes_sv: z.array(z.string()).describe('What the owner fills in on the blankett: the books do not hold it.'),
+  })
+  .describe('The result laid out as blankett K10 in hela kronor, the fields the dashboard\'s K10 SRU file holds (with the company\'s organisationsnummer, 4530). Section B is left out when there is no dividend. Null without a result, or for an inkomstår whose K10 Skatteverket has not published.')
+
 const K10YearOut = z.object({
   income_year: z.number().int(),
   supported: z.boolean(),
@@ -111,6 +131,7 @@ const K10YearOut = z.object({
         .describe('Kvalificerade andelar (IL 57:4): the owner\'s answer, or counted as qualified from cash pay the year before; value null while unknown.'),
       cost_basis: z.object({ register_amount: z.number(), contributions_amount: z.number(), amount: z.number(), complete: z.boolean(), gaps_sv: z.array(z.string()) }),
       result: K10ResultOut.nullable().describe('Null when the shares are not kvalificerade: no K10.'),
+      blankett: K10BlankettOut.nullable(),
       warnings: z.array(WARNING),
     }),
   ),
@@ -162,6 +183,7 @@ function k10ForDoors(view: K10YearView) {
       qualified: o.qualified,
       cost_basis: { register_amount: o.cost_basis.register_amount, contributions_amount: o.cost_basis.contributions_amount, amount: o.cost_basis.amount, complete: o.cost_basis.complete, gaps_sv: o.cost_basis.gaps_sv },
       result: o.result,
+      blankett: o.blankett,
       warnings: o.warnings,
     })),
     unlinked_dividend_payouts: view.unlinked_dividend_payouts,
@@ -244,6 +266,9 @@ const Ku20StatusOut = z.object({
       reason: z.enum(['personnummer_missing']).nullable(),
     }),
   ),
+  withdrawals: z
+    .array(KuWithdrawalOut)
+    .describe('Kontrolluppgifter an earlier downloaded KU20 file carried that the register no longer gives: the next file withdraws each with a borttag (field 205), unless an owner or administrator said that file was never filed.'),
   legal_person_interest: z.number(),
   contact: z.object({ name: z.string().nullable(), phone: z.string().nullable(), email: z.string().nullable() }),
   blockers: z.array(z.object({ code: z.string(), message_sv: z.string(), party_id: z.string().optional() })),
@@ -330,7 +355,7 @@ export const ku20StatusGet = defineOperation({
     useWhen: 'Before 31 January, to see whether KU20 for last year can be filed.',
     doNotUseFor: 'Getting the file: there is no machine door for it. KU31 (GET /ku31/{year}) for dividends.',
     pitfalls: ['KU20_NO_RECIPIENTS: enter the year\'s interest per loan first (POST /owner-loans/{id}/interest).'],
-    example: { response: { data: { income_year: 2026, deadline: '2027-01-31', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
+    example: { response: { data: { income_year: 2026, deadline: '2027-02-01', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
   },
   input: z.object({ income_year: YEAR.describe('The inkomstår, e.g. 2026.') }),
   output: Ku20StatusOut,
@@ -343,7 +368,13 @@ export const ku20StatusGet = defineOperation({
     visibility: 'search',
     keywords: ['ku20', 'kontrolluppgift ränta', 'ränta aktieägarlån', 'ränteinkomst', 'kontrolluppgifter'],
   },
-  run: (ctx, input) => gated(ctx, async () => ({ ok: true, data: await loadKu20Status(ctx, input.income_year) })),
+  run: (ctx, input) =>
+    gated(ctx, async () => {
+      const full = await loadKu20Status(ctx, input.income_year)
+      // Where a recipient lives goes to an owner or admin only, as on the page.
+      const status = (await requireCompanyAdmin(ctx, '')) ? ku20StatusForMember(full) : full
+      return { ok: true, data: { ...status, withdrawals: kuWithdrawalsForApi(status.withdrawals) } }
+    }),
 })
 
 // ── Writes ───────────────────────────────────────────────────────────

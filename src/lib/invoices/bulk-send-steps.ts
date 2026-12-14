@@ -17,12 +17,18 @@ export type BulkSendWay = 'email' | 'peppol' | DigitalMailboxProviderId
 export type BulkSendSkipReason =
   /** Not in the active company. */
   | 'not_found'
-  /** Neither a draft nor an unpaid faktura (paid, credited, a credit note, a quote, a proforma, a följesedel). */
+  /** Neither a draft nor an unpaid faktura (paid, credited, a credit note, a självfaktura, a quote, a proforma, a följesedel). */
   | 'not_sendable'
   /** No way the invoice can go: no email address, and no other way the card or the order names is open. */
   | 'no_way'
   /** An issued invoice Accounted already delivered (by email, e-faktura or a mailbox). */
   | 'already_sent'
+  /**
+   * An issued invoice whose way is e-post but whose copy the copy send
+   * refuses (invoiceCopyEmail): Accounted emailed no file of it, and it was
+   * not marked sent by hand in a way a fresh render may stand in for.
+   */
+  | 'no_copy'
 
 export type BulkSendStep =
   /** A draft: numbered, issued and sent this way, as the invoice editor's send. */

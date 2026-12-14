@@ -1,3 +1,5 @@
+import type { ArsredovisningUpplysningar } from './arsredovisning-upplysningar'
+import type { Ink2ConfirmedFigure } from './confirmed-figures'
 import type { EntityType } from '@/types'
 
 /**
@@ -288,6 +290,21 @@ export interface INK2Declaration {
     aretsResultat: number
   }
   companyInfo: INK2CompanyInfo
+  /**
+   * Upplysningar om årsredovisningen (SFL 31 kap. 9 §), INK2S 8040/8041
+   * (prepared with an uppdragstagare) and 8044/8045 (föremål för revision);
+   * null when not known, and then neither box of the pair is filed.
+   */
+  arsredovisningUpplysningar: ArsredovisningUpplysningar
+  /**
+   * INK2S figures the user confirms (4.17 and 4.18 värdeminskningsavdrag,
+   * 8020 and 8021, with such assets in the register; 4.20 Lån från
+   * aktieägare, 8026, for an aktiebolag; 4.21 Pensionskostnader, 8022): the
+   * proposal from the books and the confirmed amount, which alone is filed.
+   */
+  confirmedFigures: Ink2ConfirmedFigure[]
+  /** The SKV269 edition whose field table the file follows, e.g. '2026P4' (field-table.ts). */
+  fieldTableEdition: string
   warnings: string[]
   /**
    * Why the SRU file is refused: the form does not tie to the books (an
@@ -439,4 +456,27 @@ export const INK2R_RUTA_LABELS: Record<INK2RSRUCode, string> = {
   '7528': 'Skatt på årets resultat',
   '7450': 'Årets resultat (vinst)',
   '7550': 'Årets resultat (förlust)',
+}
+
+/**
+ * The labels Skatteverket changed in an edition, from that edition on; the
+ * map above holds the 2025P4 wording. Every INK2R label an edition changes
+ * has an entry here (field-table.test.ts compares the editions' tables).
+ */
+export const INK2R_RUTA_LABEL_CHANGES: Readonly<Record<string, Partial<Record<INK2RSRUCode, string>>>> = {
+  '2026P4': {
+    '7202': 'Pågående förbättringar och förskott, immateriella anläggningstillgångar',
+    '7351': 'Kontokredit (långfristig)',
+    '7360': 'Kontokredit (kortfristig)',
+  },
+}
+
+/** The ruta's label in the edition the declaration follows (INK2Declaration.fieldTableEdition). */
+export function ink2rRutaLabel(code: INK2RSRUCode, edition: string): string {
+  let label = INK2R_RUTA_LABELS[code]
+  for (const changed of Object.keys(INK2R_RUTA_LABEL_CHANGES).sort()) {
+    if (changed > edition) break
+    label = INK2R_RUTA_LABEL_CHANGES[changed][code] ?? label
+  }
+  return label
 }

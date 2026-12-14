@@ -226,7 +226,7 @@ describe('the tree', () => {
         }
         for (const link of area.settings ?? []) check(settings, lang, 'settings_nav', link.labelKey)
       }
-      for (const key of ['v3_more', 'v3_create', 'v3_search']) check(nav, lang, 'nav', key)
+      for (const key of ['v3_more', 'v3_search']) check(nav, lang, 'nav', key)
     }
     expect(missing).toEqual([])
   })
@@ -241,7 +241,7 @@ describe('the tree', () => {
     expect(labels('money')).toEqual(['Bankrader', 'Konton och saldo'])
     expect(labels('tax')).toEqual(['Moms', 'Skattekonto', 'Frister'])
     expect(labels('reports')).toEqual(['Resultat', 'Balans', 'Huvudbok', 'Nyckeltal', 'Budget', 'Fler rapporter'])
-    expect(labels('payroll')).toEqual(['Lönekörningar', 'Anställda'])
+    expect(labels('payroll')).toEqual(['Lönekörningar', 'Anställda', 'Löneunderlag'])
   })
 
   it('gives Bokföring a create button that opens the new-voucher dialog on the list', () => {

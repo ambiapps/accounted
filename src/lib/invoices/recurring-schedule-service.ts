@@ -32,7 +32,15 @@ import {
   applyRecurringPlaceholders,
   buildRecurringPlaceholderValues,
 } from '@/lib/invoices/recurring-placeholders'
-import { isTextLine } from '@/lib/invoices/recurring-schedule-items'
+import { isTextLine, splitScheduleLines, takeOneOffLines } from '@/lib/invoices/recurring-schedule-items'
+import {
+  periodBeganBeforeInvoiceMonth,
+  recurringLineAccrual,
+  type RecurringLineAccrual,
+} from '@/lib/invoices/recurring-accrual'
+import { invoiceLineAccrualRefusals } from '@/lib/bookkeeping/accruals/line-eligibility'
+import { isZeroRatedInvoiceTreatment } from '@/lib/bookkeeping/invoice-line-vat-treatment'
+import { requireAccountingMethod } from '@/lib/company/accounting-method'
 import { isBalanceSheetAccount } from '@/lib/invoices/posting-account'
 import { computeLineNet, computeLineVat } from '@/lib/bookkeeping/invoice-line-amounts'
 import { roundOre } from '@/lib/money'
@@ -46,11 +54,11 @@ import {
   restoreUnbookedDraft,
 } from '@/lib/invoices/issue-and-book-invoice'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
+import { recurringSendWay, sendRecurringInvoiceByWay, wayFailedWarning } from '@/lib/invoices/recurring-send-way'
 import { applyPaymentLinkToInvoice } from '@/lib/extensions/payment-links'
 import { getEmailService } from '@/lib/email/service'
 import { resolveInvoiceSender } from '@/lib/email/invoice-sender'
-import { hasCapability } from '@/lib/entitlements/has-capability'
-import { CAPABILITY } from '@/lib/entitlements/keys'
+import { freeEmailLimitRefusal } from '@/lib/usage/free-email'
 import { isSandboxCompany } from '@/lib/sandbox/guard'
 import {
   generateInvoiceEmailHtml,
@@ -69,6 +77,7 @@ import {
   resolveInvoiceReplyTo,
 } from '@/lib/invoices/email-recipients'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { createLogger, type Logger } from '@/lib/logger'
 import { todayIsoStockholm, invoiceDueDate } from '@/lib/dates/iso'
 import { consumerCreditApplies, consumerInvoiceTerms, isInvoiceFeeLine } from '@/lib/invoices/consumer-credit'
@@ -106,6 +115,9 @@ export interface ExecuteResult {
 /** The schedule warning when auto-send stopped before anything was issued. */
 const MANUAL_SEND_WARNING =
   'Auto-utskick misslyckades: fakturan finns som utkast och kan skickas manuellt.'
+
+/** The schedule warning when a line asked for periodisering and the invoice got none; the reason follows. */
+const NOT_ACCRUED_WARNING = 'Fakturan skapades utan periodisering'
 
 /**
  * How one auto-send ended. `sent` means the email reached the provider;
@@ -251,6 +263,13 @@ export interface ExecuteScheduleOptions {
    * and the caller must not retry the run.
    */
   onInvoiceCreated?: (invoiceId: string) => Promise<void>
+  /**
+   * A service-role client for an automatic send that goes as e-faktura or to
+   * Kivra or Billo (recurring-send-way.ts): those sends read the company's
+   * connection and access and write their delivery rows with it. The cron's
+   * client is one; "Skapa faktura nu" passes its own. Absent: `supabase`.
+   */
+  service?: SupabaseClient
 }
 
 /**
@@ -412,7 +431,10 @@ export async function executeRecurringSchedule(
   // line without a rate of its own takes the article's rate under the same
   // adoption rule. The read is company-scoped, so a link to another
   // company's article, or one deleted since, leaves the line unlinked.
-  const articles = await loadScheduleArticles(supabase, schedule.company_id, schedule.items || [])
+  // The one-off lines follow the template's, on this invoice only.
+  const { template, oneOff } = splitScheduleLines(schedule.items)
+  const allItems = [...template, ...oneOff]
+  const articles = await loadScheduleArticles(supabase, schedule.company_id, allItems)
   // The article accounts buildInvoiceWriteData would accept on a hand-written
   // line: active class 1-3 accounts of this company (a balance-sheet account
   // only on a 0 % line, checked per line below). Read before anything is
@@ -438,9 +460,10 @@ export async function executeRecurringSchedule(
   // 2. Compute amounts (mirrors POST /api/invoices). Text rows carry no
   //    amounts and never book: they are copied onto the invoice as text rows
   //    but stay out of totals, VAT and the rate gate below.
-  const allItems = (schedule.items || []).slice().sort((a, b) => a.sort_order - b.sort_order)
   const items = allItems.filter((item) => !isTextLine(item))
-  if (items.length === 0) {
+  // The template alone decides whether the schedule can bill: one-off lines
+  // by themselves are not the period's invoice.
+  if (template.every(isTextLine)) {
     throw new Error(`schedule ${schedule.id} has no billable items`)
   }
 
@@ -527,6 +550,40 @@ export async function executeRecurringSchedule(
     intervalMonths: schedule.interval_months ?? 1,
     lang: customer.language === 'en' ? 'en' : 'sv',
   })
+
+  // Periodisering: a line with accrue_to_period defers its net to the billing
+  // period this invoice covers, as a period typed on the line in the editor
+  // would. The periodisering itself is posted when the invoice is issued
+  // (createSchedulesForCustomerInvoice). What buildInvoiceWriteData refuses
+  // on a hand-written invoice (kontantmetoden, reverse charge, export), and
+  // a period that began before the invoice month, is left out here with a
+  // warning on the schedule: the sale books to revenue at once, as without
+  // the flag, and a schedule set up before the company changed method or the
+  // customer its VAT treatment still bills.
+  let lineAccrual: RecurringLineAccrual | null = null
+  let accrualWarning: string | null = null
+  if (items.some((item) => item.accrue_to_period)) {
+    // A failed read throws: the lines must be neither deferred nor booked to
+    // revenue on a guessed method.
+    const accountingMethod = requireAccountingMethod(
+      await supabase
+        .from('company_settings')
+        .select('accounting_method')
+        .eq('company_id', schedule.company_id)
+        .maybeSingle(),
+    )
+    if (accountingMethod !== 'accrual') {
+      accrualWarning = `${NOT_ACCRUED_WARNING}: periodisering kräver faktureringsmetoden.`
+    } else if (isZeroRatedInvoiceTreatment(vatRules.treatment)) {
+      accrualWarning = `${NOT_ACCRUED_WARNING}: kundens momsbehandling tillåter det inte.`
+    } else if (!schedule.period_start) {
+      accrualWarning = `${NOT_ACCRUED_WARNING}: schemat saknar Periodstart.`
+    } else if (periodBeganBeforeInvoiceMonth(schedule.period_start, invoiceDate)) {
+      accrualWarning = `${NOT_ACCRUED_WARNING}: perioden började ${schedule.period_start}, före fakturans månad. Kontrollera Periodstart i schemat.`
+    } else {
+      lineAccrual = recurringLineAccrual(schedule.period_start, schedule.interval_months ?? 1, invoiceDate)
+    }
+  }
 
   // 4. Foreign currency: fetch exchange rate.
   let exchangeRate: number | null = null
@@ -631,6 +688,18 @@ export async function executeRecurringSchedule(
     invoice = landed
   }
 
+  // 5b. The one-off lines are this invoice's from here on, before the caller
+  //     records the run: no later run bills them again, and removing the
+  //     draft, here or by a person, frees them for the next invoice.
+  if (oneOff.length > 0) {
+    const taken = await takeOneOffLines(supabase, schedule.id, invoice.id, oneOff.map((line) => line.id))
+    if (!taken.ok) {
+      const failure = new Error(`failed to take the schedule's one-off lines: ${taken.reason}`)
+      if (await removeUnnumberedDraft(supabase, opLog, invoice.id, 'its one-off lines could not be taken')) throw failure
+      throw keptOrPlain(options, invoice.id, failure)
+    }
+  }
+
   // 6. Insert items. An article's revenue account is used only where
   //    buildInvoiceWriteData would accept it on a hand-written line (see
   //    validRevenueAccounts above); otherwise the line books by VAT treatment,
@@ -655,6 +724,9 @@ export async function executeRecurringSchedule(
         article_id: null,
         article_number: null,
         revenue_account: null,
+        accrual_period_start: null,
+        accrual_period_end: null,
+        accrual_balance_account: null,
       }
     }
     const itemRate = lineRate(item)
@@ -668,6 +740,8 @@ export async function executeRecurringSchedule(
       && !(isBalanceSheetAccount(articleAccount) && itemRate > 0)
         ? articleAccount
         : null
+    const accrual =
+      item.accrue_to_period && invoiceLineAccrualRefusals(item).length === 0 ? lineAccrual : null
     return {
       invoice_id: invoice.id,
       sort_order: index,
@@ -683,6 +757,9 @@ export async function executeRecurringSchedule(
       article_id: article?.id ?? null,
       article_number: article?.article_number?.trim() || null,
       revenue_account: revenueAccount,
+      accrual_period_start: accrual?.accrual_period_start ?? null,
+      accrual_period_end: accrual?.accrual_period_end ?? null,
+      accrual_balance_account: accrual?.accrual_balance_account ?? null,
     }
   })
   const { error: itemsError } = await supabase.from('invoice_items').insert(itemRows)
@@ -741,7 +818,10 @@ export async function executeRecurringSchedule(
   }
 
   let autoSent = false
-  let warning: string | null = null
+  // A send warning never hides that the invoice was not periodiserad.
+  const withAccrualWarning = (sendWarning: string | null): string | null =>
+    [accrualWarning, sendWarning].filter(Boolean).join(' ') || null
+  let warning: string | null = accrualWarning
 
   try {
     // 9. Auto-send path. If anything below fails, we keep the invoice (an
@@ -756,22 +836,24 @@ export async function executeRecurringSchedule(
       opLog.warn('auto-send suppressed by route-level sandbox guard', {
         invoiceId: invoice.id,
       })
-      warning = MANUAL_SEND_WARNING
+      warning = withAccrualWarning(MANUAL_SEND_WARNING)
     } else if (schedule.auto_send) {
       try {
-        const outcome = await sendInvoiceFromSchedule(
+        const outcome = await autoSendRecurringInvoice(
           supabase,
+          options.service ?? supabase,
           schedule.company_id,
           schedule.user_id,
           completeInvoice as Invoice & { customer: Customer; items: InvoiceItem[] },
+          opLog,
         )
         autoSent = outcome.sent
-        warning = outcome.warning ?? (outcome.sent ? null : MANUAL_SEND_WARNING)
+        warning = withAccrualWarning(outcome.warning ?? (outcome.sent ? null : MANUAL_SEND_WARNING))
       } catch (err) {
         opLog.error('auto-send failed for recurring schedule', err as Error, {
           invoiceId: invoice.id,
         })
-        warning = `Auto-utskick misslyckades: ${err instanceof Error ? err.message : 'okänt fel'}`
+        warning = withAccrualWarning(`Auto-utskick misslyckades: ${err instanceof Error ? err.message : 'okänt fel'}`)
       }
     }
 
@@ -856,6 +938,88 @@ async function loadActivePostingAccounts(
 }
 
 /**
+ * The automatic send of a run's draft: the way the invoice list's send would
+ * take for it (recurringSendWay: the customer's Skickas som, then the
+ * company's send order, then e-post). E-faktura, Kivra and Billo go through
+ * the send the invoice page uses for them; e-post through
+ * sendInvoiceFromSchedule, as before.
+ *
+ * A way that refused before anything was issued or delivered leaves the
+ * draft as it was, numbered at most: the run then sends by e-post and the
+ * schedule says why it did not go the customer's way. A way that issued the
+ * invoice, or may have handed it on, gets no e-post as well.
+ *
+ * The number is taken before the other way's send, and invoice.created fires
+ * with it: those sends emit invoice.sent when they issue, and a receiver sees
+ * the invoice created before it is sent, as with e-post. So a run whose way
+ * refuses and whose e-post cannot go either (the customer's address removed
+ * since) leaves a numbered draft. Those sends issue the invoice in the
+ * database, so it is read back and the run's copy brought up to date (the
+ * result, the executed event, the e-post that may follow).
+ */
+async function autoSendRecurringInvoice(
+  supabase: SupabaseClient,
+  service: SupabaseClient,
+  companyId: string,
+  userId: string,
+  invoice: Invoice & { customer: Customer; items: InvoiceItem[] },
+  opLog: Logger,
+): Promise<AutoSendOutcome> {
+  const way = await recurringSendWay({ supabase, service, companyId, invoice, log: opLog })
+  if (way === 'email') return sendInvoiceFromSchedule(supabase, companyId, userId, invoice)
+
+  try {
+    await ensureInvoiceNumber(supabase, companyId, invoice)
+  } catch (err) {
+    opLog.error('failed to assign invoice number for recurring auto-send', err as Error, { invoiceId: invoice.id, way })
+    return {
+      sent: false,
+      ...(err instanceof InvoiceNumberSeriesBehindError ? { warning: `${MANUAL_SEND_WARNING} ${err.message}` } : {}),
+    }
+  }
+  await eventBus.emit({ type: 'invoice.created', payload: { invoice, companyId, userId } })
+
+  let attempt: Awaited<ReturnType<typeof sendRecurringInvoiceByWay>>
+  try {
+    attempt = await sendRecurringInvoiceByWay({ supabase, service, companyId, userId, log: opLog }, invoice.id, way)
+  } catch (err) {
+    // A read inside the send failed: how far it got is not known, so no e-post.
+    opLog.error('recurring send threw', err as Error, { invoiceId: invoice.id, way })
+    attempt = { kind: 'failed', warning: wayFailedWarning(way) }
+  }
+  const { data: current, error: readError } = await supabase
+    .from('invoices')
+    .select('*, customer:customers(*), items:invoice_items(*)')
+    .eq('id', invoice.id)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (readError || !current) {
+    // Whether the way issued it is unknown, so no e-post either.
+    opLog.error('recurring invoice could not be read back after its send', new Error(readError?.message ?? 'not found'), {
+      invoiceId: invoice.id,
+      way,
+      attempt: attempt.kind,
+    })
+    return attempt.kind === 'sent'
+      ? { sent: true, ...(attempt.warning ? { warning: attempt.warning } : {}) }
+      : { sent: false, warning: attempt.kind === 'failed' ? attempt.warning : wayFailedWarning(way) }
+  }
+  Object.assign(invoice, current)
+
+  if (attempt.kind === 'sent') return { sent: true, ...(attempt.warning ? { warning: attempt.warning } : {}) }
+  if (attempt.kind === 'failed') return { sent: false, warning: attempt.warning }
+  // A refusal the way makes before it issues anything, yet the invoice is
+  // issued: something else did it meanwhile. Nothing more is sent.
+  if (invoice.status !== 'draft') return { sent: false, warning: wayFailedWarning(way) }
+
+  const byEmail = await sendInvoiceFromSchedule(supabase, companyId, userId, invoice)
+  if (byEmail.sent) {
+    return { sent: true, warning: [attempt.reason, 'Fakturan skickades med e-post i stället.', byEmail.warning].filter(Boolean).join(' ') }
+  }
+  return { sent: false, warning: `${attempt.reason} ${byEmail.warning ?? MANUAL_SEND_WARNING}` }
+}
+
+/**
  * Render the PDF, issue the invoice (status sent + verifikat, fail closed),
  * then email it. Mirrors /api/invoices/[id]/send/route.ts but inline so we
  * don't depend on the route's auth chain.
@@ -896,11 +1060,12 @@ async function sendInvoiceFromSchedule(
     })
     return { sent: false }
   }
-  // Paywall: email sending is a paid capability. The invoice itself is still
-  // created (bookkeeping stays free); it just isn't emailed, and the schedule
+  // Every plan emails: without email_send, while the month's free emails
+  // last (lib/usage/free-email.ts). Past them the invoice is still created
+  // (bookkeeping stays free); it just isn't emailed, and the schedule
   // surfaces the standard manual-send warning (freeze-and-retain).
-  if (!(await hasCapability(supabase, companyId, CAPABILITY.email_send))) {
-    log.warn('company lacks email_send capability; recurring schedule cannot auto-send', {
+  if (await freeEmailLimitRefusal(companyId)) {
+    log.warn('the month\'s free emails are sent; recurring schedule cannot auto-send', {
       invoiceId: invoice.id,
       companyId,
     })
@@ -971,6 +1136,9 @@ async function sendInvoiceFromSchedule(
   // (after the delivery reservation, before the payment link, PDF and email
   // that print it): every stop above leaves an unnumbered draft that can be
   // deleted with no gap (crm#1285). Mutates invoice.invoice_number.
+  // A number taken before the run's e-faktura or mailbox try was announced
+  // there (autoSendRecurringInvoice).
+  const numberedBefore = Boolean(invoice.invoice_number)
   try {
     await ensureInvoiceNumber(supabase, companyId, invoice)
   } catch (err) {
@@ -988,10 +1156,12 @@ async function sendInvoiceFromSchedule(
   }
   // Numbered from here on: invoice.created, the event that drives webhooks
   // and the audit log, fires now, as it does at finalize.
-  await eventBus.emit({
-    type: 'invoice.created',
-    payload: { invoice, companyId, userId },
-  })
+  if (!numberedBefore) {
+    await eventBus.emit({
+      type: 'invoice.created',
+      payload: { invoice, companyId, userId },
+    })
+  }
 
   const items = (invoice.items || []).slice().sort((a, b) => a.sort_order - b.sort_order)
 
@@ -1043,12 +1213,20 @@ async function sendInvoiceFromSchedule(
   })
   const label = invoice.invoice_number ?? ''
   if (!issued.ok) {
-    if (issued.errorCode === 'INVOICE_MARK_SENT_BOOK_FAILED') {
+    // The verifikat was refused: by the engine, or for an invoice date no
+    // open fiscal year covers (its sentence names the date and what to do).
+    if (
+      issued.errorCode === 'INVOICE_MARK_SENT_BOOK_FAILED' ||
+      issued.errorCode === 'INVOICE_BOOK_NO_FISCAL_PERIOD' ||
+      issued.errorCode === 'PERIOD_LOCKED'
+    ) {
+      const cause = issued.messageSv ?? issued.reason ?? getErrorEntry(issued.errorCode)?.message_sv
       log.warn('recurring invoice not sent: its verifikat was refused', {
         invoiceId: invoice.id,
-        reason: issued.reason,
+        errorCode: issued.errorCode,
+        reason: cause,
       })
-      const reason = issued.reason ? ` ${issued.reason}` : ''
+      const reason = cause ? ` ${cause}` : ''
       return {
         sent: false,
         warning: `Auto-utskick stoppades: faktura ${label} kunde inte bokföras och har inte skickats till kunden.${reason} Fakturan ligger kvar som utkast: åtgärda orsaken (i schemat om den kommer därifrån) och skicka fakturan manuellt.`,

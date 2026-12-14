@@ -292,10 +292,11 @@ describe('classifyDocument', () => {
     expect(system).toMatch(/- supplier_invoice: .*recurring invoices for a subscription/)
   })
 
-  it('tells the model that a payslip is not an employment contract', () => {
+  it('tells the model that a payslip is its own type, not an employment contract', () => {
     // A payslip names the employee and the salary, as a contract does: without this line the model's choice between the two flipped with unrelated changes to the prompt.
     const system = buildClassifySystem({ name: 'Arcim Technology AB', orgNumber: '559538-6219' })
-    expect(system).toMatch(/- agreement\.employment: .*A payslip \(lönebesked, lönespecifikation\) for a pay period is not the agreement.*: classify it as other\./)
+    expect(system).toMatch(/- agreement\.employment: .*A payslip \(lönebesked, lönespecifikation\) for a pay period is not the agreement.*: classify it as payslip\./)
+    expect(system).toMatch(/- payslip: A payslip \(lönebesked, lönespecifikation\) for one employee and one pay period.*Not an employment contract/)
   })
 })
 
@@ -345,13 +346,13 @@ describe('normaliseClassification', () => {
   const valid = answer().value
 
   it('leaves a valid answer exactly as it is', () => {
-    expect(normaliseClassification(valid)).toEqual({ value: valid, raw: {} })
+    expect(normaliseClassification(valid)).toEqual({ value: valid, replacedChars: {} })
   })
 
   it('maps an off-list type to other with the label kept, and an off-list relevance to ask', () => {
     expect(normaliseClassification({ ...valid, doc_type: 'payment_notice', suggested_type: null, relevance: 'unsure' })).toEqual({
       value: { ...valid, doc_type: 'other', suggested_type: 'payment_notice', relevance: 'ask' },
-      raw: { doc_type: 'payment_notice', relevance: 'unsure' },
+      replacedChars: { doc_type: 14, relevance: 6 },
     })
     // The model's own label wins over the off-list type when it gave one.
     expect(normaliseClassification({ ...valid, doc_type: 'loan_notice', suggested_type: 'Låneavi' }).value).toMatchObject({ doc_type: 'other', suggested_type: 'Låneavi' })
@@ -360,14 +361,14 @@ describe('normaliseClassification', () => {
   it('reads a label that differs only in case or space as the listed value, without calling it a miss', () => {
     expect(normaliseClassification({ ...valid, doc_type: ' Supplier_Invoice ', relevance: 'RELEVANT' })).toEqual({
       value: { ...valid, doc_type: 'supplier_invoice', relevance: 'relevant' },
-      raw: {},
+      replacedChars: {},
     })
   })
 
   it('invents nothing for a missing field or an answer that is not an object', () => {
     const missing = { confidence: 0.5, summary: 'x' }
-    expect(normaliseClassification(missing)).toEqual({ value: missing, raw: {} })
-    expect(normaliseClassification(null)).toEqual({ value: null, raw: {} })
-    expect(normaliseClassification('other')).toEqual({ value: 'other', raw: {} })
+    expect(normaliseClassification(missing)).toEqual({ value: missing, replacedChars: {} })
+    expect(normaliseClassification(null)).toEqual({ value: null, replacedChars: {} })
+    expect(normaliseClassification('other')).toEqual({ value: 'other', replacedChars: {} })
   })
 })

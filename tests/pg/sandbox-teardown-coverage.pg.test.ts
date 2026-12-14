@@ -39,6 +39,9 @@ const OWNER_LOANS =
 const LATE_DAYS =
   'a late register day names the later salary run that deducts it (carried_to_run_id, 20261125183000), so that run is not deleted on its own; both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
 
+const PAY_INPUTS =
+  'a pay input names its pay type (never deleted, only switched off) and, when late, the later salary run that pays it (20261211130000); both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
+
 const REFUSED_ON_PURPOSE: Record<string, string> = {
   'arsredovisning_submissions.annual_report_version_id':
     'a filing sent to Bolagsverket; its WORM trail outranks a demo teardown',
@@ -77,6 +80,8 @@ const REFUSED_ON_PURPOSE: Record<string, string> = {
   'owner_loans.related_to_party_id': OWNER_LOANS,
   'salary_absence_days.carried_to_run_id': LATE_DAYS,
   'salary_worked_days.carried_to_run_id': LATE_DAYS,
+  'salary_pay_inputs.carried_to_run_id': PAY_INPUTS,
+  'salary_pay_inputs.pay_type_id': PAY_INPUTS,
   'share_register_events.counterparty_party_id': BOLAGET_REGISTERS,
   'share_register_events.from_party_id': BOLAGET_REGISTERS,
   'share_register_events.share_class_id': BOLAGET_REGISTERS,
@@ -106,7 +111,11 @@ const CONDITIONAL_DELETE_GUARDS: Record<string, string> = {
   guard_sie_held_lines: 'only while an SIE import hold is active; the teardown clears import_hold first',
   lock_cash_history_for_journal_line: 'takes a lock; raises only on lock contention',
   guard_bank_configuration_writer: 'takes the company cash-account lock; raises only on contention',
+  cash_accounts_card_admin_only:
+    'end-user JWT only, and only for a session that is not owner or admin; the cron runs as service_role and cascades run at trigger depth > 1',
   guard_bank_provider_session_claim: 'takes the bank session lock; raises only on a started revocation for INSERT/UPDATE',
+  expense_claim_bank_payment_hold:
+    'refuses only a claim a live expense_payout payment order holds; a sandbox company holds no payment order (the service refuses it)',
   unsettle_payment_order_on_supplier_payment_delete:
     'never refuses: it clears the settlement of the order the deleted row settled and returns OLD; a sandbox company holds no payment order',
   block_document_deletion:
@@ -114,6 +123,10 @@ const CONDITIONAL_DELETE_GUARDS: Record<string, string> = {
   block_sent_invoice_document_deletion:
     'only while a sent invoice_deliveries row points at the PDF; the teardown deletes deliveries first',
   remove_team_member_from_companies: 'never raises',
+  salary_run_employees_while_open:
+    'only for a request naming an x-accounted-salary-run-open or x-accounted-salary-save hold (a salary door, a calculation); the teardown names none',
+  salary_line_items_while_open:
+    'only for a request naming an x-accounted-salary-run-open or x-accounted-salary-save hold (a salary door, a calculation); the teardown names none, and cascades pass',
   arrivals_append_only:
     'refuses only while the company row exists; the teardown reaches arrivals through the companies cascade, after that row is gone',
   arrival_outputs_append_only:

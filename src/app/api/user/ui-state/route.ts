@@ -8,6 +8,7 @@ import { START_PAGE_IDS } from '@/lib/company/start-page'
 import { DOCUMENT_SPLIT_MAX, DOCUMENT_SPLIT_MIN } from '@/lib/documents/viewer/split'
 import { BOOKS_MOVE_STEPS } from '@/lib/onboarding-books/move-stop'
 import { MIGRATION_PROVIDER_IDS } from '@/lib/providers/catalog'
+import { CLIENT_SORTS } from '@/lib/clients/aggregate'
 import { toError } from '@/lib/errors/to-error'
 import { createLogger } from '@/lib/logger'
 
@@ -96,6 +97,12 @@ const BodySchema = z
     agent_questions_not_now: z
       .record(z.string().uuid(), z.string().datetime())
       .optional(),
+    // The newest mailed file not saved that this person has seen, per
+    // company: companyId -> ISO timestamp of its arrival (lib/inkorg/
+    // unsaved-arrivals). Merged per key like first_thing_closed.
+    inbox_unsaved_seen: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
     // One-time Discord invite card: when it was closed or used. Plain
     // top-level value, so the default spread below replaces it.
     discord_invite_dismissed_at: z.string().datetime().optional(),
@@ -106,6 +113,13 @@ const BodySchema = z
     // the list IS the preference.
     tx_columns: z
       .object({ hidden: z.array(z.string().max(32)).max(16).optional() })
+      .strict()
+      .optional(),
+    // Leverantörsfakturor's extra columns (lib/supplier-invoices/
+    // list-columns.ts): the ones this person switched on. Replaced whole,
+    // never merged: the list IS the preference.
+    si_columns: z
+      .object({ shown: z.array(z.string().max(32)).max(16).optional() })
       .strict()
       .optional(),
     // Favoriter (lib/navigation/favorites.ts): the hrefs of the menu rows the
@@ -122,6 +136,10 @@ const BodySchema = z
     // Verifikat list row density (components/bookkeeping/JournalEntryList).
     // Plain top-level value, replaced by the spread.
     journal_density: z.enum(['compact', 'comfortable']).optional(),
+    // The Inkorg's "Så bokförs den" fold kept open or closed (components/
+    // inkorg/use-booking-fold-memory.ts). Plain top-level value, replaced by
+    // the spread.
+    inkorg_booking_open: z.boolean().optional(),
     // Startsida per company (lib/company/start-page.ts): companyId -> the
     // page a sign-in or a company switch lands on. Merged per key like
     // first_thing_closed, so choosing for one company keeps the others.
@@ -130,6 +148,9 @@ const BodySchema = z
     // (lib/documents/viewer/split.ts). Plain top-level value, replaced by
     // the spread; null goes back to the automatic layout.
     document_split: z.number().min(DOCUMENT_SPLIT_MIN).max(DOCUMENT_SPLIT_MAX).nullable().optional(),
+    // The client list's order (Klienter, lib/clients/aggregate.ts). Plain
+    // top-level value, replaced by the spread.
+    client_sort: z.enum(CLIENT_SORTS).optional(),
   })
   .strict()
 
@@ -191,6 +212,9 @@ export async function POST(request: Request) {
       : {}),
     ...(patch.agent_questions_not_now
       ? { agent_questions_not_now: { ...current.agent_questions_not_now, ...patch.agent_questions_not_now } }
+      : {}),
+    ...(patch.inbox_unsaved_seen
+      ? { inbox_unsaved_seen: { ...current.inbox_unsaved_seen, ...patch.inbox_unsaved_seen } }
       : {}),
     ...(patch.setup_skipped
       ? { setup_skipped: { ...current.setup_skipped, ...patch.setup_skipped } }

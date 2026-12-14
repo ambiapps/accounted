@@ -23,6 +23,14 @@ vi.mock('@/lib/core/documents/supplier-invoice-underlag', () => ({ anchorSupplie
 vi.mock('@/lib/invoices/clear-settled-invoice-suggestions', () => ({ clearSettledInvoiceSuggestions: vi.fn() }))
 const mockStoredBatchSigner = vi.fn()
 vi.mock('@/lib/auth/resource-psu', () => ({ storedBatchSigner: (...args: unknown[]) => mockStoredBatchSigner(...args) }))
+// A manual payment's debit is booked once linked (manual-booking.test.ts covers the booking itself).
+const mockBookManual = vi.hoisted(() => vi.fn())
+vi.mock('../manual-booking', () => ({ bookManualOrderDebit: mockBookManual }))
+// An utlägg payment's debit books its claims paid (bank-payment-debit.test.ts covers the booking itself).
+const mockBookExpensePayout = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/composition/expense-payout-debit', () => ({
+  EXPENSE_PAYOUT_DEBIT: { id: 'expense-claims-bank-payment', module: 'expenses', book: mockBookExpensePayout },
+}))
 const NO_SIGNER = { psuId: null, ipAddress: null }
 
 import {
@@ -259,6 +267,32 @@ describe('syncPaymentOrderStatuses', () => {
       expect(events()).toContainEqual(expect.objectContaining({ payment_order_id: 'o1', event_type: 'error', detail: expect.objectContaining({ code: 'BANK_CANCEL_NOT_CONFIRMED' }) }))
     })
 
+    it('and a payment to the skattekonto it keeps that way covers nothing there, so Hem and the Skattekonto page ask for the money again', async () => {
+      // A BankID found failed days after it started, and a cancel the bank
+      // wants signed while it holds the payment unsigned (ACTC).
+      const cancelPayment = vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'ACTC' })
+      registerPaymentInitiationProvider(fakeProvider({ pollSigning: bankId('failed', 'FORMAT_ERROR'), cancelPayment }))
+      const orders = [order('tax', { purpose: 'skattekonto', supplier_invoice_id: null, amount: 7500 })]
+      const signing = held(orders)
+      // What Hem, the payment dialog, the Skattekonto page and the forecast read: the order with its signing.
+      const cover = () =>
+        skattekontoPaymentsCovering(
+          orders.map((o) => ({ ...o, signing: { status: signing.status, signing_started_at: signing.signing_started_at } })),
+          null,
+          null,
+        )
+      // Days past UNANSWERED_SIGNING_MINUTES with its BankID unfinished: no cover already.
+      expect(cover()).toBe(0)
+
+      const result = await run()
+
+      expect(result).toMatchObject({ abandoned: 1 })
+      expect(orders[0]).toMatchObject({ status: 'submitted', batch_id: 'batch-1', provider_payment_id: 'pay-tax' })
+      expect(signing.status).toBe('failed')
+      // The stop never makes it count again: nothing signs it, and the bank pays nothing unsigned.
+      expect(cover()).toBe(0)
+    })
+
     it('never cancels a signing whose BankID finalised while the bank still answers RCVD: it is signed, and the bank is confirming it', async () => {
       const provider = fakeProvider({ pollSigning: bankId('finalised') })
       registerPaymentInitiationProvider(provider)
@@ -439,10 +473,20 @@ describe('syncPaymentOrderStatuses', () => {
         registerPaymentInitiationProvider(provider)
         const orders = [order('o1', { purpose: 'skattekonto', supplier_invoice_id: null })]
         const signing = held(orders, minutesAgo(8 * 24 * 60))
+        // What Hem, the payment dialog, the Skattekonto page and the forecast read: the order with its signing.
+        const cover = () =>
+          skattekontoPaymentsCovering(
+            orders.map((o) => ({ ...o, signing: { status: signing.status, signing_started_at: signing.signing_started_at, created_at: signing.created_at } })),
+            null,
+            null,
+          )
+        expect(cover()).toBe(0)
 
         const result = await run()
 
         expect(result).toMatchObject({ abandoned: 1, signedLate: 0, moved: 0 })
+        // Back in submitted it is as unsigned as it was: the skattekonto is not covered again.
+        expect(cover()).toBe(0)
         expect(provider.pollSigning).toHaveBeenCalledTimes(1)
         expect(provider.cancelPayment).not.toHaveBeenCalled()
         expect(db.findCalls('rpc:release_payment_order', 'rpc')).toEqual([])
@@ -540,6 +584,7 @@ describe('syncPaymentOrderStatuses', () => {
           const cover = () =>
             skattekontoPaymentsCovering(
               orders.map((o) => ({ ...o, signing: { status: signing.status, signing_started_at: signing.signing_started_at } })),
+              null,
               null,
             )
 
@@ -882,7 +927,71 @@ describe('syncPaymentOrderStatuses: the link sweep for orders without an invoice
         expect.objectContaining({ event_type: 'matched', from_status: 'awaiting_signature', to_status: 'executed', provider_status: 'RCVD' }),
       )
       expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+      expect(mockBookManual).not.toHaveBeenCalled()
       expect(db.findCalls('transactions', 'update')).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('books the debit of a manual payment against its counter account once it links it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T08:00:00Z'))
+    try {
+      seedRcvd()
+      const manual = rcvdTaxOrder({ purpose: 'manual', payee_source: 'manual', reference_type: 'message', reference: 'Amortering', counter_account: '2393' })
+      db.setTable('payment_orders', [
+        { data: [manual] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+        { data: [] },
+        { data: [manual] },
+        { data: manual },
+        { data: [] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+      ])
+      db.setTable('transactions', [{ data: [rcvdTaxDebit({ journal_entry_id: null })] }, { data: rcvdTaxDebit({ journal_entry_id: null }) }])
+      mockBookManual.mockResolvedValueOnce({ ok: true, journalEntryId: 'je-1' })
+
+      const result = await run()
+
+      expect(result).toMatchObject({ linkedByDebit: 1, errors: 0 })
+      expect(mockBookManual).toHaveBeenCalledWith(db.supabase, {
+        order: expect.objectContaining({ id: RCVD_TAX.orderId, purpose: 'manual' }),
+        transaction: expect.objectContaining({ id: RCVD_TAX.transactionId }),
+        log,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('books the claims of an utlägg payment paid once it links its debit', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T08:00:00Z'))
+    try {
+      seedRcvd()
+      const utlagg = rcvdTaxOrder({ purpose: 'expense_payout', payee_source: 'employee', reference_type: 'message', reference: 'Utlägg' })
+      db.setTable('payment_orders', [
+        { data: [utlagg] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+        { data: [] },
+        { data: [utlagg] },
+        { data: utlagg },
+        { data: [] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+      ])
+      db.setTable('transactions', [{ data: [rcvdTaxDebit({ journal_entry_id: null })] }, { data: rcvdTaxDebit({ journal_entry_id: null }) }])
+      mockBookExpensePayout.mockResolvedValueOnce({ ok: true, journalEntryId: 'je-1' })
+
+      const result = await run()
+
+      expect(result).toMatchObject({ linkedByDebit: 1, errors: 0 })
+      expect(mockBookExpensePayout).toHaveBeenCalledWith(db.supabase, {
+        order: expect.objectContaining({ id: RCVD_TAX.orderId, purpose: 'expense_payout' }),
+        transaction: expect.objectContaining({ id: RCVD_TAX.transactionId }),
+        log,
+      })
+      expect(mockBookManual).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
     }

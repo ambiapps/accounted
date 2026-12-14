@@ -314,6 +314,28 @@ describe('POST /api/user/ui-state', () => {
     expect((await POST(request({ agent_questions_not_now: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
   })
 
+  it('merges inbox_unsaved_seen per company: seeing one company\'s unsaved mail keeps the mark of another', async () => {
+    enqueue({
+      data: { ui_state: { inbox_unsaved_seen: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' } } },
+    })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: { inbox_unsaved_seen: Record<string, string> } } }>(
+      await POST(request({ inbox_unsaved_seen: { '22222222-2222-4222-8222-222222222222': '2026-12-05T14:32:07.123Z' } })),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.inbox_unsaved_seen).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-05T14:32:07.123Z',
+    })
+  })
+
+  it('returns 400 when inbox_unsaved_seen has a key that is not a company UUID, or a value that is not a timestamp', async () => {
+    expect((await POST(request({ inbox_unsaved_seen: { 'not-a-uuid': '2026-12-05T14:32:07.123Z' } }))).status).toBe(400)
+    expect((await POST(request({ inbox_unsaved_seen: { '11111111-1111-4111-8111-111111111111': 'today' } }))).status).toBe(400)
+  })
+
   it('returns 400 when hem_questions_passed has a key that is not a company UUID', async () => {
     const res = await POST(request({ hem_questions_passed: { 'not-a-uuid': '2026-11-25T09:00:00.000Z' } }))
     expect(res.status).toBe(400)
@@ -465,6 +487,23 @@ describe('POST /api/user/ui-state', () => {
     expect(res.status).toBe(400)
   })
 
+  it('stores the Leverantörsfakturor column list whole, beside the Transaktioner one', async () => {
+    enqueue({ data: { ui_state: { tx_columns: { hidden: ['date'] }, si_columns: { shown: ['ocr', 'vat'] } } } })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ si_columns: { shown: ['invoice_date'] } })),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state).toEqual({ tx_columns: { hidden: ['date'] }, si_columns: { shown: ['invoice_date'] } })
+  })
+
+  it('returns 400 on unknown si_columns keys', async () => {
+    const res = await POST(request({ si_columns: { hidden: ['ocr'] } }))
+    expect(res.status).toBe(400)
+  })
+
   it('stores the Discord invite dismissal beside the existing keys', async () => {
     enqueue({ data: { ui_state: { tx_columns: { hidden: ['date'] } } } })
     enqueue({ data: null })
@@ -517,6 +556,50 @@ describe('POST /api/user/ui-state', () => {
 
   it('returns 400 on an unknown journal_density value', async () => {
     const res = await POST(request({ journal_density: 'tiny' }))
+    expect(res.status).toBe(400)
+  })
+
+  it('keeps the Inkorg booking fold open or closed beside the existing keys', async () => {
+    enqueue({ data: { ui_state: { journal_density: 'compact' } } })
+    enqueue({ data: null })
+    const open = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ inkorg_booking_open: true })),
+    )
+    expect(open.status).toBe(200)
+    expect(open.body.data.ui_state).toEqual({ journal_density: 'compact', inkorg_booking_open: true })
+
+    enqueue({ data: { ui_state: { journal_density: 'compact', inkorg_booking_open: true } } })
+    enqueue({ data: null })
+    const closed = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ inkorg_booking_open: false })),
+    )
+    expect(closed.body.data.ui_state).toEqual({ journal_density: 'compact', inkorg_booking_open: false })
+  })
+
+  it('returns 400 when inkorg_booking_open is not a boolean', async () => {
+    const res = await POST(request({ inkorg_booking_open: 'open' }))
+    expect(res.status).toBe(400)
+  })
+
+  it('stores the client list order beside the existing keys, and changes it', async () => {
+    enqueue({ data: { ui_state: { journal_density: 'compact' } } })
+    enqueue({ data: null })
+    const byNumber = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ client_sort: 'client_number' })),
+    )
+    expect(byNumber.status).toBe(200)
+    expect(byNumber.body.data.ui_state).toEqual({ journal_density: 'compact', client_sort: 'client_number' })
+
+    enqueue({ data: { ui_state: { journal_density: 'compact', client_sort: 'client_number' } } })
+    enqueue({ data: null })
+    const urgent = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ client_sort: 'urgent' })),
+    )
+    expect(urgent.body.data.ui_state).toEqual({ journal_density: 'compact', client_sort: 'urgent' })
+  })
+
+  it('returns 400 on an unknown client_sort value', async () => {
+    const res = await POST(request({ client_sort: 'deadline' }))
     expect(res.status).toBe(400)
   })
 

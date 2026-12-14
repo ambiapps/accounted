@@ -120,6 +120,9 @@ export const SESSION_SEGMENT_PACKAGES: Readonly<Record<string, SwitchablePackage
   documents: null,
   extensions: null,
   grants: null,
+  // A person's BankID decision on a proposal through its link
+  // (lib/pending-operations/bankid-link): an approval, like pending-operations.
+  godkann: null,
   import: null,
   kpi: null,
   legal: null,
@@ -177,6 +180,7 @@ export const EXTENSION_PACKAGES: Readonly<Record<string, SwitchablePackageId | n
   'cloud-backup': null,
   email: null,
   'mcp-server': null,
+  bolagsverket: null,
   skatteverket: null,
   tic: null,
 })
@@ -240,16 +244,19 @@ const CUSTOMER_INVOICES: PackageDoors = {
     'POST /api/sales-orders',
     'POST /api/sales-orders/:id/create-invoice',
     'POST /api/webshop-orders/:id/create-invoice',
+    'op:webshop-orders.create-invoice',
     'POST /api/v1/companies/:companyId/invoices',
     'POST /api/v1/companies/:companyId/invoices/bulk-create',
     'op:recurring-invoice-schedules.create',
     'mcp:gnubok_convert_invoice',
     'mcp:gnubok_create_invoice',
+    'mcp:gnubok_create_self_billed_invoice',
     'mcp:gnubok_create_invoice_from_sales_order',
     'mcp:gnubok_create_sales_order',
     'mcp:gnubok_register_booked_invoice',
     'pending:convert_invoice',
     'pending:create_invoice',
+    'pending:create_self_billed_invoice',
     'pending:create_invoice_from_sales_order',
     'pending:create_sales_order',
   ],
@@ -328,8 +335,11 @@ const CUSTOMER_INVOICES: PackageDoors = {
     'POST /api/rot-rut/payout-requests/:id/settle',
     'DELETE /api/sales-orders/:id',
     'PATCH /api/sales-orders/:id',
+    // Emails the customer an order already confirmed; creates nothing.
+    'POST /api/sales-orders/:id/confirmation/send',
     'POST /api/sales-orders/:id/deliver',
     'POST /api/sales-orders/:id/transition',
+    'POST /api/v1/companies/:companyId/articles',
     'POST /api/v1/companies/:companyId/customers',
     'DELETE /api/v1/companies/:companyId/customers/:id',
     'PATCH /api/v1/companies/:companyId/customers/:id',
@@ -359,6 +369,7 @@ const CUSTOMER_INVOICES: PackageDoors = {
     // A set-off of two invoices already issued and registered.
     'op:invoices.setoff.book',
     'op:invoices.send-peppol',
+    'op:invoices.send-payment-confirmation',
     'op:invoices.underlag.attach',
     'op:invoices.underlag.detach',
     // Files on a draft already there; sends nothing.
@@ -413,7 +424,11 @@ const SUPPLIER_INVOICES_AND_PAYMENTS: PackageDoors = {
     'POST /api/payments/orders',
     'POST /api/payments/orders/:id/cancel',
     'POST /api/payments/orders/:id/resolve',
+    'POST /api/payments/orders/:id/release-claims',
     'POST /api/payments/orders/approve',
+    // Pays expense claims already registered, as the payout button does.
+    'POST /api/payments/orders/expense-payout',
+    'POST /api/payments/orders/manual',
     'POST /api/payments/orders/skattekonto',
     'POST /api/payments/orders/unapprove',
     'POST /api/payments/signing',
@@ -435,6 +450,7 @@ const SUPPLIER_INVOICES_AND_PAYMENTS: PackageDoors = {
     'POST /api/supplier-invoices/:id/mark-paid',
     'POST /api/supplier-invoices/:id/payee',
     'POST /api/supplier-invoices/:id/reject',
+    'POST /api/supplier-invoices/:id/setoff',
     'POST /api/supplier-invoices/:id/uncredit',
     'POST /api/supplier-invoices/:id/unlink-voucher',
     'PUT /api/supplier-invoices/attest-policy',
@@ -457,8 +473,10 @@ const SUPPLIER_INVOICES_AND_PAYMENTS: PackageDoors = {
     'DELETE /api/v1/companies/:companyId/suppliers/:id',
     'POST /api/v1/companies/:companyId/suppliers/bulk-create',
     'op:payment-orders.approve',
+    'op:payment-orders.attest',
     'op:payment-orders.cancel',
     'op:payment-orders.prepare',
+    'op:payment-orders.request-approval',
     'op:payment-orders.unapprove',
     'op:payment-signing-links.create',
     'op:payments.verification-start',
@@ -469,6 +487,7 @@ const SUPPLIER_INVOICES_AND_PAYMENTS: PackageDoors = {
     'op:supplier-invoices.change-supplier',
     'op:supplier-invoices.delete',
     'op:supplier-invoices.mark-bank-entered',
+    'op:supplier-invoices.match-ready-payments',
     'op:supplier-invoices.reject',
     'op:supplier-invoices.self-billing-drafts.delete',
     'op:supplier-invoices.self-billing-drafts.issue',
@@ -604,8 +623,12 @@ const PAYROLL: PackageDoors = {
   ],
   continue: [
     'POST /api/salary/absence-requests/:id/decision',
+    'POST /api/salary/worked-hours-reports/:id/decision',
     'DELETE /api/salary/employees/:id/absence-login',
     'POST /api/salary/employees',
+    // The employee register read from a file: employees made and updated like POST/PATCH above.
+    'POST /api/import/employees/parse',
+    'POST /api/import/employees/execute',
     'DELETE /api/salary/employees/:id',
     'PATCH /api/salary/employees/:id',
     'DELETE /api/salary/employees/:id/absence',
@@ -617,6 +640,15 @@ const PAYROLL: PackageDoors = {
     'POST /api/salary/premium-rules',
     'DELETE /api/salary/premium-rules/:id',
     'PATCH /api/salary/premium-rules/:id',
+    'POST /api/salary/pay-types',
+    'PATCH /api/salary/pay-types/:id',
+    // A pay file read into the registers, the register's rows and the code
+    // mappings the import keeps: register writes like absence and worked hours.
+    'POST /api/salary/pay-import',
+    'POST /api/salary/pay-import/preview',
+    'DELETE /api/salary/pay-inputs',
+    'PATCH /api/salary/pay-code-maps/:id',
+    'DELETE /api/salary/pay-code-maps/:id',
     'POST /api/salary/employees/:id/recurring-lines',
     'DELETE /api/salary/employees/:id/recurring-lines/:lineId',
     'PATCH /api/salary/employees/:id/recurring-lines/:lineId',
@@ -633,6 +665,8 @@ const PAYROLL: PackageDoors = {
     'DELETE /api/salary/runs/:id/employees/:employeeId',
     'PATCH /api/salary/runs/:id/employees/:employeeId',
     'POST /api/salary/runs/:id/employees/:employeeId/expense-claims',
+    // A person's mark that they checked a payslip before approval (lib/salary/run-review.ts).
+    'POST /api/salary/runs/:id/employees/:employeeId/check',
     'POST /api/salary/runs/:id/lines',
     'DELETE /api/salary/runs/:id/lines/:lineId',
     'PATCH /api/salary/runs/:id/lines/:lineId',
@@ -651,18 +685,13 @@ const PAYROLL: PackageDoors = {
     'PUT /api/v1/companies/:companyId/employees/:id/absence',
     'PUT /api/v1/companies/:companyId/employees/:id/opening-balances',
     'PUT /api/v1/companies/:companyId/employees/opening-balances',
-    'DELETE /api/v1/companies/:companyId/salary-runs/:id',
     'PATCH /api/v1/companies/:companyId/salary-runs/:id',
-    'POST /api/v1/companies/:companyId/salary-runs/:id/approve',
     'POST /api/v1/companies/:companyId/salary-runs/:id/book',
     'POST /api/v1/companies/:companyId/salary-runs/:id/calculate',
     'PATCH /api/v1/companies/:companyId/salary-runs/:id/employees/:employeeId',
     'POST /api/v1/companies/:companyId/salary-runs/:id/generate-agi',
     'PATCH /api/v1/companies/:companyId/salary-runs/:id/lines/:lineId',
     'POST /api/v1/companies/:companyId/salary-runs/:id/payment-file',
-    'POST /api/v1/companies/:companyId/salary/premium-rules',
-    'DELETE /api/v1/companies/:companyId/salary/premium-rules/:id',
-    'PATCH /api/v1/companies/:companyId/salary/premium-rules/:id',
     'PATCH /api/v1/companies/:companyId/salary/settings',
     'POST /api/v1/companies/:companyId/salary/vacation-year-close',
     'POST /api/v1/companies/:companyId/salary/vacation-liability/reconcile',
@@ -676,6 +705,23 @@ const PAYROLL: PackageDoors = {
     'op:employees.recurring-lines.update',
     'op:employees.worked-days.delete',
     'op:employees.worked-days.upsert',
+    // Pay inputs another system sends (lib/salary/pay-inputs.ts): a register
+    // write like worked days. The v1 PUT and DELETE share these ids.
+    'op:salary.pay-inputs.delete',
+    'op:salary.pay-inputs.upsert',
+    // A decision on what an employee reported writes the days into the
+    // calendar, like the dashboard's decision routes above.
+    'op:salary.absence-requests.decide',
+    'op:salary.worked-hours-reports.decide',
+    // OB and övertid rules and a draft run's deletion: the v1 routes share
+    // these ids with the MCP tools (lib/operations/salary-premium-rules.ts).
+    'op:salary.premium-rules.create',
+    'op:salary.premium-rules.update',
+    'op:salary.premium-rules.delete',
+    'op:salary-runs.delete',
+    'op:salary.pay-types.create',
+    'op:salary.pay-types.update',
+    'op:salary-runs.approve',
     'op:salary-runs.attach-expense-claims',
     'op:salary-runs.correct',
     'op:salary-runs.employees.add',
@@ -781,6 +827,9 @@ const POS_AND_WEBSHOP: PackageDoors = {
     'op:pos-sales.update-settings',
     'op:webshop-orders.book',
     'op:webshop-orders.book-day',
+    // Orders a store's own system sends open no connection, as the Kustom
+    // report above: the feed of a store that already sends keeps arriving.
+    'op:webshop-orders.import',
   ],
 }
 /** Every switchable package's doors. */

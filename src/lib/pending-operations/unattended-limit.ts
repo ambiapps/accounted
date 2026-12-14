@@ -19,7 +19,9 @@
  * A rolling-window cumulative limit is the primitive that actually bounds
  * exposure; it is deliberately a separate change.
  */
+import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
+import { roundOre } from '@/lib/money'
 
 /**
  * Every operation type that posts money, with the preview_data field carrying
@@ -33,7 +35,7 @@ import { lineBalance } from '@/lib/bookkeeping/line-balance'
  *   categorize_transaction            amount              2003 rows
  *   create_supplier_invoice_from_inbox total               228 rows
  *   link_transaction_journal_entry    transaction_amount  1369 rows
- *   bulk_book_transactions            tx_sum               273 rows
+ *   bulk_book_transactions            tx_sum               273 rows (bulkBookPrice)
  *   link_supplier_invoice_voucher     payment_amount        55 rows
  *   match_batch_allocate              total_allocated       24 rows (a floor: batchAllocationPrice)
  *   mark_invoice_paid                 total                  3 rows
@@ -60,13 +62,16 @@ import { lineBalance } from '@/lib/bookkeeping/line-balance'
  */
 const PRICEABLE_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
   create_voucher: ['total_debit'],
+  // New 2026-12-11, no production rows yet: validateBalance's own number.
+  post_draft_entry: ['total_debit'],
   categorize_transaction: ['amount'],
   create_supplier_invoice_from_inbox: ['total'],
   link_transaction_journal_entry: ['transaction_amount'],
-  bulk_book_transactions: ['tx_sum'],
+  // bulk_book_transactions: PRICED_BY_PREVIEW below.
   link_supplier_invoice_voucher: ['payment_amount'],
   // match_batch_allocate: PRICED_BY_PREVIEW below.
   mark_invoice_paid: ['total'],
+  create_self_billed_invoice: ['total_sek'],
   // Operation registry, wave 2. Dotted paths read a nested preview field.
   book_invoice: ['journal_entry.total_debit'],
   bulk_book_invoices: ['total_debit'],
@@ -107,6 +112,8 @@ const PRICEABLE_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
 const PRICED_BY_PREVIEW: Readonly<Record<string, (record: Record<string, unknown>) => number | null>> = {
   match_batch_allocate: batchAllocationPrice,
   bulk_send_invoices: bulkSendPrice,
+  match_ready_supplier_payments: readySupplierPaymentsPrice,
+  bulk_book_transactions: bulkBookPrice,
 }
 
 /**
@@ -127,6 +134,40 @@ const UNKNOWN_PRICE = Number.POSITIVE_INFINITY
  */
 function bulkSendPrice(record: Record<string, unknown>): number {
   return readAmount(record, 'total_sek') ?? UNKNOWN_PRICE
+}
+
+/**
+ * bulk_book_transactions (gnubok_bulk_book_transactions): the rows' signed
+ * sum, tx_sum, in the preview's currency. Rows in another currency (only
+ * ever a link to a posted verifikat) have no price in kronor here, so they
+ * are over any ceiling and a person approves them. A preview staged before
+ * it carried a currency was kronor.
+ */
+function bulkBookPrice(record: Record<string, unknown>): number | null {
+  if (typeof record.currency === 'string' && !isLedgerCurrency(record.currency)) return UNKNOWN_PRICE
+  return readAmount(record, 'tx_sum')
+}
+
+/**
+ * match_ready_supplier_payments (gnubok_match_ready_supplier_payments): the
+ * bank rows it books, each a payment verifikat of the row's amount. Their sum
+ * when every one is in SEK; a pair in another currency, or one without an
+ * amount, has no price in kronor here and puts the whole proposal over any
+ * ceiling (a person approves it).
+ */
+function readySupplierPaymentsPrice(record: Record<string, unknown>): number | null {
+  const payments = Array.isArray(record.payments) ? record.payments : []
+  const booked = payments.filter(
+    (row): row is Record<string, unknown> => row !== null && typeof row === 'object' && (row as Record<string, unknown>).outcome === 'match',
+  )
+  if (booked.length === 0) return null
+  let total = 0
+  for (const row of booked) {
+    const amount = readAmount(row, 'amount')
+    if (typeof row.currency !== 'string' || !isLedgerCurrency(row.currency) || amount === null) return UNKNOWN_PRICE
+    total = roundOre(total + amount)
+  }
+  return total
 }
 
 /**

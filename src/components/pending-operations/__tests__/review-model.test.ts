@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { PendingOperation } from '@/types'
+import { formatCurrency } from '@/lib/utils'
 import {
   APPROVAL_PREVIEW_ROWS,
   approvalPreviewOf,
@@ -559,7 +560,7 @@ describe('reviewHistory', () => {
 
   it('says how a resolved proposal ended', () => {
     const at = '2026-11-15T08:00:00.000Z'
-    expect(reviewHistory(op({ status: 'committed', resolved_at: at })).at(-1)).toEqual({ kind: 'approved', at })
+    expect(reviewHistory(op({ status: 'committed', resolved_at: at })).at(-1)).toEqual({ kind: 'approved', at, by: null })
     expect(
       reviewHistory(op({ status: 'rejected', resolved_at: at, rejection_category: 'wrong_amount', rejection_reason: 'Fel belopp ' })).at(-1),
     ).toEqual({ kind: 'rejected', at, category: 'wrong_amount', reason: 'Fel belopp' })
@@ -570,6 +571,29 @@ describe('reviewHistory', () => {
       reviewHistory(op({ status: 'rejected', resolved_at: at, result_data: { auto_rejected: true, reason: 'already_booked' } })).at(-1),
     ).toEqual({ kind: 'handled_elsewhere', at })
     expect(reviewHistory(op({ status: 'failed_partial', resolved_at: at })).at(-1)).toEqual({ kind: 'failed_partial', at })
+  })
+})
+
+describe('reviewHistory: who approved', () => {
+  const at = '2026-11-15T08:00:00.000Z'
+  const PERSON = '22222222-2222-4222-8222-222222222222'
+
+  it("an AI's approval in chat: the AI and the person whose connection it used", () => {
+    const committed = op({
+      status: 'committed',
+      resolved_at: at,
+      result_data: { approver: { actor_type: 'mcp_oauth', actor_label: 'Claude (Anthropic)', user_id: PERSON, door: 'mcp_chat' } },
+    })
+    expect(reviewHistory(committed).at(-1)).toEqual({
+      kind: 'approved',
+      at,
+      by: { kind: 'agent', actorType: 'mcp_oauth', actorLabel: 'Claude (Anthropic)', userId: PERSON },
+    })
+  })
+
+  it('a person approving in the app: the person alone', () => {
+    const committed = op({ status: 'committed', resolved_at: at, result_data: { approver: { actor_type: 'user', actor_label: null, user_id: PERSON } } })
+    expect(reviewHistory(committed).at(-1)).toEqual({ kind: 'approved', at, by: { kind: 'person', userId: PERSON } })
   })
 })
 
@@ -643,6 +667,32 @@ describe('the review template of the types a person checks against a file', () =
       ['subtotal', 'vat_amount', 'total'],
     ])
     expect(groups?.[1][2]).toMatchObject({ strong: true, value: { kind: 'money', amount: 4411, currency: 'SEK' } })
+  })
+
+  it('states the särskild löneskatt pair a supplier invoice from the inbox books on top of its rows', () => {
+    const staged = {
+      extracted_supplier_name: 'Simulerad Pension AB',
+      subtotal: 21143.22,
+      vat_amount: 0,
+      total: 21143.22,
+      currency: 'SEK',
+    }
+    const groups = proposalFacts('create_supplier_invoice_from_inbox', {
+      ...staged,
+      slp: { base: 21143.22, rate: 0.2426, amount: 5129.35, debit_account: '7533', credit_account: '2514' },
+    })
+    expect(groups?.[2]).toEqual([
+      {
+        id: 'slp',
+        label: { key: 'preview_field.slp' },
+        value: {
+          kind: 'message',
+          key: 'preview_slp_value',
+          values: { amount: formatCurrency(5129.35, 'SEK'), debit: '7533', credit: '2514' },
+        },
+      },
+    ])
+    expect(proposalFacts('create_supplier_invoice_from_inbox', staged)).toHaveLength(2)
   })
 
   it('states the invoice of a match: the bank row is the underlag', () => {

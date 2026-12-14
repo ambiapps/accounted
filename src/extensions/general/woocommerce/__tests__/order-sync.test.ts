@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 const listOrdersPage = vi.fn()
@@ -25,6 +25,7 @@ import {
   buildRefundVatBreakdown,
   buildVatBreakdown,
   extractOrgnr,
+  extractVatNumber,
   mapOrderToWebshopRow,
   mapRefundToWebshopRow,
   orderImports,
@@ -235,6 +236,10 @@ beforeEach(() => {
   listOrderRefunds.mockResolvedValue([])
   vi.mocked(upsertWebshopOrders).mockResolvedValue({ ...emptyUpsertResult })
   vi.mocked(removeWebshopOrders).mockResolvedValue({ removed: 0, errors: 0 })
+})
+
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 describe('frozen external_id formats', () => {
@@ -525,6 +530,19 @@ describe('mapOrderToWebshopRow', () => {
       customer_postal_code: null,
       customer_city: null,
     })
+  })
+
+  it("captures the buyer's VAT number from the order meta, off refund rows", () => {
+    const order = makeOrder({ meta_data: [{ key: '_billing_vat_number', value: 'DE123456789' }] })
+    expect(mapOrderToWebshopRow(connection, 's', order)[0].customer_vat_number).toBe('DE123456789')
+    expect(mapOrderToWebshopRow(connection, 's', makeOrder())[0].customer_vat_number).toBeNull()
+    const [refundRow] = mapRefundToWebshopRow(connection, 's', order, {
+      id: 78,
+      amount: '250.00',
+      reason: 'Retur',
+      date_created_gmt: '2026-08-03T10:00:00',
+    })
+    expect(refundRow.customer_vat_number).toBeUndefined()
   })
 
   it('keeps the billing address off refund rows: a refund never becomes an invoice', () => {
@@ -833,6 +851,59 @@ describe('extractOrgnr', () => {
   it('returns null when nothing matches', () => {
     expect(extractOrgnr(makeOrder())).toBeNull()
     expect(extractOrgnr(makeOrder({ billing: undefined, meta_data: undefined }))).toBeNull()
+  })
+})
+
+describe('extractVatNumber', () => {
+  const withMeta = (meta: Array<{ key: string; value: unknown }>) => makeOrder({ meta_data: meta })
+
+  it('reads _billing_vat_number, the key the EU VAT plugins write', () => {
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 'DE123456789' }]))).toBe('DE123456789')
+  })
+
+  it('reads the other plugin keys', () => {
+    for (const key of ['_vat_number', 'vat_number', '_billing_vat_id', 'billing_vat_id', '_billing_eu_vat_number', 'VAT Number', 'billing_vat_no', '_billing_vat']) {
+      expect(extractVatNumber(withMeta([{ key, value: 'FR12345678901' }]))).toBe('FR12345678901')
+    }
+  })
+
+  it('compacts the value and writes a Greek number with the VIES prefix', () => {
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: ' de 123.456-789 ' }]))).toBe('DE123456789')
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 'GR123456789' }]))).toBe('EL123456789')
+  })
+
+  it("skips a value that is not an EU member state's VAT number", () => {
+    for (const value of ['123456789', 'DE12345', 'NO123456789MVA', 'GB123456789', 'yes', '']) {
+      expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value }]))).toBeNull()
+    }
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 123456789 }]))).toBeNull()
+  })
+
+  it('skips keys that only mention VAT: an exemption flag, a validation result', () => {
+    expect(
+      extractVatNumber(
+        withMeta([
+          { key: 'is_vat_exempt', value: 'DE123456789' },
+          { key: '_vat_number_is_valid', value: 'DE123456789' },
+          { key: '_billing_vat_number_validated', value: 'DE123456789' },
+          { key: '_vat_country', value: 'DE123456789' },
+          { key: '_shipping_vat_id', value: 'DE123456789' },
+          { key: 'vat', value: 'DE123456789' },
+        ]),
+      ),
+    ).toBeNull()
+  })
+
+  it('takes the first well-formed number and returns null without meta', () => {
+    expect(
+      extractVatNumber(
+        withMeta([
+          { key: '_billing_vat_number', value: 'nope' },
+          { key: '_vat_number', value: 'AT U12345678' },
+        ]),
+      ),
+    ).toBe('ATU12345678')
+    expect(extractVatNumber(makeOrder({ meta_data: undefined }))).toBeNull()
   })
 })
 
@@ -1255,10 +1326,11 @@ describe('syncWooCommerceOrders', () => {
     const { client, updates } = makeSupabaseMock()
     const refunded = makeOrder({ refunds: [{ id: 77, reason: '', total: '-1.00' }] })
     // The list call itself consumes the whole budget, so the deadline is
-    // comfortably alive at the loop check and expired by the refund loop.
-    const deadlineMs = Date.now() + 200
+    // alive at the loop check and expired by the refund loop.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const deadlineMs = Date.now() + 60_000
     listOrdersPage.mockImplementationOnce(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250))
+      vi.setSystemTime(deadlineMs + 1)
       return [refunded]
     })
     const summary = await syncWooCommerceOrders(client, makeConnection(), undefined, deadlineMs)

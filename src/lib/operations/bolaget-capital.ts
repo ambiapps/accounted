@@ -21,8 +21,9 @@ import { bookDividend, cancelDividend, createDividend, payDividend, recordLedger
 import { createShareholderContribution } from '@/lib/bolaget/capital/contributions'
 import { bookCapitalChange, createCapitalChange } from '@/lib/bolaget/capital/capital-changes'
 import { loadKu31Status } from '@/lib/bolaget/capital/ku31'
+import { kuWithdrawalsForApi } from '@/lib/bolaget/capital/ku-file-identifiers'
 import { loadCapitalView } from '@/lib/bolaget/capital/view'
-import { CapitalChangeBookBody, ContributionCounterAccount, DividendBookBody, DividendPayBody } from '@/lib/bolaget/capital/schemas'
+import { CapitalChangeBookBody, ContributionCounterAccount, DividendBookBody, DividendPayBody, KuWithdrawalOut } from '@/lib/bolaget/capital/schemas'
 import {
   CAPITAL_CHANGE_KINDS,
   CAPITAL_DECIDED_BY,
@@ -168,6 +169,9 @@ const Ku31StatusOut = z.object({
       reason: z.enum(['legal_person', 'foreign_resident', 'personnummer_missing']).nullable().describe('foreign_resident: taxed by kupongskatt, not KU31.'),
     }),
   ),
+  withdrawals: z
+    .array(KuWithdrawalOut)
+    .describe('Kontrolluppgifter an earlier downloaded KU31 file carried that the registers no longer give (a cancelled dividend, a recipient gone, a corrected personnummer): the next file withdraws each with a borttag (field 205), unless an owner or administrator said that file was never filed.'),
   famansforetag: z.boolean().nullable().describe('The confirmed answer: field 061 (true) or 062 (false). Null until answered in Accounted.'),
   famansforetag_derivation: z.object({ derived: z.boolean(), top_four_votes_pct: z.number(), holders: z.number().int() }),
   contact: z.object({ name: z.string().nullable(), phone: z.string().nullable(), email: z.string().nullable() }),
@@ -225,7 +229,7 @@ export const ku31StatusGet = defineOperation({
       'KU31_UNBOOKED_DIVIDEND: a dividend with a betalningsdag in the year is only decided; book or cancel it first.',
       'KU31_LEDGER_PAYOUT: a payout on 2898 in the year (ledger_payouts) has no recipients; gnubok_record_ledger_dividend stages who received it, starting from the aktiebok\'s split (or Bolaget, Kapital in Accounted).',
     ],
-    example: { response: { data: { income_year: 2026, deadline: '2027-01-31', ready: false, blockers: [{ code: 'KU31_FAMANS_UNANSWERED', message_sv: 'Svara på om bolaget är ett fåmansföretag...' }] }, meta: META } },
+    example: { response: { data: { income_year: 2026, deadline: '2027-02-01', ready: false, blockers: [{ code: 'KU31_FAMANS_UNANSWERED', message_sv: 'Svara på om bolaget är ett fåmansföretag...' }] }, meta: META } },
   },
   input: z.object({ income_year: z.coerce.number().int().min(2000).max(2099).describe('The inkomstår, e.g. 2026.') }),
   output: Ku31StatusOut,
@@ -238,7 +242,11 @@ export const ku31StatusGet = defineOperation({
     visibility: 'search',
     keywords: ['ku31', 'kontrolluppgift utdelning', 'kontrolluppgifter', 'fåmansföretag', 'utdelning kontrolluppgift'],
   },
-  run: (ctx, input) => gated(ctx, async () => ({ ok: true, data: await loadKu31Status(ctx, input.income_year) })),
+  run: (ctx, input) =>
+    gated(ctx, async () => {
+      const status = await loadKu31Status(ctx, input.income_year)
+      return { ok: true, data: { ...status, withdrawals: kuWithdrawalsForApi(status.withdrawals) } }
+    }),
 })
 
 // ── Writes ───────────────────────────────────────────────────────────
@@ -461,9 +469,9 @@ export const dividendsRecordFromLedger = defineOperation({
     pitfalls: [
       'payout_entry_id is journal_entry_id from ledger_payouts in gnubok_get_ku31_status for the payout\'s year.',
       'DIVIDEND_RECIPIENTS_MISMATCH: the amounts must add up to the payout to the öre.',
-      'BOLAGET_DATES_INVALID: paid_on is in another year than the payout verifikat, or before it (KU31 reports the dividend in the payment day\'s year); decided_on is after paid_on.',
+      'BOLAGET_DATES_INVALID: paid_on is in a later year than the payout verifikat (the dividend could be disposed of when it was paid out at the latest), or decided_on is after paid_on.',
       'VALIDATION_ERROR: a recipient is listed twice (the same party, a name the aktiebok already means, or the same organisationsnummer).',
-      'DIVIDEND_ENTRY_TAKEN with details.register_dividend_unpaid: an unpaid dividend in the register has the amount; link the payout with gnubok_pay_dividend (journal_entry_id) instead.',
+      'DIVIDEND_ENTRY_TAKEN with details.register_dividend_unpaid: the payout pays a dividend in the register (its amount, alone or with other payouts after its decision, as a transfer to each holder) and KU31 reports it from there; one not yet marked paid links it with gnubok_pay_dividend (journal_entry_id).',
       'A recipient without a personnummer still blocks KU31 (KU31_PERSONNUMMER_MISSING): it is added in Accounted.',
       'A record made by mistake is withdrawn with gnubok_cancel_dividend; the verifikat stay.',
     ],
@@ -479,7 +487,7 @@ export const dividendsRecordFromLedger = defineOperation({
       decided_on: saneIsoDateSchema.nullish().describe('The decision day; the payout\'s day when omitted.'),
       paid_on: saneIsoDateSchema
         .nullish()
-        .describe('The day it was paid, which decides the KU31 inkomstår: in the payout verifikat\'s year, on or after its day. The payout\'s day when omitted.'),
+        .describe('The day the dividend could be disposed of, which decides the KU31 inkomstår: the stämma day unless the stämma decided a later betalningsdag, so a dividend decided in December and paid out in January belongs to December\'s year. Not before decided_on, not in a later year than the payout verifikat. The payout\'s day when omitted.'),
       recipients: z
         .array(LedgerRecipientIn)
         .min(1)

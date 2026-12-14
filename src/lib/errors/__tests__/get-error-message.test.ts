@@ -245,22 +245,19 @@ describe('getErrorMessage: English locale uses registry English (C9)', () => {
   })
 })
 
-describe('getErrorMessage: a supplier change left half done', () => {
-  it('says in each language that the invoice moved while its verifikat text did not, never the refusal', async () => {
-    // The envelope the change-supplier route answers, as its dialog hands it over.
+describe('getErrorMessage: a payment for the supplier an invoice no longer has', () => {
+  it('says in each language that the invoice moved and the payment is not recorded', async () => {
+    // The envelope mark-paid and the bank match answer, as their dialogs hand it over.
     const quiet = { error: () => {}, warn: () => {} }
-    const body = (await errorResponseFromCode('SI_CHANGE_SUPPLIER_PARTIAL', quiet, {
-      details: { supplier_id: 's-new', previous_supplier_id: 's-old', journal_entry_id: 'je-1', refused: 'SI_CHANGE_SUPPLIER_PERIOD_LOCKED' },
+    const body = (await errorResponseFromCode('SI_SUPPLIER_CHANGED', quiet, {
+      details: { supplier_id: 's-new', planned_supplier_id: 's-old' },
     }).json()) as unknown
-    const sv = getErrorMessage(body, { statusCode: 500, context: 'supplier_invoice' })
-    const en = getErrorMessage(body, { statusCode: 500, context: 'supplier_invoice', locale: 'en' })
-    expect(sv).toBe(getErrorEntry('SI_CHANGE_SUPPLIER_PARTIAL')!.message_sv)
-    expect(sv).toContain('flyttades till en annan leverantör')
-    expect(en).toBe(getErrorEntry('SI_CHANGE_SUPPLIER_PARTIAL')!.message_en)
+    const sv = getErrorMessage(body, { statusCode: 409, context: 'supplier_invoice' })
+    const en = getErrorMessage(body, { statusCode: 409, context: 'supplier_invoice', locale: 'en' })
+    expect(sv).toBe(getErrorEntry('SI_SUPPLIER_CHANGED')!.message_sv)
+    expect(sv).toContain('bytte leverantör')
+    expect(en).toBe(getErrorEntry('SI_SUPPLIER_CHANGED')!.message_en)
     expect(en).toContain('moved to another supplier')
-    // Neutral on the verifikat: an unbooked invoice has none to name.
-    expect(sv).not.toMatch(/verifikation/i)
-    expect(en).not.toMatch(/verifikat text/i)
   })
 })
 
@@ -365,6 +362,38 @@ describe('getErrorMessage: a mailbox send refused while sending is not active', 
   it('shows the sentence for where sending stands, in either language', () => {
     expect(getErrorMessage(body, { locale: 'sv', statusCode: 409 })).toBe(body.error.message)
     expect(getErrorMessage(body, { locale: 'en', statusCode: 409 })).toBe(body.error.message_en)
+  })
+})
+
+describe('getErrorMessage: a finance lease the register refuses, by name', () => {
+  const body = {
+    error: {
+      code: 'FINANCE_LEASE_STARTED_BEFORE_K3',
+      message:
+        'Leasingavtalet Grävmaskin började före det första räkenskapsåret enligt K3 i bokföringen och bokförs inte av leasingregistret.',
+      message_en: 'The lease Grävmaskin began before the first financial year under K3 in the books and is not booked by the lease register.',
+      details: { leases: ['Grävmaskin'] },
+    },
+  }
+
+  it('shows the sentence naming the lease, in either language', () => {
+    expect(getErrorMessage(body, { locale: 'sv', statusCode: 409 })).toBe(body.error.message)
+    expect(getErrorMessage(body, { locale: 'en', statusCode: 409 })).toBe(body.error.message_en)
+  })
+
+  it.each(['FINANCE_LEASE_START_NOT_BOOKED', 'FINANCE_LEASE_START_YEAR_BOOKED', 'FINANCE_LEASE_ACCOUNT_VAT'] as const)(
+    'shows the English sentence of %s too',
+    (code) => {
+      const named = { error: { ...body.error, code } }
+      expect(getErrorMessage(named, { locale: 'en', statusCode: 409 })).toBe(body.error.message_en)
+    },
+  )
+
+  it('keeps the registry line when the refusal composed none', () => {
+    const bare = { error: { code: 'FINANCE_LEASE_STARTED_BEFORE_K3', message: 'x' } }
+    expect(getErrorMessage(bare, { locale: 'en', statusCode: 409 })).toBe(
+      getErrorEntry('FINANCE_LEASE_STARTED_BEFORE_K3')?.message_en,
+    )
   })
 })
 
@@ -911,6 +940,32 @@ describe('getErrorMessage: PT409 database refusals', () => {
     expect(getErrorMessage(err)).toBe(getErrorEntry('BANK_INGEST_ROUTE_UNRESOLVED')!.message_sv)
     expect(getErrorMessage(err)).toContain('Välj konton')
     expect(getErrorMessage(err, { locale: 'en' })).toBe(getErrorEntry('BANK_INGEST_ROUTE_UNRESOLVED')!.message_en)
+  })
+
+  // delete_last_voucher (20261210060512): the verifikat a K3 transition was
+  // booked with is undone by storno, never deleted.
+  it("names the way back, a storno, when Radera meets the K3 transition's verifikat", () => {
+    const err = { code: 'PT409', message: 'JOURNAL_ENTRY_DELETE_K3_TRANSITION' }
+    expect(getErrorMessage(err)).toBe(getErrorEntry('JOURNAL_ENTRY_DELETE_K3_TRANSITION')!.message_sv)
+    expect(getErrorMessage(err)).toContain('Återför det med storno')
+    expect(getErrorMessage(err, { locale: 'en' })).toBe(getErrorEntry('JOURNAL_ENTRY_DELETE_K3_TRANSITION')!.message_en)
+    expect(getErrorMessage(err, { locale: 'en' })).toContain('Reverse it (storno)')
+  })
+
+  // correct_entry_metadata and correct_entry_lines_inline (20261210142317):
+  // the same verifikat keeps its date and its lines; a storno opens the
+  // transition again, and its text alone is corrected.
+  it.each([
+    ['JOURNAL_RATTELSE_K3_TRANSITION_DATE', 'Texten kan rättas', 'Its text can be corrected'],
+    ['JOURNAL_RATTELSE_K3_TRANSITION_LINES', 'Återför det med storno', 'Reverse it (storno)'],
+  ])("names the way back, a storno, when inline rättelse meets the K3 transition's verifikat (%s)", (name, sv, en) => {
+    const err = { code: 'PT409', message: name }
+    expect(getErrorMessage(err)).toBe(getErrorEntry(name)!.message_sv)
+    expect(getErrorMessage(err)).toContain(sv)
+    expect(getErrorMessage(err)).toContain('storno')
+    expect(getErrorMessage(err, { locale: 'en' })).toBe(getErrorEntry(name)!.message_en)
+    expect(getErrorMessage(err, { locale: 'en' })).toContain(en)
+    expect(getErrorMessage(err, { locale: 'en' })).toContain('storno')
   })
 
   it('keeps the generic conflict for an unregistered name, never echoing it', () => {

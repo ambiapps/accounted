@@ -36,7 +36,9 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // verifikat is posted. The person reads them and confirms; the approval is
   // sent again with acknowledged_warnings, the guard runs again, and the
   // booking leaves a behandlingshistorik record of what was confirmed.
-  VOUCHER_NEEDS_CONFIRMATION: { operationTypes: ['create_voucher'] },
+  // post_draft_entry: the same guard on a draft, also after reads only
+  // (lib/operations/draft-posting.ts).
+  VOUCHER_NEEDS_CONFIRMATION: { operationTypes: ['create_voucher', 'post_draft_entry'] },
   // prepare_salary_payment_orders: a paid or booked run, or one with a
   // payment file, may have been paid another way. The service refuses after
   // reads only, before the draft payments are written. The person confirms
@@ -80,6 +82,11 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // outside the proposal; once it is done the same proposal is right. The
   // link opens the import history, where Fortsätt and Ångra import are.
   SIE_IMPORT_UNFINISHED: { operationTypes: ['import_sie'], fixHref: IMPORT_HISTORY_HREF },
+  // import_sie: the fiscal year is closed, or the books are locked through a
+  // date the file reaches (planSIEAppend, lib/import/sie-append.ts). Answered
+  // after reads only, before the file is archived or a job is queued. The
+  // person unlocks, and the same proposal is right.
+  SIE_IMPORT_PERIOD_LOCKED: { operationTypes: ['import_sie'], fixHref: '/settings/bookkeeping' },
   // create_transaction: the bank account on the row's ledger_account is
   // turned off and marked to be printed on invoices, which rows never turn
   // back on (reenableIfUnused in lib/cash-accounts/service.ts). Refused in
@@ -92,6 +99,27 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // the same proposal is right. The link opens the bookkeeping settings,
   // where the account is listed under Avstängda bankkonton.
   CASH_ACCOUNT_DISABLED_PAYEE: { operationTypes: ['create_transaction'], fixHref: '/settings/bookkeeping' },
+  // file_arsredovisning (lib/bokslut/arsredovisning/bolagsverket-filing.ts):
+  // four answers that are the approver's, never the proposal's. The first two
+  // come after reads only, before Bolagsverket is called. The approver has
+  // no personnummer on file: they link BankID under Säkerhet and approve
+  // again. The approver is not the board member who signs the
+  // fastställelseintyg: the same proposal is right once that person approves.
+  ARSREDOVISNING_FILING_PERSONNUMMER_MISSING: { operationTypes: ['file_arsredovisning'], fixHref: '/settings/security' },
+  ARSREDOVISNING_FILING_NOT_CERTIFICATE_SIGNER: { operationTypes: ['file_arsredovisning'] },
+  // Bolagsverket's avtalstext, which the person filing accepts once per
+  // version of the text: answered by Bolagsverket's token call, before
+  // anything is stored or sent. The page shows the text; accepting sends the
+  // approval again with BOLAGSVERKET_AVTAL_ACCEPTED:<avtalstext_andrad>, so a
+  // text changed meanwhile is shown again.
+  BOLAGSVERKET_AVTAL_REQUIRED: { operationTypes: ['file_arsredovisning'] },
+  // Bolagsverket's kontroll answered warnings only. Written before it: the
+  // filing attempt's row (draft, then kontrollerad) and the validation
+  // evidence, no booking and nothing sent for registration. The second
+  // approval resumes the same row by its request key, as the page's "lämna
+  // in ändå" does; the page lists the warnings and the approval goes again
+  // with this code.
+  BOLAGSVERKET_KONTROLLERA_WARNINGS: { operationTypes: ['file_arsredovisning'] },
 }
 
 /** The fix for a refusal of this operation type, or null when the refusal is not one a person fixes around the proposal. */

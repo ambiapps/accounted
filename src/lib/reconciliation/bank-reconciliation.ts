@@ -129,7 +129,24 @@ export const DEFAULT_UNATTENDED_CONFIDENCE_THRESHOLD = 0.9
  * for one verifikat reads its window from here, so the window is the reach of
  * the rule and never a second number.
  */
-export const MATCH_DATE_RANGE_DAYS = 3
+export const MATCH_DATE_RANGE_DAYS = 5
+
+/**
+ * Within this many days an amount match is a close one (auto_date_range at 0.85); from here
+ * out to MATCH_DATE_RANGE_DAYS it is still proposed, at the lower WIDE_DATE_RANGE_CONFIDENCE
+ * (a card purchase booked on the voucher's own date some days apart).
+ */
+export const MATCH_CLOSE_DATE_RANGE_DAYS = 3
+const WIDE_DATE_RANGE_CONFIDENCE = 0.7
+
+/**
+ * A wide-range match (exact amount 4-5 days apart) is only ever a suggestion:
+ * runReconciliation links it only when a person ticked it (applyOnly), never
+ * under a caller's floor or the legacy no-floor apply.
+ */
+function isWideDateRangeMatch(match: { method: string; confidence: number }): boolean {
+  return match.method === 'auto_date_range' && match.confidence <= WIDE_DATE_RANGE_CONFIDENCE
+}
 
 export interface ReconciliationStatus {
   /**
@@ -401,7 +418,9 @@ export interface ReconciliationOptions {
    * applied: they stay in `matches` and are counted in skippedBelowThreshold.
    * Ignored on dry runs (the preview always returns every proposal). Omit for
    * the legacy behavior: apply every proposed match, including auto_fuzzy at
-   * 0.75. Unattended callers must pass a floor (see
+   * 0.75, except a wide-range match (exact amount 4-5 days apart), which is
+   * applied only when ticked (applyOnly) and is otherwise skipped like a
+   * below-threshold match. Unattended callers must pass a floor (see
    * DEFAULT_UNATTENDED_CONFIDENCE_THRESHOLD) so fuzzy matches are never
    * committed without human review.
    */
@@ -461,6 +480,13 @@ export interface ReconciliationOptions {
  * The earlier nested `or(cash_account_id.eq.X,and(cash_account_id.is.null,currency.eq.cur))`
  * form is intentionally avoided: it silently returned ZERO rows mid-backfill.
  * A cash account has exactly one currency, so the flat two-term `or` is reliable.
+ *
+ * The reconciliation reads in the database (get_bank_reconciliation_facts,
+ * get_bank_reconciliation_items and get_bank_balance_facts) count one more
+ * set on top of this scope: the booked rows of a reconnect twin whose
+ * verifikat book them on this account (public.bank_account_twin_rows). Those
+ * rows are booked, so the reads of open rows that use this filter never need
+ * them.
  */
 export function scopeTransactionsToAccount<Q extends {
   or(filters: string): Q
@@ -597,7 +623,8 @@ export function tryReconcileTransaction(
     const amountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) < 0.005
     const fuzzyAmountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) <= 0.01
     const exactDateMatch = txDate === line.entry_date
-    const dateWithinRange = isDateWithinRange(txDate, line.entry_date, MATCH_DATE_RANGE_DAYS)
+    const dateWithinRange = isDateWithinRange(txDate, line.entry_date, MATCH_CLOSE_DATE_RANGE_DAYS)
+    const dateWithinWideRange = isDateWithinRange(txDate, line.entry_date, MATCH_DATE_RANGE_DAYS)
     // Reference matches require BOTH a real OCR/reference token AND a bounded
     // date window. Never description-only: that collides on recurring monthly
     // charges (same description, same amount, different year). Never cross-year.
@@ -627,6 +654,11 @@ export function tryReconcileTransaction(
     else if (fuzzyAmountMatches && exactDateMatch) {
       method = 'auto_fuzzy'
       confidence = 0.75
+    }
+    // Pass 5: Exact amount + date 4-5 days off, lower confidence
+    else if (amountMatches && dateWithinWideRange) {
+      method = 'auto_date_range'
+      confidence = WIDE_DATE_RANGE_CONFIDENCE
     }
 
     if (method && confidence > (bestMatch?.confidence ?? 0)) {
@@ -774,6 +806,13 @@ export async function runReconciliation(
     const floor = Math.max(0, Math.min(1, confidenceThreshold))
     toApply = matches.filter((m) => m.confidence >= floor)
     belowThresholdMatches = matches.filter((m) => m.confidence < floor)
+  }
+  if (!applyOnly) {
+    const wide = toApply.filter(isWideDateRangeMatch)
+    if (wide.length > 0) {
+      toApply = toApply.filter((m) => !isWideDateRangeMatch(m))
+      belowThresholdMatches = [...belowThresholdMatches, ...wide]
+    }
   }
   const skippedBelowThreshold = belowThresholdMatches.length
 
@@ -1058,6 +1097,10 @@ export async function getReconciliationStatus(
   // Matched/unmatched partition the reconcilable rows: a row is matched by
   // its pointer or through transaction_voucher_links (bulk-booked
   // samlingsverifikat, residual bookings), is_transaction_booked()'s rule.
+  // A reconnect twin's booked row is a row of this account here when its
+  // verifikat book it on this account, book no row of the account's own or
+  // of a second twin, and no open row of the account may be its copy
+  // (bank_account_twin_rows): a booked row cannot move between cash accounts.
   const bankTotal = Number(facts.bank.total)
   const ignoredTotal = Number(facts.bank.ignored_total)
   const bankInflow = Number(facts.bank.inflow)
@@ -2623,6 +2666,9 @@ function isUnrivalledMatch(
  * verifikat that books the row as well, leave the row to a person, in every
  * run. So every pair the matcher made before second legs were listed it
  * still makes, and a second leg never guesses which row was the transfer's.
+ * The one exception is a wide-range proposal (an amount 4-5 days off, only
+ * ever a suggestion): it does not hold its row against a stronger second leg,
+ * which then takes the row in its place.
  */
 function matchWithSecondLegs(
   transactions: Transaction[],
@@ -2632,12 +2678,16 @@ function matchWithSecondLegs(
   const matches = greedyMatch(transactions, glLines.filter((line) => !line.linked_elsewhere), expectedCurrency)
   const secondLegs = glLines.filter((line) => line.linked_elsewhere)
   if (secondLegs.length === 0) return matches
-  const taken = new Set(matches.map((m) => m.transaction.id))
+  const wideByRow = new Map(matches.filter(isWideDateRangeMatch).map((m) => [m.transaction.id, m]))
+  const taken = new Set(matches.filter((m) => !wideByRow.has(m.transaction.id)).map((m) => m.transaction.id))
   const leftOpen = transactions.filter((tx) => !taken.has(tx.id))
-  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter((m) =>
-    isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
+  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter(
+    (m) =>
+      m.confidence > (wideByRow.get(m.transaction.id)?.confidence ?? 0) &&
+      isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
   )
-  return [...matches, ...legs]
+  const displaced = new Set(legs.map((m) => m.transaction.id))
+  return [...matches.filter((m) => !(wideByRow.has(m.transaction.id) && displaced.has(m.transaction.id))), ...legs]
 }
 
 /**

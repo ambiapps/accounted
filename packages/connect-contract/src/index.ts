@@ -72,6 +72,28 @@ import { z } from 'zod'
  * expenses with their receipts, delivered for booking) came later still,
  * also without a new version, for the same reason: a new family only,
  * nothing existing changed shape.
+ *
+ * The company list of a key came without a new version too (2026-12-10). A
+ * key that is not a trusted installation acts only for the companies the
+ * service holds on its list, by organisation number, and the service checks
+ * that itself in every family. Five refusal codes say so (`code` is a free
+ * string, so an older installation reads them as any other refusal):
+ * CONNECTOR_COMPANY_NOT_LISTED, CONNECTOR_COMPANY_MISMATCH,
+ * CONNECTOR_ORG_NUMBER_REQUIRED, CONNECTOR_COMPANY_DAILY_LIMIT and
+ * CONNECTOR_PERIOD_ENDED. The entitlements answer gained the optional
+ * `company_org_numbers`: an older installation ignores it, and an older
+ * service leaves it out, which an installation reads as "not told".
+ *
+ * `bookedReference` on an account's balances (the bank's own day and type for
+ * the booked balance) came without a new version as well (2026-12-11), for
+ * the same reason.
+ *
+ * The bank sync's `pagingLoop` and `truncated` took one more reason each
+ * without a new version (2026-12-13): pages under new continuation keys that
+ * hold only rows already read end the read as a paging loop, and a paging
+ * loop whose last page held only rows already read is reported `truncated`
+ * too. No shape changed, and an installation that reads only `truncated`
+ * keeps such a window incomplete, as after the page cap.
  */
 
 export const CONTRACT_VERSION = '2026-11-30'
@@ -139,6 +161,15 @@ export const connectorEntitlementsSchema = z.object({
   /** The installation origin this key is pinned to; null until the first sync claims it. */
   instance_url: z.string().nullable(),
   server_time: z.string(),
+  /**
+   * The organisation numbers (ten digits) of the companies the key may act
+   * for, when the service holds such a list for it. Null: the key is not
+   * held to a list (a trusted first-party installation). Absent: the service
+   * did not say (an older service, or the list could not be read), and the
+   * installation offers the connector capabilities as before. It is told for
+   * the installation's screens; the service checks every request itself.
+   */
+  company_org_numbers: z.array(z.string()).nullable().optional(),
 })
 export type ConnectorEntitlements = z.infer<typeof connectorEntitlementsSchema>
 
@@ -180,6 +211,20 @@ export const CONNECTOR_ERROR_CODES = [
   // application form covers the companies listed for it); Accounted adds
   // companies to the key, so retrying does not help until then.
   'CONNECTOR_COMPANY_LIMIT',
+  // The request is for a company that is not on the key's company list;
+  // Accounted adds companies to a key, so retrying does not help until then.
+  'CONNECTOR_COMPANY_NOT_LISTED',
+  // The login or consent the request uses was opened for another company
+  // than the one the request names.
+  'CONNECTOR_COMPANY_MISMATCH',
+  // The request does not say which company it is for (its organisation
+  // number), and the key is held to a company list.
+  'CONNECTOR_ORG_NUMBER_REQUIRED',
+  // The company has used its counted requests for the day in this family
+  // (429, Retry-After until the next day in Stockholm time).
+  'CONNECTOR_COMPANY_DAILY_LIMIT',
+  // The key's paid period ended more than three days ago (403).
+  'CONNECTOR_PERIOD_ENDED',
   'CONNECTOR_RATE_LIMITED',
   'CONNECTOR_STATE_INVALID',
   'CONNECTOR_STATE_CONSUMED',
@@ -412,9 +457,19 @@ export const bankSyncResponseSchema = z.object({
   pages: z.number().int().min(0),
   // Added 2026-10-12 with the AIS family (syncTransactions); the Enable
   // Banking sync leaves them out.
-  /** The page cap was reached before the bank ran out of pages: the window is incomplete, ask again with a later date_from. */
+  /**
+   * The read stopped before the bank said it was done: the window is
+   * incomplete. Either the page cap was reached (ask again with a later
+   * date_from), or the bank's paging went round on a page that held only
+   * rows already read (`pagingLoop` too).
+   */
   truncated: z.boolean().optional(),
-  /** The bank handed back a continuation key it had already given; paging stopped there. */
+  /**
+   * The bank's paging went round and the read stopped there: it handed back
+   * a continuation key it had already given, or pages under new keys that
+   * held only rows already read. With `truncated` when the last page held
+   * only rows already read.
+   */
   pagingLoop: z.boolean().optional(),
   /** Rows dropped as exact repeats of a row already read (same id, booking date and amount). */
   duplicates: z.number().int().min(0).optional(),
@@ -1728,6 +1783,14 @@ export type AisBalancesRequest = z.infer<typeof aisBalancesRequestSchema>
 export const aisBalancesSchema = z.object({
   booked: z.number().nullable(),
   available: z.number().nullable(),
+  /**
+   * Added 2026-12-11. The bank's own day (YYYY-MM-DD) and type
+   * (interimBooked, closingBooked, openingBooked, ...) for `booked`: the
+   * booked balance a bank reports during a day can be the close of the day
+   * before. Null when the bank names no day for it; absent from a service
+   * that does not say.
+   */
+  bookedReference: z.object({ date: z.iso.date(), type: z.string() }).nullable().optional(),
 })
 export type AisBalances = z.infer<typeof aisBalancesSchema>
 

@@ -15,6 +15,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { addMonthsIso, todayIsoStockholm } from '@/lib/dates/iso'
+import { emitProposalsCreated } from '@/lib/pending-operations/events'
 import { getRiskLevel } from '@/lib/pending-operations/risk-tiers'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
 import { getMailSearchService } from '@/lib/mail-search/service'
@@ -298,20 +299,39 @@ async function fetchPool(
  * is exactly the durable "no" the hunt must respect.
  */
 async function fetchSuppression(supabase: SupabaseClient, companyId: string) {
-  const rows = await fetchAllRows<{
+  type SuppressionRow = {
     id: string
     status: string
     params: { transaction_id?: string; document_id?: string } | null
-  }>((range) =>
-    supabase
-      .from('pending_operations')
-      .select('id, status, params')
-      .eq('company_id', companyId)
-      .eq('operation_type', OPERATION_TYPE)
-      .in('status', [...CLAIMED_STATUSES, 'rejected'])
-      .order('id', { ascending: true })
-      .range(range.from, range.to),
-  )
+  }
+  const [attaches, bookings] = await Promise.all([
+    fetchAllRows<SuppressionRow>((range) =>
+      supabase
+        .from('pending_operations')
+        .select('id, status, params')
+        .eq('company_id', companyId)
+        .eq('operation_type', OPERATION_TYPE)
+        .in('status', [...CLAIMED_STATUSES, 'rejected'])
+        .order('id', { ascending: true })
+        .range(range.from, range.to),
+    ),
+    // A waiting booking that pins its document (categorize_transaction with
+    // document_id) claims the row and the document as a waiting attach does.
+    // Its rejection says nothing about the pair (it may be the account), and
+    // once committed the row is booked and out of the hunt.
+    fetchAllRows<SuppressionRow>((range) =>
+      supabase
+        .from('pending_operations')
+        .select('id, status, params')
+        .eq('company_id', companyId)
+        .eq('operation_type', 'categorize_transaction')
+        .in('status', ['pending', 'committing'])
+        .not('params->>document_id', 'is', null)
+        .order('id', { ascending: true })
+        .range(range.from, range.to),
+    ),
+  ])
+  const rows = [...attaches, ...bookings]
 
   const claimedTransactionIds = new Set<string>()
   const claimedDocumentIds = new Set<string>()
@@ -572,10 +592,16 @@ export async function huntCompany(
     }
   })
 
-  const { error } = await writeWithTraceId((traceId) =>
-    writeWithTitleMessages((withTitleMessages) => supabase.from('pending_operations').insert(rowsWith(traceId, withTitleMessages))),
+  const { data: staged, error } = await writeWithTraceId((traceId) =>
+    writeWithTitleMessages((withTitleMessages) =>
+      supabase
+        .from('pending_operations')
+        .insert(rowsWith(traceId, withTitleMessages))
+        .select('id, company_id, user_id, operation_type, risk_level, actor_type, actor_id, created_at'),
+    ),
   )
   if (error) throw new Error(`Failed to stage receipt-hunt proposals: ${error.message}`)
+  await emitProposalsCreated(staged)
 
   return { ...base, proposed: proposals.length }
 }
@@ -784,18 +810,4 @@ async function harvestReceiptsFromMail(
     if (ingested) summary.ingested++
   }
   return summary
-}
-
-/**
- * Companies the hunt may run for.
- *
- * An explicit allowlist while the feature is piloted, and fail-safe by
- * construction: an unset variable hunts nobody rather than everybody.
- */
-export function resolveAllowlist(raw: string | undefined): string[] {
-  if (!raw) return []
-  return raw
-    .split(',')
-    .map((id) => id.trim())
-    .filter((id) => id.length > 0)
 }

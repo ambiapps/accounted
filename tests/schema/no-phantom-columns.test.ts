@@ -345,7 +345,33 @@ const KNOWN_STALE_ON_CONFLICT: Record<string, string> = {}
 // NOT_STRUCTURED_MIME_FILTER, the shared .or() that every other Arkiv read
 // (list, search, map, graph) already carries, so all of them count the same
 // documents. Its columns (mime_type) are literals in that one definition.
-const UNRESOLVED_CEILING = 463
+// 464 (2026-12-10): +1 for the webshop order's buyer card
+// (lib/invoices/create-from-webshop-order.ts), moved out of the Orders page's
+// route so v1 serves it too: the card is built once and either inserted or,
+// on a dry run, used as the draft's customer, so the preview and the write
+// read the same columns. The route inserted the same columns as a literal;
+// the invoice and its rows keep the payloads they had there.
+// 466 (2026-12-10): +2 for salary_runs.external_pay_lines in the run's
+// insert (lib/salary/create-run.ts) and the correction run's
+// (lib/salary/correct-run.ts): a conditional spread beside the run_number
+// and notes ones there, so a run without the mark names no column the
+// code can meet before migration 20261210220000 is applied.
+// 467 (2026-12-10): +1 for the pay type update (lib/salary/pay-types.ts),
+// whose payload holds only the fields the patch names, so an untouched
+// column keeps its value. The pay type insert is an object literal and is
+// checked.
+// 468 (2026-12-11): +1 for the pay-input register's upsert
+// (lib/salary/pay-inputs.ts): one statement for every row of a request,
+// mapped from the resolved rows like the worked-days upsert, so a retry
+// converges in one write. Its columns are literals in that one mapping.
+// 470 (2026-12-13): +2 for the attest per supplier's policy reads
+// (lib/supplier-invoices/attest-policy-read.ts loadPolicyRow, and
+// attest-queues.ts through withPolicySupplierColumns): each tries the
+// columns with supplier_rules, then the same constant without it when
+// PostgREST answers 42703, because Vercel ships before migration
+// 20261213174500 runs. Both column lists are constants in
+// attest-policy-read.ts.
+const UNRESOLVED_CEILING = 470
 
 /**
  * Floor on statically resolved column references. Guards the guard: if a change

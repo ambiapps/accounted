@@ -281,15 +281,26 @@ describe('uploadDropboxFile', () => {
 })
 
 describe('a Dropbox upload that never answers, under an execution deadline', () => {
+  // The clock stands still until the request has been made, then runs to the
+  // deadline. On the real clock a slow moment could pass the deadline before
+  // the upload had asked at all.
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('is given up when the deadline passes', async () => {
     fetchMock.mockImplementation(
       (_input: unknown, init?: RequestInit) =>
         new Promise((_, reject) => {
           init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+          vi.advanceTimersByTime(1000)
         })
     )
     await expect(
-      withExecutionDeadline(Date.now() + 20, 'test', () =>
+      withExecutionDeadline(Date.now() + 1000, 'test', () =>
         uploadDropboxFile('at', '/Bolag/Arkiv 2024.zip', fileOf(new ArrayBuffer(8)))
       )
     ).rejects.toBeInstanceOf(ExecutionBudgetExceeded)

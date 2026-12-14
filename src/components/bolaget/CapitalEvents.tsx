@@ -30,6 +30,7 @@ import type { LedgerPayout, LedgerPayoutAwaiting } from '@/lib/bolaget/capital/d
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { incomeYearToFile } from '@/lib/bolaget/capital/filing-year'
 import { filingGapList, filingGaps, KU31_GAP_KEYS } from './filing-gaps'
+import { KuWithdrawals } from './KuWithdrawals'
 import { ArrowDownTrayIcon, PlusIcon } from '@/components/icons'
 
 type FormState = Record<string, string>
@@ -763,6 +764,7 @@ export function CapitalEvents() {
               </table>
 </div>
             )}
+            <KuWithdrawals withdrawals={ku31.withdrawals ?? []} canAdmin={Boolean(data?.can_download_ku31)} onChanged={() => void loadKu31()} />
             {ku31.blockers.length > 0 && (
               <AttnLine
                 action={
@@ -818,6 +820,15 @@ export function CapitalEvents() {
                 <Button variant="outline" disabled>
                   <ArrowDownTrayIcon className="h-4 w-4" />
                   {t('ku31_download')}
+                </Button>
+              )}
+              {/* SFL 34 kap. 3 §: each recipient is told by 31 January what the kontrolluppgift states. */}
+              {canWrite && ku31.ready && (
+                <Button variant="outline" asChild>
+                  <a href={`/api/bolaget/capital/ku31/${ku31Year}/statements`}>
+                    <ArrowDownTrayIcon className="h-4 w-4" />
+                    {t('ku31_statements_download')}
+                  </a>
                 </Button>
               )}
               {!data?.can_download_ku31 && <span className="text-xs text-muted-foreground">{t('ku31_admin_only')}</span>}

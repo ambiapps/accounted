@@ -236,6 +236,13 @@ vi.mock('@/lib/bookkeeping/currency-revaluation', () => ({
   syncCurrencyRevaluationReversals: vi.fn().mockResolvedValue({ posted: [], stornoed: [] }),
 }))
 
+// The valutakonton read the ledger and the bank reconciliation (their own
+// tests: cash-account-revaluation.test.ts); here a test sets what they answer.
+vi.mock('@/lib/bookkeeping/cash-account-revaluation', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/cash-account-revaluation')>()),
+  assessForeignCashAccounts: vi.fn().mockResolvedValue({ revaluable: [], excluded: [] }),
+}))
+
 vi.mock('../period-service', () => ({
   lockPeriod: vi.fn(),
   closePeriod: vi.fn(),
@@ -292,6 +299,7 @@ import {
 } from '@/lib/import/opening-balance/existing'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { previewCurrencyRevaluation } from '@/lib/bookkeeping/currency-revaluation'
+import { assessForeignCashAccounts } from '@/lib/bookkeeping/cash-account-revaluation'
 import { priorResultCarry } from '../prior-result-carry'
 import { generateIncomeStatement } from '@/lib/reports/income-statement'
 import { countUnbookedInPeriod, findNextPeriod, resolvePreviousFiscalPeriod } from '../period-service'
@@ -1410,6 +1418,51 @@ describe('validateYearEndReadiness: kontantmetoden cut-off gate', () => {
       expect.stringMatching(/^1 faktura saknar betalningsdatum: .* per 2024-12-31 som i dag\./),
     )
   })
+
+  // 400 + 100 moms, on kontantmetoden and open on the year's last day.
+  const supplierInvoice = {
+    id: 'si-1', company_id: 'company-1', supplier_invoice_number: 'L-1', arrival_number: 7,
+    invoice_date: '2024-11-20', status: 'registered', currency: 'SEK', exchange_rate: null,
+    subtotal: 400, vat_amount: 100, total: 500, paid_amount: 0, remaining_amount: 500, paid_at: null,
+    reverse_charge: false, is_credit_note: false, vat_treatment: 'standard_25',
+    registration_journal_entry_id: null, supplier: { supplier_type: 'swedish_business' },
+    items: [{ id: 'row-1', sort_order: 0, description: 'Rad', account_number: '6110', line_total: 400, vat_rate: 0.25, vat_amount: 100 }],
+  }
+  const supplierTables = (invoice: Row, payments: Row[] = []): SeededTables => ({
+    ...cashTables(), invoices: [], supplier_invoices: [invoice], supplier_invoice_payments: payments,
+  })
+  const cutoffCodes = (codes: string[]) => codes.filter((code) => code.startsWith('KONTANTMETOD_CUTOFF'))
+
+  it('warns, without blocking, about a supplier invoice paid beyond its total, and carries nothing for it', async () => {
+    const payment = (id: string, paymentDate: string, entryId: string | null): Row => ({
+      id, company_id: 'company-1', supplier_invoice_id: 'si-1', amount: 500, payment_date: paymentDate, journal_entry_id: entryId,
+    })
+    const result = await validateYearEndReadiness(
+      makeFilteringClient(supplierTables(
+        { ...supplierInvoice, status: 'paid', paid_amount: 500, remaining_amount: 0 },
+        [payment('sp-left', '2024-11-28', null), payment('sp-1', '2024-12-02', 'je-paid')],
+      )) as never,
+      'company-1', 'user-1', 'fp-1',
+    )
+    expect(cutoffCodes(result.blockers.map((b) => b.code))).toEqual([])
+    expect(result.ready).toBe(true)
+    expect(result.warnings).toContainEqual(
+      '1 faktura var betald med mer än sitt belopp vid periodens slut och årsomförs därför inte: L-1. Kontrollera betalningarna på fakturan.',
+    )
+  })
+
+  it('names a supplier invoice with a row on 2440 instead of saying only that the check could not run', async () => {
+    const result = await validateYearEndReadiness(
+      makeFilteringClient(supplierTables({
+        ...supplierInvoice, subtotal: 500, vat_amount: 0,
+        items: [{ ...supplierInvoice.items[0], account_number: '2440', line_total: 500, vat_rate: 0, vat_amount: 0 }],
+      })) as never,
+      'company-1', 'user-1', 'fp-1',
+    )
+    expect(cutoffCodes(result.blockers.map((b) => b.code))).toEqual(['KONTANTMETOD_CUTOFF_REQUIRED'])
+    expect(result.blockers.find((b) => b.code === 'KONTANTMETOD_CUTOFF_REQUIRED')!.message)
+      .toMatch(/^1 faktura som var obetald vid periodens slut kan inte årsomföras: L-1 \(.*2440.*\)\. Rätta fakturan och kör avgränsningen igen\./)
+  })
 })
 
 describe('validateYearEndReadiness: open FX items at balansdagen (ÅRL 4 kap. 13 §)', () => {
@@ -1483,6 +1536,36 @@ describe('validateYearEndReadiness: open FX items at balansdagen (ÅRL 4 kap. 13
 
     expect(result.warnings.find(missingRateWarning)).toContain('1 post(er)')
     expect(result.warnings.find(revaluationWarning)).toContain('2 post(er)')
+  })
+
+  it('names a valutakonto the valuation leaves out, with its remedy, and stays ready', async () => {
+    vi.mocked(assessForeignCashAccounts).mockResolvedValueOnce({
+      revaluable: [{ cash_account_id: 'ca-eur', name: 'Bankkonto EUR', ledger_account: '1932', currency: 'EUR', balance_in_currency: 100, balance_sek: 1100 }],
+      excluded: [
+        { cash_account_id: 'ca-usd', name: 'Bankkonto USD', ledger_account: '1933', currency: 'USD', reason: 'not_reconciled', balance_sek: 48250 },
+      ],
+    })
+
+    const result = await validateYearEndReadiness(makeFilteringClient(fxBaseTables()) as never, 'company-1', 'user-1', 'fp-1')
+
+    const named = result.warnings.filter((w: string) => w.startsWith('Valutakontot'))
+    expect(named).toHaveLength(1)
+    expect(named[0]).toContain('1933 Bankkonto USD (USD)')
+    expect(named[0]).toContain('inte avstämt')
+    expect(named[0]).toContain(FX_PERIOD_END)
+    expect(vi.mocked(assessForeignCashAccounts)).toHaveBeenCalledWith(expect.anything(), 'company-1', FX_PERIOD_END)
+    expect(result.ready).toBe(true)
+  })
+
+  it('says the valutakonto check did not run rather than read a failure as clean', async () => {
+    vi.mocked(assessForeignCashAccounts).mockRejectedValueOnce(new Error('rpc down'))
+
+    const result = await validateYearEndReadiness(makeFilteringClient(fxBaseTables()) as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(result.warnings).toContain(
+      'Kontrollen av valutakonton (ÅRL 4 kap. 13 §) kunde inte genomföras: stäm av dem manuellt innan bokslut',
+    )
+    expect(result.ready).toBe(true)
   })
 
   it('still reports a clean company as ready with no FX warning', async () => {
@@ -1922,14 +2005,65 @@ describe('previewYearEndClosing', () => {
     expect(generateIncomeStatement).not.toHaveBeenCalled()
     expect(preview.closingAccount).toBe('2099')
     expect(preview.closingAccountName).toBe('Årets resultat')
-    expect(preview.closingLines.length).toBeGreaterThanOrEqual(3)
     expect(preview.resultAccountSummary).toHaveLength(3)
 
-    // Profit: the 2099 line is a credit equal to netResult.
-    const closingLine2099 = preview.closingLines.find((l) => l.account_number === '2099')
-    expect(closingLine2099).toBeDefined()
-    expect(closingLine2099?.debit_amount).toBe(0)
-    expect(closingLine2099?.credit_amount).toBe(preview.netResult)
+    // Profit: one resultatavslut, Dr 8999 / Cr 2099 for netResult. The result
+    // accounts themselves are not closed, so the huvudbok keeps their
+    // balances and agrees with the resultaträkning.
+    expect(preview.closingLines).toEqual([
+      { account_number: '8999', debit_amount: 150000, credit_amount: 0, line_description: 'Årets resultat' },
+      { account_number: '2099', debit_amount: 0, credit_amount: 150000, line_description: 'Årets resultat → Årets resultat' },
+    ])
+    expect(preview.closingLines.some((l) => ['3001', '5010', '6570'].includes(l.account_number))).toBe(false)
+  })
+
+  it('books a loss as Cr 8999 / Dr the closing account', async () => {
+    results = [
+      { data: { entity_type: 'enskild_firma' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 40000.1 },
+        { account_number: '5010', account_name: 'Lokalhyra', account_class: 5, closing_debit: 52000.35, closing_credit: 0 },
+      ],
+      isBalanced: true,
+      totalDebit: 52000.35,
+      totalCredit: 40000.1,
+    } as never)
+
+    const preview = await previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.netResult).toBe(-12000.25)
+    expect(preview.closingAccount).toBe('2010')
+    expect(preview.closingLines).toEqual([
+      { account_number: '8999', debit_amount: 0, credit_amount: 12000.25, line_description: 'Årets resultat' },
+      expect.objectContaining({ account_number: '2010', debit_amount: 12000.25, credit_amount: 0 }),
+    ])
+  })
+
+  it('books nothing when the result was already moved to equity by hand through 8999', async () => {
+    results = [
+      { data: { entity_type: 'aktiebolag' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 500000 },
+        { account_number: '5010', account_name: 'Lokalhyra', account_class: 5, closing_debit: 350000, closing_credit: 0 },
+        { account_number: '8999', account_name: 'Årets resultat', account_class: 8, closing_debit: 150000, closing_credit: 0 },
+        { account_number: '2099', account_name: 'Årets resultat', account_class: 2, closing_debit: 0, closing_credit: 150000 },
+      ],
+      isBalanced: true,
+      totalDebit: 500000,
+      totalCredit: 650000,
+    } as never)
+
+    const preview = await previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.netResult).toBe(0)
+    expect(preview.closingLines).toEqual([])
+    expect(preview.resultAccountSummary).toHaveLength(3)
   })
 
   it('includes year_end-tagged depreciation in netResult and matches the 2099 line (issue #766)', async () => {
@@ -2218,7 +2352,7 @@ describe('previewYearEndClosing: the omföring it discloses', () => {
 describe('kontantmetodCutoffBlockers (year-end readiness texts, #3440)', () => {
   const EMPTY: CutoffCollection = {
     receivables: [], payables: [], unknownVatTreatment: [], strayVatOnZeroRate: [],
-    undatedSettlements: [], rowlessSupplierInvoices: [], carries: [], rotPartialManual: [], rotPartialManualInvoices: [], paidBeforePosting: [],
+    undatedSettlements: [], rowlessSupplierInvoices: [], uncarriable: [], overpaid: [], carries: [], rotPartialManual: [], rotPartialManualInvoices: [], paidBeforePosting: [],
     paidBeforePostingManual: [], legacyCovered: [],
   }
   const plan = { side: 'customer', invoiceId: 'inv-1' } as KontantmetodCarryPlan
@@ -2284,6 +2418,26 @@ describe('kontantmetodCutoffBlockers (year-end readiness texts, #3440)', () => {
       collection: { rowlessSupplierInvoices: Array.from({ length: 12 }, (_, i) => `ankomstnr ${i + 1}`) },
     }), open)
     expect(many[0]!.message).toMatch(/^12 leverantörsfakturor .*ankomstnr 10 och 2 till\./)
+  })
+
+  it('names every invoice whose carry cannot be built, with why, beside the carries that can be posted', () => {
+    const refused = (reference: string, reason: string) =>
+      ({ side: 'supplier' as const, invoiceId: `id-${reference}`, reference, reason })
+    const blockers = kontantmetodCutoffBlockers(assessment({
+      plans: [plan],
+      collection: { uncarriable: [refused('L-7', 'växelkurs till kronor saknas'), refused('L-8', 'raderna stämmer inte')] },
+    }), open)
+    expect(blockers).toHaveLength(2)
+    expect(blockers[1]).toEqual({
+      code: 'KONTANTMETOD_CUTOFF_REQUIRED',
+      message: expect.stringMatching(
+        /^2 fakturor som var obetalda vid periodens slut kan inte årsomföras: L-7 \(växelkurs till kronor saknas\), L-8 \(raderna stämmer inte\)\. Rätta fakturorna och kör avgränsningen igen\./,
+      ),
+    })
+    const many = kontantmetodCutoffBlockers(assessment({
+      collection: { uncarriable: Array.from({ length: 12 }, (_, i) => refused(`L-${i + 1}`, 'x')) },
+    }), open)
+    expect(many[0]!.message).toMatch(/L-10 \(x\) och 2 till\./)
   })
 
   it('names at most ten invoices', () => {

@@ -140,7 +140,8 @@ export default function SkattekontoPage() {
   )
   const [saldo, setSaldo] = useState<SaldoEnvelope | null>(null)
   // The company's bank payments to the skattekonto that the saldo may not
-  // show yet, each with its signing (members read payment_orders and
+  // show yet, each with its signing and the columns that tell one a stopped
+  // signing kept at the bank unsigned (members read payment_orders and
   // payment_order_batches; a failed read counts nothing).
   const companyId = useCompany().company?.id ?? null
   const [skattekontoOrders, setSkattekontoOrders] = useState<SkattekontoPaymentOrderCover[]>([])
@@ -149,7 +150,9 @@ export default function SkattekontoPage() {
     let cancelled = false
     createClient()
       .from('payment_orders')
-      .select('amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)')
+      .select(
+        'amount, status, requested_execution_date, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)',
+      )
       .eq('company_id', companyId)
       .eq('purpose', 'skattekonto')
       .in('status', [...SKATTEKONTO_PAYMENT_COVER_STATUSES])
@@ -680,12 +683,20 @@ export default function SkattekontoPage() {
   const toggleSelect = selection.toggle
 
   const saldoNow = saldo?.data ? saldo.data.saldoSkatteverket : null
-  // A bank payment to the skattekonto is not in the saldo until the next
-  // sync: the shortfall counts it, by the rule Hem and the payment dialog use
-  // (lib/payments/orders/skattekonto-underway.ts), so this line never asks for
-  // money already on its way.
+  // A bank payment to the skattekonto is not in the saldo until Skatteverket
+  // books its deposit: the shortfall counts it, by the rule Hem and the
+  // payment dialog use (lib/payments/orders/skattekonto-underway.ts), so this
+  // line never asks for money already on its way. The booked rows say which
+  // deposits Skatteverket has booked; before they load, only a payment
+  // executed after the fetch counts.
   const fetchedAtMs = saldo?.fetchedAt ? Date.parse(saldo.fetchedAt) : Number.NaN
-  const paymentsCovering = skattekontoPaymentsCovering(skattekontoOrders, Number.isFinite(fetchedAtMs) ? fetchedAtMs : null)
+  const paymentsCovering = skattekontoPaymentsCovering(
+    skattekontoOrders,
+    nextCharge?.due ?? null,
+    Number.isFinite(fetchedAtMs) ? fetchedAtMs : null,
+    Date.now(),
+    tx ? tx.booked : null,
+  )
   const missing =
     nextCharge && saldoNow !== null && saldoNow < nextCharge.amount
       ? Math.round((nextCharge.amount - saldoNow - paymentsCovering) * 100) / 100

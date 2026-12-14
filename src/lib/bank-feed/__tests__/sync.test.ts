@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { NormalizedBankTransaction } from '@accounted/connect-contract'
+import type { AisBalances, NormalizedBankTransaction } from '@accounted/connect-contract'
 import { buildStableExternalIds } from '@/lib/transactions/external-id'
 import type { BankIngestRoute, IngestOptions } from '@/types'
 
@@ -9,7 +9,7 @@ vi.mock('@/lib/core/documents/document-service', () => ({ uploadDocument: (...a:
 vi.mock('../page-arrival', () => ({ recordBankFeedPageArrival: (...a: unknown[]) => mocks.arrival(...a) }))
 vi.mock('@/lib/transactions/ingest', () => ({ ingestTransactions: (...a: unknown[]) => mocks.ingest(...a) }))
 
-import { ConsentOverError, type BankFeedConnect } from '../connect'
+import { BANK_FEED_NOT_FOUND, BankFeedRefusedError, ConsentOverError, type BankFeedConnect } from '../connect'
 import { accountDedupScope, enrichmentOf, mapBankFeedRows, syncOpenPaymentsAccount, type BankFeedAccount } from '../sync'
 
 const PARTY = { orgNumber: '5595386219', accountContext: 'corporate' as const, bic: 'SWEDSESS', personalNumber: null, psuIpAddress: null, psuUserAgent: null, affiliatedAspspId: null }
@@ -318,6 +318,30 @@ describe('syncOpenPaymentsAccount', () => {
     expect(onlyBooked.available_balance).toBeUndefined()
   })
 
+  it('keeps the day and type the bank gave with the booked balance, and none with a balance that came without', async () => {
+    const run = (balances: AisBalances, acc: BankFeedAccount) => syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-11-25', toDate: '2026-12-01', bankRoute: ROUTE, party: PARTY,
+      connect: fakeConnect({ balances: vi.fn().mockResolvedValue(balances) }), now: Date.parse('2026-12-01T21:18:00Z'),
+    })
+    // Read late in the evening, the booked balance is still the close of the day before.
+    const closed = account()
+    await run({ booked: 1000, available: 850, bookedReference: { date: '2026-11-30', type: 'closingBooked' } }, closed)
+    expect(closed).toMatchObject({ balance: 1000, balance_updated_at: '2026-12-01T21:18:00.000Z', balance_reference: { date: '2026-11-30', type: 'closingBooked' } })
+
+    // Replaced with the balance, never kept: a service that does not say, a
+    // bank that names no day, the available balance taken for want of a booked one.
+    const unnamed: AisBalances[] = [
+      { booked: 750, available: 700 },
+      { booked: 750, available: 700, bookedReference: null },
+      { booked: null, available: 750, bookedReference: { date: '2026-11-30', type: 'closingBooked' } },
+    ]
+    for (const balances of unnamed) {
+      const acc: BankFeedAccount = { ...account(), balance: 5, balance_updated_at: '2026-11-26T09:41:03.637Z', balance_reference: { date: '2026-11-25', type: 'closingBooked' } }
+      await run(balances, acc)
+      expect(acc).toMatchObject({ balance: 750, balance_reference: null })
+    }
+  })
+
   it('lets a consent that is over fail the sync even from the balance read, and swallows any other balance failure', async () => {
     const over = fakeConnect({ balances: vi.fn().mockRejectedValue(new ConsentOverError('over')) })
     await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: over }))
@@ -326,6 +350,11 @@ describe('syncOpenPaymentsAccount', () => {
     const acc = account()
     await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: flaky })).resolves.toMatchObject({ imported: 1 })
     expect(acc.balance).toBeUndefined()
+    // A balance read answered 404 just after the same account's transactions
+    // were read is no sign the bank lost the account: the sync stands, so the
+    // feed never asks for a renewal on it.
+    const unknown = fakeConnect({ balances: vi.fn().mockRejectedValue(new BankFeedRefusedError('not found', { code: BANK_FEED_NOT_FOUND, status: 404 })) })
+    await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: unknown })).resolves.toMatchObject({ imported: 1 })
   })
 
   it('hands back what the service says about the bank\'s enrichment, and how many stored rows the re-read updated', async () => {

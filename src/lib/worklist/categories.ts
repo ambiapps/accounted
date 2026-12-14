@@ -35,7 +35,7 @@ import {
 } from '@/lib/bookkeeping/matchable-statuses'
 import { matchRowsToInvoiceCombinations, type CombinationInvoice } from '@/lib/transactions/invoice-combination'
 import { BANKGIRO_SPLIT_METHOD } from '@/lib/transactions/part-suggestions'
-import { todayIsoStockholm, previousMonthEndIso } from '@/lib/dates/iso'
+import { addDaysIso, todayIsoStockholm, previousMonthEndIso } from '@/lib/dates/iso'
 import { filterOverdueInvoices, filterOwedInvoices } from '@/lib/invoices/overdue'
 import { summarizeOverdueInvoices } from './overdue-summary'
 import { PAYMENT_STATUSES_TO_BOOK, SETTLEMENT_STATUSES_TO_BOOK } from '@/lib/collections/settlements-ui'
@@ -50,7 +50,14 @@ import { readCompanyOrgNumber } from '@/lib/company/org-number'
 import { listPeppolFailedInvoiceIds } from '@/lib/invoices/peppol-failed-invoices'
 import { switchStateFor } from '@/lib/bank-feed/switch-campaign'
 import { paymentsAdmitted } from '@/lib/payments/orders/pilot'
-import { SKATTEKONTO_PAYMENT_COVER_STATUSES, skattekontoPaymentsCovering, type SkattekontoPaymentOrderCover } from '@/lib/payments/orders/skattekonto-underway'
+import {
+  mayAwaitSkattekontoCredit,
+  SKATTEKONTO_CREDIT_WINDOW_DAYS,
+  SKATTEKONTO_PAYMENT_COVER_STATUSES,
+  skattekontoPaymentsCovering,
+  type SkattekontoCredit,
+  type SkattekontoPaymentOrderCover,
+} from '@/lib/payments/orders/skattekonto-underway'
 import { readVerificationRecord } from '@/lib/payments/orders/verification-record'
 import { deriveVerificationState, RENEWAL_DUE_STATES } from '@/lib/payments/orders/verification-state'
 import { readPaymentAccounts } from '@/lib/payments/orders/payment-accounts'
@@ -456,7 +463,7 @@ export async function listSupplierInvoiceAttestsDue(
 
     const { data: invoices, error } = await supabase
       .from('supplier_invoices')
-      .select('id, user_id, supplier_invoice_number, arrival_number, total, total_sek, exchange_rate, currency, due_date, is_credit_note, supplier:suppliers(name)')
+      .select('id, user_id, supplier_id, supplier_invoice_number, arrival_number, total, total_sek, exchange_rate, currency, due_date, is_credit_note, supplier:suppliers(name)')
       .eq('company_id', companyId)
       .in('status', ['registered', 'overdue'])
       .is('approved_at', null)
@@ -470,6 +477,7 @@ export async function listSupplierInvoiceAttestsDue(
     type Row = {
       id: string
       user_id: string
+      supplier_id: string
       supplier_invoice_number: string | null
       arrival_number: number
       total: number
@@ -1790,9 +1798,11 @@ const BALANCE_SNAPSHOT_KEY = 'skattekonto_balance_snapshot'
 
 /**
  * What the company's bank payments to the skattekonto (payment_orders with
- * purpose 'skattekonto') already cover and the synced saldo cannot show yet:
- * every order on its way to the bank (approved up to accepted, a signing
- * nobody finished only for as long as it can still finish), and every one
+ * purpose 'skattekonto') already cover of the charge due on `due` and the
+ * synced saldo cannot show yet: every order on its way to the bank (approved
+ * up to accepted, a signing nobody finished only for as long as it can still
+ * finish, never a payment a stopped signing kept at the bank unsigned) that
+ * goes out in time for the charge, and every one
  * the bank executed after the saldo was fetched. A draft nobody approved pays
  * nothing. Without a snapshot (fetchedAtMs null) only the orders on their way
  * count, since nothing tells whether an executed one already reached the
@@ -1802,11 +1812,15 @@ const BALANCE_SNAPSHOT_KEY = 'skattekonto_balance_snapshot'
 async function skattekontoPaymentsUnderway(
   supabase: SupabaseClient,
   companyId: string,
+  due: string,
   fetchedAtMs: number | null,
+  today: string,
 ): Promise<number> {
   const { data, error } = await supabase
     .from('payment_orders')
-    .select('amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)')
+    .select(
+      'amount, status, requested_execution_date, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)',
+    )
     .eq('company_id', companyId)
     .eq('purpose', 'skattekonto')
     .in('status', [...SKATTEKONTO_PAYMENT_COVER_STATUSES])
@@ -1814,7 +1828,25 @@ async function skattekontoPaymentsUnderway(
     logAndZero('skattekonto_payment_due', companyId, error)
     return 0
   }
-  return skattekontoPaymentsCovering((data ?? []) as SkattekontoPaymentOrderCover[], fetchedAtMs)
+  const orders = (data ?? []) as SkattekontoPaymentOrderCover[]
+  const nowMs = Date.now()
+  // The deposits Skatteverket booked lately, read only when an executed
+  // payment may still be missing from the saldo: it covers until its own
+  // deposit is among them. An unread list is "not known", never "none
+  // booked": such a payment then counts only when executed after the fetch.
+  let credits: SkattekontoCredit[] | null = null
+  if (fetchedAtMs !== null && orders.some((order) => mayAwaitSkattekontoCredit(order, nowMs))) {
+    const creditsRes = await supabase
+      .from('skattekonto_transactions')
+      .select('transaktionsdatum, belopp_skatteverket')
+      .eq('company_id', companyId)
+      .eq('status', 'booked')
+      .gt('belopp_skatteverket', 0)
+      .gte('transaktionsdatum', addDaysIso(today, -SKATTEKONTO_CREDIT_WINDOW_DAYS))
+    if (creditsRes.error) logAndZero('skattekonto_payment_due', companyId, creditsRes.error)
+    else credits = (creditsRes.data ?? []) as SkattekontoCredit[]
+  }
+  return skattekontoPaymentsCovering(orders, due, fetchedAtMs, nowMs, credits)
 }
 
 /**
@@ -1881,7 +1913,7 @@ export async function listSkattekontoPaymentDue(
   // A payment made through the bank is not in the saldo yet: Hem and the
   // payment dialog must never ask for it again.
   const fetchedAt = typeof snapshotValue?.fetchedAt === 'number' ? snapshotValue.fetchedAt : null
-  const amount = roundOre(shortfall - (await skattekontoPaymentsUnderway(supabase, companyId, fetchedAt)))
+  const amount = roundOre(shortfall - (await skattekontoPaymentsUnderway(supabase, companyId, due, fetchedAt, today)))
   if (amount <= 0) return null
 
   const { data: company, error: companyError } = await supabase

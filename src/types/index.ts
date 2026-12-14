@@ -265,6 +265,8 @@ export interface UserUiState {
   trial_expired_ack?: Record<string, string>
   // Transaktioner column visibility (lib/transactions/columns-v2).
   tx_columns?: { hidden?: string[] }
+  // Leverantörsfakturor's extra columns switched on (lib/supplier-invoices/list-columns).
+  si_columns?: { shown?: string[] }
   // Kom igång steps this user chose to skip, keyed per company
   // (companyId -> step ids, lib/onboarding/checklist SKIPPABLE_SETUP_STEPS).
   setup_skipped?: Record<string, string[]>
@@ -282,6 +284,10 @@ export interface UserUiState {
   // keyed per company (companyId -> ISO timestamp, lib/questions/consent).
   // Hides the ask for this person only; the company's answer is not touched.
   agent_questions_not_now?: Record<string, string>
+  // The newest mailed file this user has seen not saved, keyed per company
+  // (companyId -> ISO timestamp of its arrival, lib/inkorg/unsaved-arrivals):
+  // the line at the top of Inkommande shows only what came in after it.
+  inbox_unsaved_seen?: Record<string, string>
   // One-time Discord invite card (components/community/DiscordInviteCard):
   // ISO timestamp of when the user closed it or clicked through. Per user,
   // not per company: it is one community.
@@ -302,6 +308,10 @@ export interface UserUiState {
   // JournalEntryList). Per person, for every company and device: a sign-out
   // empties the browser's storage, so it is kept here.
   journal_density?: 'compact' | 'comfortable'
+  // The Inkorg focus view's "Så bokförs den" fold as this person last left
+  // it (components/inkorg/use-booking-fold-memory.ts): whoever opens the
+  // lines before booking sees them open on every document after.
+  inkorg_booking_open?: boolean
   // Startsida, keyed per company (companyId -> start page id,
   // lib/company/start-page.ts): where a sign-in or a company switch lands
   // when nothing asked for another page. Read through storedStartPages: an
@@ -312,6 +322,11 @@ export interface UserUiState {
   // 0.3 to 0.7, once the person has dragged; null or absent is the automatic
   // layout. Per person, for every company and device.
   document_split?: number | null
+  // The order of the byrå's client list (Klienter, lib/clients/aggregate.ts
+  // CLIENT_SORTS): urgency, the byrå's customer number, or name. Per person,
+  // for every byrå and device. Read through readClientSort: a value this build
+  // does not know reads as urgency.
+  client_sort?: 'urgent' | 'client_number' | 'name'
 }
 
 export type AgentPanelMode = 'docked' | 'floating'
@@ -375,6 +390,13 @@ export type InvoiceStatus =
 
 // Invoice document type
 export type InvoiceDocumentType = 'invoice' | 'proforma' | 'delivery_note' | 'quote'
+
+/**
+ * What the invoice PDF and the invoice email can print: an invoice row's own
+ * document, or the order confirmation made from a sales order
+ * (lib/sales-orders/order-confirmation.ts). Never a stored document_type.
+ */
+export type PrintedDocumentType = InvoiceDocumentType | 'order_confirmation'
 
 // Offert decision. Lives in invoices.quote_status for document_type 'quote'
 // only; the lifecycle column `status` keeps meaning draft / sent / cancelled.
@@ -466,7 +488,7 @@ export type BankConnectionStatus = 'pending' | 'pending_selection' | 'active' | 
  * (lib/currency/riksbanken.ts), which is the wider set a rate exists for;
  * lib/currency/__tests__/currencies.test.ts pins both.
  */
-export const CURRENCIES = ['SEK', 'EUR', 'USD', 'GBP', 'NOK', 'DKK', 'CHF', 'CAD'] as const
+export const CURRENCIES = ['SEK', 'EUR', 'USD', 'GBP', 'NOK', 'DKK', 'CHF', 'CAD', 'AUD'] as const
 export type Currency = (typeof CURRENCIES)[number]
 /** Currencies that need an exchange rate to reach SEK. */
 export const FOREIGN_CURRENCIES: readonly Currency[] = CURRENCIES.filter((c) => c !== 'SEK')
@@ -642,6 +664,12 @@ export interface CompanySettings {
    * month before it. Null: none.
    */
   preliminary_tax_first_due_date?: string | null
+  /**
+   * Last day of Skatteverket's befrielse from särskild uppgift (SFL 33 kap.
+   * 4 §, SKV 2501), YYYY-MM-DD: no INK3 deadline for a räkenskapsår that
+   * ends on or before it. Null: no decision.
+   */
+  ink3_exempt_through?: string | null
 
   // Share capital per Bolagsverket (aktiekapital note in the annual report).
   // Kvotvärde is derived as aktiekapital / antal_aktier, never stored.
@@ -771,6 +799,11 @@ export interface CompanySettings {
   // referens on the invoice PDF (default false). Optional in TS: a row read
   // before the column's migration has it absent, which prints no row.
   invoice_show_project?: boolean
+  // The org number on invoices to private persons (default true). Only an
+  // enskild firma without VAT registration may turn it off
+  // (lib/invoices/seller-org-number.ts). Optional in TS: absent on a row read
+  // before the column's migration, which prints it.
+  invoice_show_org_number?: boolean
   invoice_show_company_name: boolean
   invoice_company_name_position: 'header' | 'footer'
   invoice_late_fee_text: string | null
@@ -808,6 +841,10 @@ export interface CompanySettings {
 
   // Editable invoice email texts. null = all defaults.
   invoice_email_texts: InvoiceEmailTexts | null
+  // The plain invoice email: only greeting, message and sign-off beside the
+  // PDF (default false). Optional in TS: absent on a row read before the
+  // column's migration, which sends the full email.
+  invoice_email_simple?: boolean
   // Fixed invoice-email recipients. null and [] both mean no fixed copies
   // (the company-email fallback ended with migration 20260914110000).
   invoice_email_cc_addresses?: string[] | null
@@ -901,14 +938,26 @@ export interface CompanySettings {
   // the employer's own view always prints both (build-payslip-data).
   salary_payslip_show_employer_cost: boolean
   salary_payslip_show_breakdown: boolean
-  // Regionalt stöd (migration 20261026110000): employees work at a fast
-  // driftställe in a stödområde (lag 2001:1170). Snapshotted into each run's
+  // Regionalt stöd (migration 20261026110000): the company has a fast
+  // driftställe in a stödområde (lag 2001:1170); employees.regional_support
+  // says who works there. Both are snapshotted into each run's
   // calculation_params at :calculate (lib/salary/regional-support.ts).
   salary_regional_support: boolean
+  // The company's tjänsteställe for the arbetsgivardeklaration (migration
+  // 20261211152913, lib/salary/agi/workplace.ts): fält 245 and 246 for an
+  // employee without an answer of their own. Both or neither; absent until
+  // the migration has run.
+  agi_workplace_street?: string | null
+  agi_workplace_city?: string | null
   // Avvikelseperiod (migration 20260918120000): the month a new salary run
   // reads absence and worked days from. 'previous_month' is the common
   // Swedish setup (innevarande månads lön, föregående månads avvikelser).
   salary_deviation_period: 'same_month' | 'previous_month'
+  // The month's draft salary run created by itself (migration
+  // 20261213201000, lib/salary/auto-run.ts): days before salary_pay_day, and
+  // the person it is created as. Null: off; absent until the migration ran.
+  salary_auto_run_days_before?: number | null
+  salary_auto_run_by?: string | null
   // Semesterår basis (migration 20260713122000): 'statutory_apr_mar'
   // (Semesterlagen 3 §, a new company's default since 20261124191700) or
   // 'calendar' (Jan to Dec, under a kollektivavtal). Cannot change while
@@ -1558,6 +1607,8 @@ export interface SalesOrder {
   notes: string | null
   default_dimensions: Record<string, string>
   confirmed_at: string | null
+  /** When the order confirmation last went to the customer by email; null when it never has. */
+  confirmation_sent_at?: string | null
   completed_at: string | null
   cancelled_at: string | null
   created_at: string
@@ -2081,6 +2132,9 @@ export interface Invoice {
   payments?: InvoicePayment[]
 }
 
+/** An invoice, or a document laid out like one, as the PDF and the email read it. */
+export type PrintedInvoice = Omit<Invoice, 'document_type'> & { document_type: PrintedDocumentType }
+
 /**
  * email: sent from Accounted. manual: marked sent, delivered elsewhere.
  * import: the invoice's own PDF from the previous system (Fortnox), archived
@@ -2337,6 +2391,9 @@ export interface RecurringInvoiceSchedule {
   // Relations
   customer?: Customer
   items?: RecurringInvoiceScheduleItem[]
+  // The lines waiting for the next invoice only, as the app's routes answer
+  // them beside `items`, the template (withTemplateItems).
+  one_off_items?: RecurringInvoiceScheduleItem[]
 }
 
 export interface RecurringInvoiceScheduleItem {
@@ -2361,6 +2418,14 @@ export interface RecurringInvoiceScheduleItem {
   // number and revenue account) onto the generated invoice line. Undefined
   // until migration 20261101003800 has run.
   article_id?: string | null
+  // Every generated invoice periodiserar this line to the billing period it
+  // covers (the schedule's period_start); lib/invoices/recurring-accrual.ts.
+  accrue_to_period?: boolean
+  // A line for the schedule's next invoice only, and the invoice that billed
+  // it (null: it waits for one). Read through splitScheduleLines. Undefined
+  // until migration 20261211010217 has run.
+  one_off?: boolean
+  one_off_invoice_id?: string | null
   created_at: string
 }
 
@@ -3338,6 +3403,20 @@ export interface SIEExportOptions {
    * own closing: including a closing entry would zero out the P&L accounts.
    */
   exclude_year_end_closing?: boolean
+  /**
+   * The part of the year to export, from resolveSIESelection
+   * (lib/reports/sie-export-selection.ts). Absent or null: the complete file.
+   */
+  selection?: SIESelection | null
+}
+
+/** The verifikat of part of a fiscal year: an SIE 4I file, without balances. */
+export interface SIESelection {
+  /** Inclusive bounds on entry_date, inside the fiscal year. */
+  from_date: string
+  to_date: string
+  /** Null: every series. */
+  voucher_series: string[] | null
 }
 
 // Input types for creating entries
@@ -3656,7 +3735,7 @@ export interface SendingDomainDnsRecord {
   priority?: number
 }
 
-// Opt-in per-company sender identity for invoice email. Only a row with
+// Opt-in per-company sender identity for invoice and signing email. Only a row with
 // status = 'verified' AND enabled = true changes the From header; everything
 // else falls back to the platform sender.
 export interface CompanySendingDomain {
@@ -4058,6 +4137,18 @@ export interface VatDeclaration {
    * hand.
    */
   rcBasisByRate?: { r25: number; r12: number; r6: number }
+  /**
+   * The VMB output VAT of the period, 2616/2626/2636 as rutor 10-12 read them,
+   * per momssats: r25/r12/r6. Carried so a caller that reads the declaration
+   * over HTTP can hand `runVatDeclarationChecks` the input for
+   * VMB_BASE_VAT_MISMATCH, which holds ruta 07 against the underlag this moms
+   * was computed on. Produced by `vmbOutputVatByRate()`
+   * (lib/reports/vat-declaration.ts), never by hand.
+   *
+   * Optional because it crosses a JSON boundary: absent on a response from an
+   * older deploy, and then the check stays silent rather than guessing.
+   */
+  vmbOutputVatByRate?: { r25: number; r12: number; r6: number }
   /**
    * Class 3 accounts with a balance in the period that the declaration puts in
    * no ruta: no momskod, no momssats and no fixed BAS ruta (#3387). Carried so
@@ -4684,7 +4775,13 @@ export interface ContinuityCheckResult {
 // ============================================================
 
 export interface RevaluationItem {
-  type: 'receivable' | 'payable'
+  /**
+   * receivable: an open invoice (1510), payable: an open supplier invoice
+   * (2440), both against 3960/7960. cash_account: a bank account kept in the
+   * currency (19xx) against 8331/8336; source_id is the cash account, and
+   * original_rate the average rate its kronor stand at.
+   */
+  type: 'receivable' | 'payable' | 'cash_account'
   source_id: string
   reference: string
   currency: Currency
@@ -5047,9 +5144,10 @@ export interface IngestResult {
   rows_left_at_company_switch?: number
 }
 
-// ── Webshop orders (Orders page; synced by the woocommerce/shopify/zettle extensions, read from a Kustom settlement file) ──
+// ── Webshop orders (Orders page; synced by the woocommerce/shopify/zettle extensions, read from a Kustom settlement file, sent over the API) ──
 
-export type WebshopPlatform = 'woocommerce' | 'shopify' | 'zettle' | 'kustom'
+/** 'api': rows a merchant's own system sends (operation webshop-orders.import). */
+export type WebshopPlatform = 'woocommerce' | 'shopify' | 'zettle' | 'kustom' | 'api'
 export type WebshopOrderRowType = 'order' | 'refund'
 
 /** One VAT rate bucket of an order, in the order's currency. */
@@ -5083,7 +5181,10 @@ export interface WebshopOrder {
   connection_id: string | null
   row_type: WebshopOrderRowType
   parent_order_id: string | null
-  /** Frozen feed scheme: woo_{scope}_order_{id} / woo_{scope}_refund_{id}. */
+  /**
+   * Frozen feed scheme: woo_{scope}_order_{id} / woo_{scope}_refund_{id};
+   * api_{store_key}_order_{order_id} / api_{store_key}_refund_{refund_id}.
+   */
   external_id: string
   platform_order_id: string
   order_number: string
@@ -5119,40 +5220,59 @@ export interface WebshopOrder {
    * shipping line (WooCommerce), null for a local pickup or when the store
    * withholds addresses. WooCommerce rows synced before the sync read the
    * shipping address hold the BILLING country (customer_country_taxed false).
+   * An api row holds the taxed country its sender stated (taxed_country).
    */
   customer_country: string | null
   /**
    * WooCommerce: true when customer_country is the country the sale is taxed
    * in, read with the shipping address. False on rows synced before (their
    * customer_country is the billing country) until the sync reads the order
-   * again, and on the other platforms' rows. The country rules key on a
-   * WooCommerce row only when true (carriesTaxedCountry); a Shopify row
-   * always holds the taxed country.
+   * again. True on every api row: its sender states the taxed country. False
+   * on the other platforms' rows. The country rules key on a WooCommerce or
+   * api row only when true (carriesTaxedCountry); a Shopify row always holds
+   * the taxed country.
    */
   customer_country_taxed: boolean
   /**
    * The billing address country the store sent, beside the address lines
-   * below (WooCommerce order rows; null on the other platforms' rows, on
-   * refund rows and on rows synced before it was stored).
+   * below (WooCommerce and api order rows; null on the other platforms'
+   * rows, on refund rows and on rows synced before it was stored).
    */
   customer_address_country: string | null
   /**
-   * The billing address the store sent with the order, on WooCommerce order
-   * rows (null on the other platforms' rows and on refund rows). A customer
-   * that the create-invoice route creates from the order gets it.
+   * The billing address the store sent with the order, on WooCommerce and
+   * api order rows (null on the other platforms' rows and on refund rows). A
+   * customer that the create-invoice route creates from the order gets it.
    */
   customer_address_line1: string | null
   customer_address_line2: string | null
   customer_postal_code: string | null
   customer_city: string | null
   /**
-   * Shopify: true when the store reported that no line of the order needs
-   * shipping (digital products, services), on the order row and its refund
-   * rows. The country rules then book a sale abroad as services
+   * The buyer's EU VAT number from the store's checkout, on WooCommerce and
+   * api order rows (null on the other platforms' rows, on refund rows and on
+   * rows synced before it was stored). A customer that the create-invoice
+   * route creates from the order gets it when VIES confirms it
+   * (orderBuyerVatNumber).
+   */
+  customer_vat_number: string | null
+  /**
+   * Shopify and api: true when the store reported that no line of the order
+   * needs shipping (digital products, services), on the order row and its
+   * refund rows. The country rules then book a sale abroad as services
    * (country-routing.ts). False when a line ships, when that is not known,
    * and for every other platform.
    */
   ships_nothing: boolean
+  /**
+   * Shopify: true when the store reported that every line of the order needs
+   * shipping (goods only), on the order row and its refund rows. False when a
+   * line does not ship, when that is not known (a row stored before the
+   * column included), and for every other platform. Goods or services is read
+   * through orderSupplyOf (country-routing.ts), which says neither when both
+   * flags are false.
+   */
+  ships_everything: boolean
   payment_method: string | null
   payment_method_title: string | null
   gateway_reference: string | null
@@ -5215,7 +5335,7 @@ export interface WebshopPayout {
   reference: string | null
   payout_date: string
   currency: string
-  /** What reached the bank: the sum of `lines`. */
+  /** What the provider pays to the bank: the sum of `lines`. Shopify's is stored from the day it is scheduled. */
   amount: number
   lines: WebshopPayoutLine[]
   /** The bank row whose booking claimed the payout. */
@@ -5398,6 +5518,8 @@ export interface KPIReport {
   cashPosition: number             // SEK (sum of 19xx account balances)
   outstandingReceivables: number   // SEK
   overdueReceivables: number       // SEK
+  outstandingPayables: number      // SEK, open supplier invoices (leverantörsreskontra)
+  overduePayables: number          // SEK, the part of outstandingPayables past its due date
   vatLiability: number             // SEK, moms on 26xx not yet moved by a momsredovisning (positive = owe, negative = refund); not ruta 49
   totalRevenue: number             // SEK
   totalExpenses: number            // SEK
@@ -5522,6 +5644,27 @@ export interface Employee {
   last_name: string
   personnummer: string
   personnummer_last4: string
+  /** Anställningsnummer: the key another system (a time system, a payroll
+   * app, a PAXml anstid) names the employee by; unique per company whatever
+   * its case (migration 20261211100000). Null when none is set. */
+  employee_number?: string | null
+  /**
+   * Where the employee works, for the arbetsgivardeklaration (fält 245, 246
+   * and 060; lib/salary/agi/workplace.ts, migration 20261211104417): the one
+   * tjänsteställe's street and ort together, or workplace_several; neither is
+   * not answered. Absent before the migration.
+   */
+  workplace_street?: string | null
+  workplace_city?: string | null
+  workplace_several?: boolean
+  arbetsstallenummer?: number | null
+  /**
+   * Regionalt stöd: works at a fast driftställe in a stödområde
+   * (lib/salary/regional-support.ts, migration 20261213114634). Counts only
+   * while company_settings.salary_regional_support is on. Absent before the
+   * migration.
+   */
+  regional_support?: boolean
   employment_type: EmploymentType
   // Which BAS wage series the employee books on (employment_type 'employee'
   // only): arbetare 70xx, tjänstemän 72xx. lib/salary/account-mapping.ts.
@@ -5634,6 +5777,8 @@ export interface SalaryRun {
   corrects_run_id: string | null
   /** The run's number in its period: 1 for the ordinary run, 2 and up for an extra run (migration 20261128090000). */
   run_number?: number
+  /** The payslip lines come finished from another system (migration 20261210220000, lib/salary/external-pay-lines.ts). */
+  external_pay_lines?: boolean
   // Payslip sections the employee copy was issued with (migration
   // 20260930200000). All null until the payslips first go to employees;
   // written once (lib/salary/payslips/section-snapshot).
@@ -5720,8 +5865,8 @@ export interface SalaryLineItem {
   one_off_tax_percent?: number | null
   /** Engine provenance (migration 20260919120000): 'vacation_compensation' on the
    *  semesterersättning row run-calculation derives, 'vacation_pay' on the
-   *  vacation rows it derives from vacation days taken (migration
-   *  20261023142500); null on manual rows. */
+   *  vacation rows it derives (migration 20261023142500): the days from the
+   *  payroll calendar and the pay for vacation days; null on manual rows. */
   calculation_source?: 'vacation_compensation' | 'vacation_pay' | null
   /** Which vacation pool a vacation line draws from (migration 20260919130100);
    *  null = paid. Only on item_type 'vacation'. */
@@ -5735,6 +5880,27 @@ export interface SalaryLineItem {
    *  with the salary under a central kollektivavtal (migration 20261125180000,
    *  lib/salary/variable-vacation-pay.ts); absent before the migration. */
   settles_variable_vacation_pay?: boolean
+  /** The company pay type the line was made from (migration 20261210222100,
+   *  lib/salary/pay-types.ts); null or absent on a line made from a type alone. */
+  pay_type_id?: string | null
+  created_at: string
+  updated_at: string
+}
+
+/**
+ * A company pay type (löneartsregister, migration 20261210222100): a code and
+ * a name over one payslip line type, with an optional account and default
+ * price. Tax, avgifter, AGI field and vacation basis follow item_type.
+ */
+export interface SalaryPayType {
+  id: string
+  company_id: string
+  code: string
+  name: string
+  item_type: SalaryLineItemType
+  account_number: string | null
+  default_unit_price: number | null
+  is_active: boolean
   created_at: string
   updated_at: string
 }

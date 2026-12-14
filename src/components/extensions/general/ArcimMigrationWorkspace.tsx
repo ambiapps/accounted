@@ -9,6 +9,7 @@ import { useOAuthPopup } from '@/lib/hooks/use-oauth-popup'
 import { useAccounts } from '@/lib/reference-data/hooks'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useTranslations } from 'next-intl'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
@@ -366,7 +367,10 @@ import type {
   AssetSkipReasons,
 } from '@/extensions/general/arcim-migration/types'
 import type { SieFetchFailure } from '@/extensions/general/arcim-migration/lib/sie-fetcher'
-import type { DocumentImportRunStatus } from '@/extensions/general/arcim-migration/lib/document-import-run'
+import type {
+  DocumentImportRunStatus,
+  FailedUnderlagSample,
+} from '@/extensions/general/arcim-migration/lib/document-import-run'
 import type { FortnoxTopupView } from '@/extensions/general/arcim-migration/lib/fortnox-topup'
 import {
   buildMigrateRequests,
@@ -747,6 +751,12 @@ interface ConnectionStatus {
    */
   underlagOnReplacedCopies?: number
   /**
+   * A ledger import whose underlag no run ever fetched: the provider and how
+   * many imported verifikat came in without any document. Null otherwise;
+   * optional only for a server that predates the field.
+   */
+  underlagNotFetched?: { provider: ArcimProvider; vouchers: number } | null
+  /**
    * The nightly top-up from Fortnox: its switch and latest run. Null when it
    * was never turned on; optional only for a server that predates the field.
    */
@@ -874,6 +884,31 @@ function documentRunLeftOut(
   ].filter((item): item is string => item !== null)
 }
 
+/**
+ * A ledger import whose underlag never came: how many verifikat are in the
+ * books without their files, and the two ways to get them (the row's "Hämta
+ * underlag", or the files themselves when the provider can no longer be
+ * reached).
+ */
+export function UnderlagNotFetchedLine({ provider, vouchers }: { provider: string; vouchers: number }) {
+  const t = useTranslations('extensions')
+  const line = 'mt-0.5 text-xs text-muted-foreground tabular-nums'
+  return (
+    <>
+      <p className={line}>{t('ext_arcim_documents_not_fetched', { provider, count: vouchers })}</p>
+      <p className={line}>
+        {t('ext_arcim_documents_not_fetched_files', { provider })}{' '}
+        <Link
+          href={UNDERLAG_UPLOAD_HREF}
+          className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+        >
+          {t('ext_arcim_documents_upload_link')}
+        </Link>
+      </p>
+    </>
+  )
+}
+
 /** The latest underlag run under its connection: what came in, and what did not. */
 export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus }) {
   const t = useTranslations('extensions')
@@ -897,12 +932,14 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
     )
   }
   const left = documentRunLeftOut(note, t)
+  const provider = ARCIM_PROVIDERS.find(p => p.id === run.provider)?.name ?? run.provider
   return (
     <>
       <p className={line}>
         {t('ext_arcim_documents_last_run_complete', { date: formatDate(note.date), present: note.present, total: note.total })}
       </p>
       {left.length > 0 && <p className={line}>{t('ext_arcim_documents_last_run_left', { items: left.join(', ') })}</p>}
+      <FailedUnderlagList samples={note.failedSamples} failed={note.failed} provider={provider} />
     </>
   )
 }
@@ -1075,6 +1112,16 @@ export function ProviderStep({
                     {supportsUnderlagImport(consent.provider)
                       && connectionStatus?.latestDocumentImport?.provider === consent.provider && (
                       <DocumentImportRunLine run={connectionStatus.latestDocumentImport} />
+                    )}
+                    {/* No run ever fetched the underlag: the verifikat are in
+                        the books without their files, said with the count and
+                        the two ways to get them, so the migration does not
+                        read as failed. */}
+                    {connectionStatus?.underlagNotFetched?.provider === consent.provider && (
+                      <UnderlagNotFetchedLine
+                        provider={providerInfo?.name ?? consent.provider}
+                        vouchers={connectionStatus.underlagNotFetched.vouchers}
+                      />
                     )}
                     {/* What the stored key is for now (crm#1476): customers
                         asked whether it is still used and whether Accounted
@@ -2045,6 +2092,9 @@ export function OptionsStep({
                 {importedYears.length > 0 && (
                   <p className="pt-1 text-xs text-muted-foreground">{t('ext_arcim_option_sie_replace_help')}</p>
                 )}
+                {/* A year imported again stornos its earlier import; the
+                    clean restart is named beside the choice. */}
+                {yearsToReplace.length > 0 && <MigrationRestartOffer className="pt-2" />}
               </div>
             )}
             {/* Verifikationsserie: one aligned row, not a nested box. */}
@@ -2509,6 +2559,62 @@ function DocumentDisclosure({ summary, children }: { summary: string; children: 
   )
 }
 
+/** How a failed file is named: by the verifikat it was meant for, or by its invoice. */
+const FAILED_UNDERLAG_ITEM = {
+  voucher: 'ext_arcim_documents_failed_item_voucher',
+  supplier_invoice: 'ext_arcim_documents_failed_item_supplier_invoice',
+  customer_invoice: 'ext_arcim_documents_failed_item_customer_invoice',
+} as const satisfies Record<FailedUnderlagSample['kind'], string>
+
+/**
+ * Which files "Kunde inte hämtas" counts, one click down: each by its
+ * verifikat (a link when the verifikat is here) or its invoice, in the
+ * source's own numbering. A count alone left a byrå unable to find the few
+ * among thousands of verifikat without underlag before cancelling the old
+ * system. Runs stored before the names were kept show nothing here. A copy
+ * the provider will not hand out (a credited Bokio invoice) says so: asking
+ * again does not bring it, so its copy is kept from the provider.
+ */
+function FailedUnderlagList({
+  samples,
+  failed,
+  provider,
+}: {
+  samples: FailedUnderlagSample[]
+  failed: number
+  provider: string
+}) {
+  const t = useTranslations('extensions')
+  if (samples.length === 0) return null
+  const more = failed - samples.length
+  return (
+    <DocumentDisclosure summary={t('ext_arcim_documents_failed_show')}>
+      <ul className="space-y-0.5 tabular-nums">
+        {samples.map((sample) => {
+          const name = t(FAILED_UNDERLAG_ITEM[sample.kind], { label: sample.label, provider })
+          const dated = sample.date ? `${name}, ${formatDate(sample.date)}` : name
+          const text = sample.refused ? `${dated}: ${t('ext_arcim_documents_failed_item_refused', { provider })}` : dated
+          return (
+            <li key={sample.uploadId}>
+              {sample.journalEntryId ? (
+                <Link
+                  href={`/bookkeeping/${sample.journalEntryId}`}
+                  className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+                >
+                  {text}
+                </Link>
+              ) : (
+                text
+              )}
+            </li>
+          )
+        })}
+        {more > 0 && <li>{t('ext_arcim_documents_failed_more', { count: more })}</li>}
+      </ul>
+    </DocumentDisclosure>
+  )
+}
+
 /** The icon column of a documents state, aligned with the first line of its lead. */
 const DOCUMENT_STATE_ICON = 'mt-1 h-4 w-4 shrink-0'
 
@@ -2568,6 +2674,7 @@ function DocumentOutcomeRow({
   label,
   hint,
   tone = 'muted',
+  detail,
   children,
 }: {
   count: number
@@ -2575,6 +2682,8 @@ function DocumentOutcomeRow({
   hint: string
   /** `failed` is the one count that is a failure, so the one in the failure colour. */
   tone?: 'muted' | 'failed'
+  /** Under the hint: which items the count is, one click down. */
+  detail?: React.ReactNode
   children?: React.ReactNode
 }) {
   return (
@@ -2591,6 +2700,7 @@ function DocumentOutcomeRow({
         <div className="min-w-0 flex-1">
           <p className="text-[13px] leading-5">{label}</p>
           <p className="text-xs leading-5 text-muted-foreground">{hint}</p>
+          {detail}
         </div>
         {children && <div className="flex shrink-0 flex-wrap items-center gap-2">{children}</div>}
       </div>
@@ -2619,9 +2729,21 @@ export function DocumentImportFollowUp({
 }) {
   const t = useTranslations('extensions')
 
-  if (state.phase === 'hidden' || state.phase === 'dismissed') return null
+  if (state.phase === 'hidden') return null
 
   const provider = ARCIM_PROVIDERS.find(p => p.id === state.provider)?.name ?? state.provider ?? ''
+
+  // "Inte nu" leaves the migration's result as it is, with one line that the
+  // underlag found did not come and how to get them later: without it the
+  // verifikat read as having come in without their files for good.
+  if (state.phase === 'dismissed') {
+    if (state.found <= 0) return null
+    return (
+      <p className="max-w-3xl text-[13px] leading-5 text-muted-foreground tabular-nums">
+        {t('ext_arcim_documents_dismissed', { provider, count: state.found })}
+      </p>
+    )
+  }
 
   // Underlag whose verifikat sits in a klarmarkerat or locked year: the
   // database refuses those links, so a retry cannot help. Say which years and
@@ -2776,7 +2898,12 @@ export function DocumentImportFollowUp({
           present: finished.present,
           total: finished.total,
         })}
-        sub={leftOut.length > 0 ? t('ext_arcim_documents_last_run_left', { items: leftOut.join(', ') }) : undefined}
+        sub={leftOut.length > 0 ? (
+          <>
+            {t('ext_arcim_documents_last_run_left', { items: leftOut.join(', ') })}
+            <FailedUnderlagList samples={finished.failedSamples} failed={finished.failed} provider={provider} />
+          </>
+        ) : undefined}
       >
         {notes.length > 0 && <ul className="space-y-2">{notes}</ul>}
         <div className="space-y-2">
@@ -2837,8 +2964,8 @@ export function DocumentImportFollowUp({
       // The run is a success with exceptions, never a scoreboard: what landed
       // leads, and only the counts above zero follow, each with its own way
       // forward.
-      const { linked, skipped, unmatched, failed, customerInvoicePdfs } = state.result
-      // Customer invoice copies (Fortnox, Visma) say where they went: a copy on the
+      const { linked, skipped, unmatched, failed, failedSamples, customerInvoicePdfs } = state.result
+      // Customer invoice copies (Fortnox, Visma, Bokio) say where they went: a copy on the
       // invoice only is archived but not on a verifikat, so the lead, which
       // counts what is on the verifikat, leaves it out.
       const invoiceOnly = customerInvoicePdfs?.invoiceOnly ?? 0
@@ -2852,7 +2979,7 @@ export function DocumentImportFollowUp({
           : null,
         // Among "Kunde inte hämtas" below: the ones a retry will not bring.
         (customerInvoicePdfs?.refused ?? 0) > 0
-          ? t('ext_arcim_documents_customer_invoice_pdfs_refused', { count: customerInvoicePdfs?.refused ?? 0 })
+          ? t('ext_arcim_documents_customer_invoice_pdfs_refused', { count: customerInvoicePdfs?.refused ?? 0, provider })
           : null,
       ].filter((part): part is string => part !== null)
       const customerSummary = customerParts.length > 0
@@ -2878,6 +3005,7 @@ export function DocumentImportFollowUp({
                   tone="failed"
                   label={t('ext_arcim_documents_failed')}
                   hint={t('ext_arcim_documents_partial_failure')}
+                  detail={<FailedUnderlagList samples={failedSamples ?? []} failed={failed} provider={provider} />}
                 >
                   <Button variant="outline" onClick={onImport}>
                     <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
