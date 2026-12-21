@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { NavLink } from './NavLink'
 import { Button } from '@/components/ui/button'
 import { ArrowUpTrayIcon, ChevronRightIcon, Cog6ToothIcon, PlusIcon, StarIcon } from '@/components/icons'
@@ -18,6 +18,18 @@ export interface AreaRow {
   count: number | null
   /** "Beta" or "Ny" at the row's end. */
   tag?: string
+  /** Rows under this one, indented: the decision inbox's groups under Inkorg while it is open. */
+  children?: AreaSubRow[]
+}
+
+/** A row under a menu row: a view of that row's page, with its count; no icon, no star. */
+export interface AreaSubRow {
+  href: string
+  label: string
+  count: number | null
+  active: boolean
+  /** In the muted ink: nothing there waits for the person (På väg). */
+  quiet?: boolean
 }
 
 export interface AreaRowGroup {
@@ -44,17 +56,22 @@ export interface AreaFavorites {
  * A menu row's star. It lies over the row's right end, so the row is laid
  * out the same with and without it. Hidden until the row is hovered or holds
  * keyboard focus; always shown where there is no hover (touch).
+ *
+ * Keyboard focus is read through the row's own `li`, never with Tailwind's
+ * has-variants on the group: those name no class to look for, so Chrome
+ * restyled every element of the page on every keystroke anywhere in the app,
+ * and typing beside a long list froze (src/app/__tests__/has-variant-scope.test.ts).
  */
 const FAVORITE_STAR_CLASS =
   'absolute right-px top-1/2 -translate-y-1/2 text-muted-foreground opacity-0 ' +
   'transition-[background-color,box-shadow,color,opacity,transform] ' +
-  'group-hover/fav:opacity-100 group-has-[:focus-visible]/fav:opacity-100 [@media(hover:none)]:opacity-100'
+  'group-hover/fav:opacity-100 [li:has(:focus-visible)_&]:opacity-100 [@media(hover:none)]:opacity-100'
 
 /** The room a row leaves at its right end while its star shows, so a long label ends before the star. */
-const FAVORITE_ROW_ROOM_CLASS = 'group-hover/fav:pr-8 group-has-[:focus-visible]/fav:pr-8 [@media(hover:none)]:pr-10'
+const FAVORITE_ROW_ROOM_CLASS = 'group-hover/fav:pr-8 [li:has(:focus-visible)_&]:pr-8 [@media(hover:none)]:pr-10'
 
 /** A row's count or tag gives its place to the star while the star shows on hover or focus. */
-const FAVORITE_YIELD_CLASS = 'transition-opacity duration-150 group-hover/fav:opacity-0 group-has-[:focus-visible]/fav:opacity-0'
+const FAVORITE_YIELD_CLASS = 'transition-opacity duration-150 group-hover/fav:opacity-0 [li:has(:focus-visible)_&]:opacity-0'
 
 /** A row keeps its hover wash while the pointer is on its star, which lies over the row but is not inside the link. */
 const FAVORITE_ROW_HOVER_CLASS = 'group-hover/fav:bg-secondary/60'
@@ -141,7 +158,7 @@ export function AreaSidebar({
         )}
       </>
     )
-    return (
+    const parent = (
       <li key={item.href} className={star ? 'group/fav relative' : undefined}>
         {item.enabled ? (
           <NavLink
@@ -170,6 +187,30 @@ export function AreaSidebar({
           </Button>
         )}
       </li>
+    )
+    if (!item.children?.length) return parent
+    // The rows under it are items of the same list, after it: the star and the focus stay the row's own.
+    return (
+      <Fragment key={item.href}>
+        {parent}
+        {item.children.map((child) => (
+          <li key={child.href}>
+            <NavLink
+              href={child.href}
+              aria-current={child.active ? 'page' : undefined}
+              // Indented to the parent's label: its 8px padding, 16px icon and 10px gap.
+              className={cn(navRowClass(child.active, { quiet: child.quiet }), 'h-7 pl-[34px]')}
+            >
+              <span className="min-w-0 flex-1 truncate">{child.label}</span>
+              {child.count !== null && (
+                <span data-ph-mask className="text-[12px] tabular-nums text-muted-foreground">
+                  {child.count > 999 ? '999+' : child.count}
+                </span>
+              )}
+            </NavLink>
+          </li>
+        ))}
+      </Fragment>
     )
   }
 

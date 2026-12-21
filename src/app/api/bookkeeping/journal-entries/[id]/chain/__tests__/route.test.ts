@@ -37,6 +37,7 @@ function buildMockSupabase({
   referencingIds = [] as { id: string }[],
   chainEntries = [] as ReturnType<typeof makeJournalEntry>[],
   k3Transition = { data: null, error: null } as { data: unknown; error: unknown },
+  spendRefusal = { data: null, error: null } as { data: unknown; error: unknown },
 } = {}) {
   const fromCalls: string[] = []
   // The K3 transition's pointer, read apart from the call order below.
@@ -110,6 +111,8 @@ function buildMockSupabase({
   return {
     auth: { getUser: vi.fn().mockResolvedValue({ data: { user } }), mfa: { listFactors: async () => ({ data: { all: [], totp: [], phone: [] }, error: null }) } },
     from: mockFrom,
+    // spend_item_entry_delete_refusal, the card expense rule delete_last_voucher raises by.
+    rpc: vi.fn().mockResolvedValue(spendRefusal),
     k3Filters,
   }
 }
@@ -286,5 +289,115 @@ describe('GET /api/bookkeeping/journal-entries/[id]/chain', () => {
     expect(body.data.k3_transition_voucher).toBe(false)
     expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'failed to read the K3 transition for the verifikat page')).toBe(true)
     expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+  })
+
+  // A card expense's verifikat (migration 20261214161513): delete_last_voucher
+  // refuses the verifikat a card expense booked before is linked to, and a
+  // storno that released one. The page reads spend_item_delete_block, read
+  // by the same rule, and offers no delete where the database refuses it.
+  type SpendBody = { data: { spend_item_delete_block: string | null; delete_block: string | null; is_last_in_series: boolean } }
+  const getSpendChain = async () =>
+    parseJsonResponse<SpendBody>(
+      await GET(createMockRequest('/api/bookkeeping/journal-entries/entry-1/chain'), createMockRouteParams({ id: 'entry-1' })),
+    )
+
+  it('flags the verifikat a card expense is linked to, read by the rule the delete raises by', async () => {
+    const entry = makeJournalEntry({ id: 'entry-1', status: 'posted' })
+    const client = buildMockSupabase({ singleResult: entry, spendRefusal: { data: 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK', error: null } })
+    mockCreateClient.mockResolvedValue(client)
+
+    const { status, body } = await getSpendChain()
+
+    expect(status).toBe(200)
+    expect(body.data.spend_item_delete_block).toBe('spend_item_link')
+    expect(client.rpc).toHaveBeenCalledWith('spend_item_entry_delete_refusal', { p_company_id: 'company-1', p_entry_id: 'entry-1' })
+    expect(body.data.is_last_in_series).toBe(true)
+    expect(body.data.delete_block).toBeNull()
+  })
+
+  it('flags a storno that released a card expense', async () => {
+    const entry = makeJournalEntry({ id: 'entry-1', status: 'posted' })
+    mockCreateClient.mockResolvedValue(
+      buildMockSupabase({ singleResult: entry, spendRefusal: { data: 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO', error: null } }),
+    )
+
+    const { body } = await getSpendChain()
+
+    expect(body.data.spend_item_delete_block).toBe('spend_item_storno')
+  })
+
+  it('leaves the card expense flag off for a verifikat the rule does not refuse', async () => {
+    const entry = makeJournalEntry({ id: 'entry-1', status: 'posted' })
+    mockCreateClient.mockResolvedValue(buildMockSupabase({ singleResult: entry }))
+
+    const { body } = await getSpendChain()
+
+    expect(body.data.spend_item_delete_block).toBeNull()
+    expect(logRecords.filter((r) => r.level === 'warn' || r.level === 'error')).toEqual([])
+  })
+
+  it('reads no card expense rule for a draft, which is deleted whatever links it', async () => {
+    const entry = makeJournalEntry({ id: 'entry-1', status: 'draft' })
+    const client = buildMockSupabase({ singleResult: entry, spendRefusal: { data: 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK', error: null } })
+    mockCreateClient.mockResolvedValue(client)
+
+    const { body } = await getSpendChain()
+
+    expect(body.data.spend_item_delete_block).toBeNull()
+    expect(client.rpc).not.toHaveBeenCalled()
+  })
+
+  it('answers the page as before when the card expense rule cannot be read, logged as a warning', async () => {
+    const entry = makeJournalEntry({ id: 'entry-1', status: 'posted' })
+    mockCreateClient.mockResolvedValue(
+      buildMockSupabase({ singleResult: entry, spendRefusal: { data: null, error: { code: '08006', message: 'connection reset' } } }),
+    )
+
+    const { status, body } = await getSpendChain()
+
+    expect(status).toBe(200)
+    expect(body.data.spend_item_delete_block).toBeNull()
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'failed to read the card expense delete rule for the verifikat page')).toBe(true)
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+  })
+
+  // #5524: the page offers to take the IB mark off only where the database
+  // would, and asks nothing for any other verifikat.
+  describe('the accounts an opening balance leaves out', () => {
+    const getLeftOut = async () =>
+      parseJsonResponse<{ data: { opening_balance_leaves_out: string[] } }>(
+        await GET(createMockRequest('/api/bookkeeping/journal-entries/entry-1/chain'), createMockRouteParams({ id: 'entry-1' })),
+      )
+    const withRpc = (entry: ReturnType<typeof makeJournalEntry>, answer: unknown) => {
+      const client = buildMockSupabase({ singleResult: entry })
+      client.rpc = vi.fn().mockImplementation(async (fn: string) => (fn === 'marked_opening_balance_left_out' ? answer : { data: null, error: null }))
+      mockCreateClient.mockResolvedValue(client)
+      return client
+    }
+
+    it('are answered for a posted opening balance', async () => {
+      const entry = makeJournalEntry({ id: 'entry-1', status: 'posted', source_type: 'opening_balance' })
+      const client = withRpc(entry, { data: [{ account_number: '2081' }, { account_number: '1510' }], error: null })
+
+      expect((await getLeftOut()).body.data.opening_balance_leaves_out).toEqual(['1510', '2081'])
+      expect(client.rpc).toHaveBeenCalledWith('marked_opening_balance_left_out', { p_company_id: 'company-1', p_entry_id: 'entry-1' })
+    })
+
+    it('are not asked for on an ordinary verifikat', async () => {
+      const client = withRpc(makeJournalEntry({ id: 'entry-1', status: 'posted' }), { data: [{ account_number: '1510' }], error: null })
+
+      expect((await getLeftOut()).body.data.opening_balance_leaves_out).toEqual([])
+      expect(client.rpc.mock.calls.map(([fn]) => fn)).not.toContain('marked_opening_balance_left_out')
+    })
+
+    it('are none when they cannot be read, and the page still answers', async () => {
+      const entry = makeJournalEntry({ id: 'entry-1', status: 'posted', source_type: 'opening_balance' })
+      withRpc(entry, { data: null, error: { message: 'connection reset' } })
+
+      const { status, body } = await getLeftOut()
+      expect(status).toBe(200)
+      expect(body.data.opening_balance_leaves_out).toEqual([])
+      expect(logRecords.some((r) => r.level === 'warn' && r.msg.startsWith('failed to read what the opening balance leaves out'))).toBe(true)
+    })
   })
 })

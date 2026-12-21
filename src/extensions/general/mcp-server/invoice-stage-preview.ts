@@ -172,12 +172,15 @@ export async function buildMarkPaidPreview(
     settlementAccount?: string
   } = {},
 ): Promise<MarkPaidPreview> {
-  // Same read and defaults as loadBookingContext in the commit executor.
-  const { data: settings } = await supabase
+  // Same read and defaults as loadBookingContext in the commit executor. A
+  // failed read stops the staging: "accrual" by default would show the
+  // approver an entry the executor does not post.
+  const { data: settings, error: settingsError } = await supabase
     .from('company_settings')
     .select('accounting_method, entity_type')
     .eq('company_id', companyId)
     .maybeSingle()
+  if (settingsError) throw dbError(settingsError)
   const companyMethod = (settings as { accounting_method?: string | null } | null)?.accounting_method
   const sourceType = resolveInvoicePaymentSourceType({
     invoiceAlreadyBooked: !!invoice.journal_entry_id,
@@ -208,7 +211,7 @@ export async function buildMarkPaidPreview(
         .select('*')
         .eq('invoice_id', invoice.id)
         .order('sort_order', { ascending: true })
-      if (error) throw new Error(error.message)
+      if (error) throw dbError(error, null)
       const withItems = { ...invoice, items: (rows ?? []) as InvoiceItem[] } as unknown as Invoice
       lines = buildInvoiceCashLines(
         withItems, entityType, customerName, settlementAccount, undefined, undefined,
@@ -286,11 +289,14 @@ export async function buildPaidAtIssuePreview(
 
   let journalEntryPreview: PaidAtIssuePreview['journal_entry_preview'] = null
   try {
-    const { data: settings } = await supabase
+    // A failed read leaves the preview out (the catch below) rather than
+    // previewing the accrual entry for a kontantmetoden company.
+    const { data: settings, error: settingsError } = await supabase
       .from('company_settings')
       .select('entity_type, accounting_method')
       .eq('company_id', companyId)
       .maybeSingle()
+    if (settingsError) throw dbError(settingsError)
     const entityType = await resolveCompanyEntityType(
       supabase,
       companyId,
@@ -487,6 +493,7 @@ export async function recipientDomainNote(
   customer: StagedEmailCustomer,
 ): Promise<string | null> {
   // The company's fixed copies; a failed read leaves them out of the check.
+  // read-error-ignored: an advisory note for the approver, never a refusal; the send reads the copies itself
   const { data: settings } = await supabase
     .from('company_settings')
     .select('invoice_email_cc_addresses, invoice_email_bcc_addresses')
@@ -537,7 +544,8 @@ export async function recipientDomainNote(
  * What a send's staging says about the emails the document already got
  * (priorEmailSends): the count and the day of the latest in the preview, so
  * the approver sees them under their own labels, and a note for the agent.
- * Null when it was never emailed. A warning, never a refusal: a history
+ * Null when it was never emailed. An email with no clear answer from the mail
+ * provider may have arrived, so it is named too. A warning, never a refusal: a history
  * that cannot be read is logged and leaves the preview as it was.
  */
 export async function priorEmailSendsStaging(
@@ -545,7 +553,7 @@ export async function priorEmailSendsStaging(
   companyId: string,
   userId: string,
   invoiceId: string,
-): Promise<{ preview: { prior_email_sends: number; last_emailed_on: string | null }; note: string } | null> {
+): Promise<{ preview: { prior_email_sends?: number; last_emailed_on?: string | null; unconfirmed_email_sends?: number }; note: string } | null> {
   const { data, error } = await supabase.rpc('list_invoice_delivery_summaries_for_service', {
     p_company_id: companyId,
     p_user_id: userId,
@@ -556,12 +564,22 @@ export async function priorEmailSendsStaging(
     return null
   }
   const sends = priorEmailSends((data ?? []) as PriorEmailSendRow[])
-  if (sends.count === 0) return null
+  const unconfirmed =
+    sends.unconfirmed > 0
+      ? {
+          preview: { unconfirmed_email_sends: sends.unconfirmed },
+          note: 'MAY_HAVE_BEEN_EMAILED: the mail provider gave no clear answer to an earlier email of this document, so the customer may already have it. Check with the user before approval that it did not arrive.',
+        }
+      : null
+  if (sends.count === 0) return unconfirmed
   const times = sends.count === 1 ? 'once' : `${sends.count} times`
   const last = sends.lastSentOn ? `, last on ${sends.lastSentOn}` : ''
   return {
-    preview: { prior_email_sends: sends.count, last_emailed_on: sends.lastSentOn },
-    note: `ALREADY_EMAILED: this document was already emailed ${times}${last} (gnubok_get_invoice_deliveries lists each send). Approving sends it again: check with the user that the customer needs another copy.`,
+    preview: { prior_email_sends: sends.count, last_emailed_on: sends.lastSentOn, ...unconfirmed?.preview },
+    note: [
+      `ALREADY_EMAILED: this document was already emailed ${times}${last} (gnubok_get_invoice_deliveries lists each send). Approving sends it again: check with the user that the customer needs another copy.`,
+      ...(unconfirmed ? [unconfirmed.note] : []),
+    ].join(' '),
   }
 }
 

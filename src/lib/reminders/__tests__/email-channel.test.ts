@@ -50,9 +50,15 @@ describe('createEmailReminderChannel', () => {
     const unknown = createEmailReminderChannel(service(async () => ({ success: false, error: 'Unable to fetch data', outcomeUnknown: true })))
     await expect(unknown.send(MESSAGE)).rejects.toMatchObject({ code: 'EMAIL_SEND_FAILED', outcomeUnknown: true })
 
-    // A service that cannot tell (SMTP) is read as unknown: a retry could remind twice.
+    // A service that cannot tell is read as unknown: a retry could remind twice.
     const silent = createEmailReminderChannel(service(async () => ({ success: false, error: 'connection timeout' })))
     await expect(silent.send(MESSAGE)).rejects.toMatchObject({ code: 'EMAIL_SEND_FAILED', outcomeUnknown: true })
+
+    // Taken for some recipients only (an SMTP relay refused one): unknown, and the id comes along.
+    const partly = createEmailReminderChannel(
+      service(async () => ({ success: false, provider: 'smtp', messageId: '<abc@relay>', error: 'refused 1 of 2', outcomeUnknown: true })),
+    )
+    await expect(partly.send(MESSAGE)).rejects.toMatchObject({ code: 'EMAIL_SEND_FAILED', outcomeUnknown: true, provider: 'smtp', providerMessageId: '<abc@relay>' })
 
     const threw = createEmailReminderChannel(service(async () => Promise.reject(new Error('socket hang up'))))
     await expect(threw.send(MESSAGE)).rejects.toMatchObject({ code: 'EMAIL_SEND_THREW', outcomeUnknown: true })

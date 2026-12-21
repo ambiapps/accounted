@@ -62,7 +62,7 @@ import {
   pastPeriodDeferralSuggestion,
   periodEndsBeforeInvoiceMonth,
 } from '@/lib/bookkeeping/accruals/account-suggestions'
-import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
+import { atMostTwoDecimals, ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { VOUCHER_WARNING_CODES } from '@/lib/bookkeeping/voucher-plausibility'
 import { isCashLedger } from '@/lib/bookkeeping/bank-leg'
 import {
@@ -73,6 +73,7 @@ import {
 import { DIMENSION_RULE_TYPES, ruleValueProblem } from '@/lib/dimensions/rule-value'
 import { validateEmployeeBankAccount } from '@/lib/payments/bank-account'
 import { validateJamkning } from '@/lib/salary/jamkning-rules'
+import { needsTaxTable } from '@/lib/salary/tax-table-rule'
 import { ABSENCE_TYPES } from '@/lib/salary/absence-types'
 import { FORA_FOK_ID_FORMAT, FORA_FOK_ID_PATTERN, validateForaMarkup } from '@/lib/salary/fora/markup'
 import {
@@ -152,7 +153,8 @@ import { lineQuantityIssue, LINE_QUANTITY_MESSAGES } from '@/lib/invoices/line-q
 import { amountOnlyIssueField, amountOnlyLineIssue, AMOUNT_ONLY_LINE_MESSAGES } from '@/lib/invoices/amount-only-line'
 import { SEND_ORDER_WAYS } from '@/lib/invoices/send-order'
 import { CUSTOMER_PEPPOL_ID_MESSAGES, parseCustomerPeppolId } from '@/lib/invoices/peppol-identifiers'
-import { VoucherWhoFilterSchema } from '@/lib/bookkeeping/voucher-actor'
+import { VOUCHER_WHO_FILTERS } from '@/lib/bookkeeping/voucher-actor'
+import { JOURNAL_ENTRY_SOURCE_TYPES } from '@/lib/bookkeeping/journal-entry-source-types'
 import { PAY_TYPE_ITEM_TYPES } from '@/lib/salary/pay-type-item-types'
 
 export const SIECreateAccountsSchema = z.object({
@@ -499,45 +501,7 @@ export const TransactionCategorySchema = z.enum([
   'uncategorized',
 ])
 
-export const JournalEntrySourceTypeSchema = z.enum([
-  'manual',
-  'bank_transaction',
-  'invoice_created',
-  'invoice_paid',
-  'invoice_cash_payment',
-  'credit_note',
-  'salary_payment',
-  'opening_balance',
-  'year_end',
-  'storno',
-  'correction',
-  'import',
-  'system',
-  'tax_account',
-  'inbox_item',
-  'supplier_invoice_registered',
-  'supplier_invoice_paid',
-  'supplier_invoice_cash_payment',
-  'supplier_invoice_privately_paid',
-  'supplier_credit_note',
-  'currency_revaluation',
-  'reminder_fee',
-  'accrual',
-  'result_appropriation',
-  'rot_rut_payout',
-  'vat_settlement',
-  'stripe_payout',
-  'webshop_order',
-  'expense_claim',
-  'expense_payout',
-  'rot_rut_reclaim',
-  'pos_daily_sales',
-  'collection_settlement',
-  'customer_loss',
-  'counterparty_setoff',
-  'rot_rut_reclassification',
-  'spend_item',
-])
+export const JournalEntrySourceTypeSchema = z.enum(JOURNAL_ENTRY_SOURCE_TYPES)
 
 /** Query params for GET /api/bookkeeping/voucher-sequences/next. */
 export const VoucherSequenceNextQuerySchema = z.object({
@@ -558,6 +522,13 @@ export const VoucherSequenceNextQuerySchema = z.object({
     .transform((s) => s.split(',').map((id) => id.trim()).filter(Boolean))
     .pipe(z.array(uuid).max(20))
     .optional(),
+})
+
+/** The date a new typed verifikat opens on (lib/bookkeeping/suggested-voucher-date.ts). */
+export const SuggestedVoucherDateQuerySchema = z.object({
+  series: z.string().regex(/^[A-Z]$/, 'Verifikationsserie måste vara en bokstav A-Z'),
+  // The räkenskapsår picked in the sidebar; without it, the one holding today.
+  period_id: uuid.optional(),
 })
 
 // Mirrors chart_of_accounts_account_type_check. untaxed_reserves is the 21xx
@@ -1043,9 +1014,21 @@ export const UpdateInvoiceSchema = CreateInvoiceBaseSchema
   .superRefine(refineRotRutLineCompleteness)
   .superRefine(refineQuoteFields)
 
+/**
+ * The rows of the original a partial credit takes, each for a quantity in the
+ * row's own unit (lib/invoices/partial-credit.ts): the credit page's lines,
+ * as POST /api/v1/.../invoices/{id}/credit takes them.
+ */
+const CreditNoteLinesSchema = z
+  .array(z.object({ line_id: uuid, quantity: z.number().finite().positive() }))
+  .min(1)
+  .max(500)
+
 export const CreateCreditNoteSchema = z.object({
   credited_invoice_id: uuid,
   reason: z.string().optional(),
+  // Absent: the credit note mirrors the whole invoice.
+  lines: CreditNoteLinesSchema.optional(),
 })
 
 // A date field of a form being filled in: empty means "not set yet"; an
@@ -1100,11 +1083,13 @@ const PreviewInvoiceItemSchema = z.object({
  *
  * credited_invoice_id previews the kreditfaktura of that invoice: its rows
  * and amounts come from the original, as POST /api/invoices creates it, and
- * notes is the reason printed on it.
+ * notes is the reason printed on it. With lines, only those rows for
+ * those quantities (a partial credit).
  */
 export const InvoicePreviewSchema = z.object({
   customer_id: z.union([uuid, z.literal('')]).nullish().transform((v) => v || null),
   credited_invoice_id: uuid.nullish(),
+  lines: CreditNoteLinesSchema.nullish(),
   document_type: InvoiceDocumentTypeSchema.optional(),
   // The predicted number the editor shows ("får nummer N när den skickas").
   invoice_number: z.string().max(64).nullish(),
@@ -2804,6 +2789,9 @@ export const CorrectEntryMetadataSchema = z
   .object({
     description: z.string().trim().min(1, 'Beskrivningen kan inte vara tom').max(500).optional(),
     entry_date: isoDate.optional(),
+    // The answer to VOUCHER_NEEDS_CONFIRMATION: the new date is after today
+    // (rattelseDatedAheadWarning in lib/core/bookkeeping/journal-entry-corrections.ts).
+    acknowledged_warnings: AcknowledgedWarningsSchema,
   })
   .refine((body) => body.description !== undefined || body.entry_date !== undefined, {
     message: 'Minst ett fält måste anges',
@@ -2979,6 +2967,9 @@ export const RecordateJournalEntrySchema = z.object({
   // Explicit override of the correction-chain depth guard ("Flytta ändå"):
   // a date move is another storno+rättelse layer, so it carries the guard too.
   allow_deep_chain: z.boolean().optional(),
+  // The answer to VOUCHER_NEEDS_CONFIRMATION: the new date is after today
+  // (rattelseDatedAheadWarning in lib/core/bookkeeping/journal-entry-corrections.ts).
+  acknowledged_warnings: AcknowledgedWarningsSchema,
 })
 
 // ============================================================
@@ -3095,6 +3086,11 @@ export const DashboardCategorizeSchema = CategorizeTransactionSchema.safeExtend(
    * past it.
    */
   confirm_filed_vat_period: z.boolean().optional(),
+  /**
+   * The codes the person confirmed after VOUCHER_NEEDS_CONFIRMATION: the row
+   * is dated after today (lib/transactions/dated-ahead-booking.ts).
+   */
+  acknowledged_warnings: AcknowledgedWarningsSchema,
 })
 
 /**
@@ -3148,7 +3144,7 @@ export const BookTransactionSchema = z
 
 // ── Webshop orders (Orders page) ──────────────────────────────
 
-export const WebshopPlatformSchema = z.enum(['woocommerce', 'shopify', 'zettle', 'kustom', 'api'])
+export const WebshopPlatformSchema = z.enum(['woocommerce', 'shopify', 'nyehandel', 'zettle', 'kustom', 'api'])
 
 export const WebshopOrdersListQuerySchema = z.object({
   platform: WebshopPlatformSchema.optional(),
@@ -3278,6 +3274,16 @@ export const MarkWebshopOrderBookedSchema = z
     path: ['journal_entry_id'],
   })
 
+/**
+ * Mark several webshop orders as booked outside the integration, with an
+ * optional reference to the one posted verifikat that covers them all. Max 50
+ * = one orders-page of selection, like the bulk booking.
+ */
+export const BulkMarkWebshopOrdersBookedSchema = z.object({
+  order_ids: z.array(uuid).min(1).max(50),
+  journal_entry_id: uuid.optional(),
+})
+
 /** Hide an open webshop order row from the Orders page (Dölj), or show it again. */
 export const SetWebshopOrderHiddenSchema = z.object({
   hidden: z.boolean(),
@@ -3329,6 +3335,7 @@ export const WebshopStoreSettingsUpdateSchema = z
             voucher_series: z.string().regex(/^[A-Z]$/, 'Verifikationsserie måste vara en bokstav A-Z').nullish(),
           }),
           z.object({ mode: z.literal('invoice') }),
+          z.object({ mode: z.literal('not_booked') }),
         ]),
       )
       .optional(),
@@ -3685,6 +3692,9 @@ export const BulkBookSchema = z
  */
 export const DashboardBulkBookSchema = BulkBookSchema.safeExtend({
   confirm_filed_vat_period: z.boolean().optional(),
+  // The answer to VOUCHER_NEEDS_CONFIRMATION: the rows' date is after today
+  // (lib/transactions/dated-ahead-booking.ts).
+  acknowledged_warnings: AcknowledgedWarningsSchema,
 })
 
 /**
@@ -3913,6 +3923,11 @@ export const MatchExpensePayoutSchema = z.object({
   claim_ids: z.array(uuid).min(1).max(200),
 })
 
+/** "Avvisa förslaget": the suggested supplier invoice the person saw. */
+export const DismissSupplierSuggestionSchema = z.object({
+  supplier_invoice_id: uuid,
+})
+
 export const MatchSupplierInvoiceSchema = z.object({
   supplier_invoice_id: uuid,
   // Same purpose as MatchInvoiceSchema.lines: user-edited rows override
@@ -3960,6 +3975,19 @@ const OneClickAnswerFields = {
 
 /** GET /api/inkorg/items/:id/booking-plan */
 export const InboxItemBookingPlanQuerySchema = z.object(OneClickAnswerFields)
+
+/**
+ * GET /api/inkorg/context: the affär an opened item is, by exactly one of
+ * its inbox item (a document) or its bank row (a purchase under Saknar
+ * underlag), as gnubok_get_affar_context takes it.
+ */
+export const AffarContextQuerySchema = z.object({
+  inbox_item_id: uuid.optional(),
+  transaction_id: uuid.optional(),
+}).refine((query) => !query.inbox_item_id !== !query.transaction_id, {
+  message: 'Give exactly one of inbox_item_id and transaction_id',
+  path: ['inbox_item_id'],
+})
 
 /**
  * POST /api/inkorg/items/:id/book: the plan's preview token, the answers it
@@ -4405,6 +4433,15 @@ export const UpdateSettingsSchema = z.object({
   // (SFL 33 kap. 4 §, SKV 2501): no INK3 deadline for a räkenskapsår that
   // ends on or before it.
   ink3_exempt_through: saneIsoDate.nullable().optional(),
+  // A förening whose duty to file an inkomstdeklaration depends on its
+  // income (SFL 30 kap. 4 § 2-4): whether it files one. Null: not answered.
+  income_return_required: z.boolean().nullable().optional(),
+  // An enskild firma's byråanstånd for its helårsmoms (SFL 36 kap. 6 §).
+  vat_byraanstand: z.boolean().nullable().optional(),
+  // Whether the company applies förenklad vinstmarginalbeskattning (ML 20
+  // kap. 14 §): true carries a VMB excess into the next period's ruta 07
+  // (20 kap. 15 §). Null: not answered.
+  vat_vmb_forenklad: z.boolean().nullable().optional(),
   // Share capital per Bolagsverket (annual report aktiekapital note).
   aktiekapital: z.number().int('Aktiekapital anges i hela kronor').positive('Aktiekapital måste vara större än 0').nullable().optional(),
   antal_aktier: z.number().int('Antal aktier måste vara ett heltal').positive('Antal aktier måste vara större än 0').nullable().optional(),
@@ -5331,7 +5368,7 @@ export const VoucherGapQuerySchema = z.object({
  * "who booked" quick filter (lib/bookkeeping/voucher-actor.ts).
  */
 export const JournalEntryListQuerySchema = z.object({
-  who: VoucherWhoFilterSchema.optional(),
+  who: z.enum(VOUCHER_WHO_FILTERS).optional(),
 })
 
 /** GET /api/bookkeeping/voucher-series-summary: the series line of one räkenskapsår. */
@@ -5660,6 +5697,12 @@ export const CreateSalaryPayTypeSchema = z.object({
     .optional()
     .describe('SEK per unit filled in when a line names the pay type without a unit_price; null or omitted for none.'),
   is_active: z.boolean().optional().describe('false creates it switched off. Default true.'),
+  employee_reportable: z
+    .boolean()
+    .optional()
+    .describe(
+      'true opens it to employees, who report quantities of it through their own login for the employer to approve. Only item_type other with a default_unit_price above 0. Default false.',
+    ),
 })
 
 // code is the key other systems send, so it never changes: a new code is a
@@ -5671,6 +5714,7 @@ export const UpdateSalaryPayTypeSchema = z.object({
   account_number: accountNumber.nullable().optional(),
   default_unit_price: z.number().nullable().optional(),
   is_active: z.boolean().optional(),
+  employee_reportable: z.boolean().optional(),
 })
 
 // Base employee object (no refinements, safe for .partial())
@@ -5703,7 +5747,9 @@ const EmployeeSchemaBase = z.object({
   monthly_salary: z.number().nonnegative().optional(),
   hourly_rate: z.number().nonnegative().optional(),
   tax_table_number: z.number().int().min(29).max(42).optional(),
-  tax_column: z.number().int().min(1).max(6).default(1),
+  // No default here: v1 and MCP choose it from the age when it is left out
+  // (lib/salary/resolve-tax-column.ts); elsewhere the database says 1.
+  tax_column: z.number().int().min(1).max(6).optional(),
   tax_municipality: z.string().max(100).optional(),
   is_sidoinkomst: z.boolean().default(false),
   f_skatt_status: FSkattStatusSchema.default('a_skatt'),
@@ -5764,6 +5810,11 @@ const EmployeeSchemaBase = z.object({
   // while the company's salary_regional_support is on. No default here: left
   // out, the database says false.
   regional_support: z.boolean().optional(),
+  // Idrottsersättning (migration 20261220180537, lib/salary/sports-compensation.ts):
+  // no skatteavdrag and no avgifter, declared in FK131. Only an ideell
+  // förening; the form is checked in employee-commands.ts. No default here
+  // either.
+  sports_compensation: z.boolean().optional(),
 })
 
 export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) => {
@@ -5785,8 +5836,8 @@ export const CreateEmployeeSchema = EmployeeSchemaBase.superRefine((data, ctx) =
     })
   }
 
-  // Tax table required for A-skatt employees (not sidoinkomst)
-  if (data.f_skatt_status === 'a_skatt' && !data.is_sidoinkomst && !data.tax_table_number) {
+  // Tax table required for A-skatt employees (tax-table-rule.ts)
+  if (needsTaxTable(data) && !data.tax_table_number) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'Skattetabell krävs för A-skatt anställda (baseras på folkbokföringskommun)',
@@ -6159,20 +6210,18 @@ const isoWeekdayArray = z
   .max(7)
   .refine((days) => new Set(days).size === days.length, 'Samma veckodag angiven flera gånger')
 
-const twoDecimals = (v: number) => Math.round(v * 100) === v * 100
-
-const premiumPercent = z.number().min(0).max(500).refine(twoDecimals, 'Max två decimaler')
+const premiumPercent = z.number().min(0).max(500).refine(atMostTwoDecimals, 'Max två decimaler')
 const premiumMonthlyDivisor = z
   .number()
   .min(1, 'Delaren måste vara minst 1')
   .max(10000)
-  .refine(twoDecimals, 'Max två decimaler')
-const premiumSekPerHour = z.number().min(0).max(10000).refine(twoDecimals, 'Max två decimaler')
+  .refine(atMostTwoDecimals, 'Max två decimaler')
+const premiumSekPerHour = z.number().min(0).max(10000).refine(atMostTwoDecimals, 'Max två decimaler')
 const premiumHourlyDivisor = z
   .number()
   .min(1, 'Delaren måste vara minst 1')
   .max(1000)
-  .refine(twoDecimals, 'Max två decimaler')
+  .refine(atMostTwoDecimals, 'Max två decimaler')
 
 const SHIFT_PREMIUM_SCOPE_MESSAGE = 'Välj antingen alla anställda eller minst en namngiven anställd'
 
@@ -6628,6 +6677,28 @@ export const DecideEmployeeWorkedHoursReportSchema = DecideEmployeeAbsenceReques
 
 export const EmployeeWorkedHoursReportsQuerySchema = EmployeeAbsenceRequestsQuerySchema
 
+// ── Tillägg an employee reports through their own login ─────────────
+// (lib/salary/pay-input-reports.ts): a quantity of a pay type the employer
+// opened to employees, on one date, with what it was for.
+
+export const CreateEmployeePayInputReportSchema = z.object({
+  pay_type_id: uuid,
+  // A real calendar day: 2026-02-30 is a 400, not a failed insert.
+  input_date: saneIsoDate,
+  // numeric(10, 2) in the table: at most two decimals, so what is stored is what was sent.
+  quantity: z
+    .number()
+    .positive()
+    .max(10000)
+    .refine(atMostTwoDecimals, 'Högst två decimaler'),
+  note: z.string().trim().min(1).max(200),
+})
+
+/** The same decision as an absence report's. */
+export const DecideEmployeePayInputReportSchema = DecideEmployeeAbsenceRequestSchema
+
+export const EmployeePayInputReportsQuerySchema = EmployeeAbsenceRequestsQuerySchema
+
 // ── Employee opening balances (payroll cutover) ─────────────────────
 //
 // Per-employee state a mid-year switcher brings from the previous payroll
@@ -7063,6 +7134,71 @@ export const CreateExpenseClaimSchema = z
     }
   })
 
+// ── An expense an employee reports through their own login ──────────
+// (lib/expenses/employee-expense-reports.ts)
+
+/**
+ * What the employee may state when the report is made: what the expense was
+ * for. Usually nothing: the receipt travels beside it as a file, its date
+ * and amount are read off it, and what it was for is asked afterwards only
+ * when the receipt does not say.
+ */
+export const CreateEmployeeExpenseReportSchema = z.object({
+  description: CreateExpenseClaimSchema.shape.description.optional(),
+})
+
+/**
+ * What the employee adds to a report that waits, each once: what the expense
+ * was for, and the amount in kronor when the reading got it wrong.
+ */
+export const AnswerEmployeeExpenseReportSchema = z
+  .object({
+    description: CreateExpenseClaimSchema.shape.description.optional(),
+    // In whole öre: a figure that rounds to nothing is no amount.
+    stated_amount_sek: z.number().min(0.01).max(9_999_999).optional(),
+  })
+  .refine((answer) => answer.description !== undefined || answer.stated_amount_sek !== undefined, {
+    message: 'Ange vad utlägget gällde eller beloppet.',
+  })
+
+const employeeExpenseDecisionNote = z.string().trim().max(500).nullable().optional()
+
+/**
+ * The employer's decision on an expense report. Approving carries the claim
+ * to register, in the fields of CreateExpenseClaimSchema: the booking input
+ * the employee did not give, and the reported date, amount and description
+ * as the approver read them off the receipt. Who the claim is for and its
+ * receipt are the report's and are never sent; the claim's rules across
+ * fields are asked of CreateExpenseClaimSchema once those are known.
+ */
+export const DecideEmployeeExpenseReportSchema = z.discriminatedUnion('decision', [
+  z.object({ decision: z.literal('reject'), note: employeeExpenseDecisionNote }),
+  // The company's own card paid: no expense claim, and the receipt goes to Underlag.
+  z.object({ decision: z.literal('company_card'), note: employeeExpenseDecisionNote }),
+  z.object({
+    decision: z.literal('approve'),
+    note: employeeExpenseDecisionNote,
+    description: CreateExpenseClaimSchema.shape.description,
+    expense_date: CreateExpenseClaimSchema.shape.expense_date,
+    amount: CreateExpenseClaimSchema.shape.amount,
+    vat_amount: CreateExpenseClaimSchema.shape.vat_amount,
+    expense_account: CreateExpenseClaimSchema.shape.expense_account,
+    dimensions: CreateExpenseClaimSchema.shape.dimensions,
+    reverse_charge: CreateExpenseClaimSchema.shape.reverse_charge,
+    lines: CreateExpenseClaimSchema.shape.lines,
+    // False when the approver pressed once on a proposed booking, without the
+    // form: a booking review rule then stops the registration, as for every
+    // one click.
+    review_shown: z.boolean().optional(),
+  }),
+])
+
+/** A person who may report expenses without being employed (lib/expenses/expense-submitters.ts). */
+export const AddExpenseSubmitterSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  email: z.string().trim().max(254).email(),
+})
+
 export const CreateExpensePayoutSchema = z.object({
   claim_ids: z.array(uuid).min(1).max(200),
   payout_date: saneIsoDate,
@@ -7414,6 +7550,10 @@ export const CreateSalesOrderSchema = z.object({
 // invoiced quantity); lines without an id are new; omitted ids are deleted.
 export const UpdateSalesOrderSchema = CreateSalesOrderSchema.partial().extend({
   items: z.array(SalesOrderItemSchema).min(1).max(500).optional(),
+  // Where the goods go: the answer an order for goods sold abroad needs when
+  // it gets another customer. Null: the customer's card decides the VAT.
+  // Omitted, the order keeps what it states.
+  delivery_country: InvoiceVatOverrideShape.delivery_country,
 })
 
 export const SalesOrderTransitionSchema = z.object({

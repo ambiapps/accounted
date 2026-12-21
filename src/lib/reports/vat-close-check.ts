@@ -29,6 +29,7 @@ import { revenueAccountWithoutRutaFinding, vatAccountWithoutRutaFinding, runVatD
 import { listVatCheckReviews } from '@/lib/vat/check-review-store'
 import { fetchKontantmetodCutoffVatFacts } from '@/lib/vat/kontantmetod-cutoff-vat-facts'
 import { helarsmomsDecisionsNote } from '@/lib/reports/vat-skatteverket-decisions'
+import { vmbForenkladNote } from '@/lib/reports/vat-vmb-forenklad'
 import { applyVatCheckReviews, isReviewableVatCheck, type VatCheckReview, type VatCheckReviewInputs } from '@/lib/vat/check-reviews'
 import { isFilingBlocked, type RcBasisGapScan, withRcBasisGapFindings } from '@/lib/reports/vat-filing-gate'
 import { buildFiledAmounts } from '@/lib/reports/vat-manual-filing'
@@ -41,6 +42,8 @@ import { buildRangeDataStatus, type ReportDataStatusResult } from '@/lib/reports
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { getVatDeadlineForPeriod, type VatDeadlineCalculationSettings } from '@/lib/tax/deadline-config'
+import { readIncomeReturnAnswer } from '@/lib/company/income-return-answer'
+import { readVatByraanstand } from '@/lib/company/vat-byraanstand'
 import { adjustDeadlineToNextBankingDay } from '@/lib/tax/swedish-holidays'
 import { countUnbookedBankTransactions } from '@/lib/transactions/unbooked'
 import type { KontantmetodCutoffVatFacts, MomsPeriod, VatDeclaration, VatDeclarationRutor } from '@/types'
@@ -376,6 +379,10 @@ async function computeVatReportWithRutor(
   if (declaration.helarsmomsDecisions) {
     warnings.push(helarsmomsDecisionsNote(declaration.helarsmomsDecisions, endDate))
   }
+  // Förenklad vinstmarginalbeskattning: what ruta 07 carried in from earlier
+  // periods and on to the next, as the Moms page says it.
+  const vmbCarried = vmbForenkladNote(declaration.vmbForenklad?.groups ?? [])
+  if (vmbCarried) warnings.push(vmbCarried)
 
   const report: VatReportResult = {
     period: { type: periodType, year, period, start: startDate, end: endDate },
@@ -499,6 +506,8 @@ export async function vatFilingVerdict(
       vatAccountsWithoutRuta: declaration.vatAccountsWithoutRuta,
       kontantmetodCutoff: options.kontantmetodCutoff ?? declaration.kontantmetodCutoff,
       vmbOutputVatByRate: declaration.vmbOutputVatByRate,
+      negativeVinstmarginal: declaration.negativeVinstmarginal,
+      vmbForenklad: declaration.vmbForenklad?.answer,
     }),
     scan,
     declaration.rcBasisByRate
@@ -1316,6 +1325,11 @@ export async function computeVatCloseCheck(
         fiscal_year_start_month: reportStartMonth,
         vat_has_eu_trade: euTrade,
         vat_filing_method: settings.vat_filing_method,
+        // A förening that files no inkomstdeklaration declares by the 26 kap.
+        // 33 § date, as on its deadline row (answeredIncomeReturn).
+        income_return_required: await readIncomeReturnAnswer(supabase, companyId, entityType),
+        // An enskild firma's byråanstånd: 26 June (SFL 36 kap. 6 §).
+        vat_byraanstand: await readVatByraanstand(supabase, companyId, entityType),
       }
       deadline = computeMomsDeadline('yearly', Number(year), Number(period), deadlineSettings)
     }

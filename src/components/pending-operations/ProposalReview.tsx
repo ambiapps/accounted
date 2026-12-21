@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyState } from '@/components/ui/empty-state'
+import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { PAGE_BOTTOM_BAR_PROPS } from '@/components/ui/fab-clearance'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -28,6 +29,7 @@ import { foldReason } from '@/lib/pending-operations/reason-fold'
 import { resolveWalkKey, walkKeyLegend, type WalkLegendAction } from '@/lib/pending-operations/review-walk-keys'
 import { SECOND_PRESS_IDLE, SECOND_PRESS_WINDOW_MS, pressSecond, type SecondPressState } from '@/lib/pending-operations/second-press'
 import { approvalLine } from '@/lib/pending-operations/approver'
+import { HANDLED_ELSEWHERE_TEXT } from '@/lib/pending-operations/handled-elsewhere'
 import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
 import { useAttribution } from '@/lib/attribution/use-attribution'
 import type { PendingOperation, PendingOperationRejectionCategory } from '@/types'
@@ -462,7 +464,10 @@ export function ReviewHistory({
       case 'expired':
         return { text: t('badge_auto_expired'), sub: when(event.at) }
       case 'handled_elsewhere':
-        return { text: t('badge_handled_elsewhere'), sub: when(event.at) }
+        return {
+          text: t(HANDLED_ELSEWHERE_TEXT[event.reason].badge),
+          sub: when(event.at),
+        }
       case 'closed_by_refusal':
         return { text: t('closed_by_refusal_detail', { reason: event.reason }), sub: when(event.at) }
       case 'failed_partial':
@@ -891,7 +896,7 @@ const WALK_GRID_CLASS = 'grid grid-cols-[minmax(0,1fr)] gap-x-8 lg:grid-cols-[20
 // underlag on the left, what is proposed on the right, once the step is wide
 // enough for both (its own width, not the window's). Narrower, the proposal
 // comes first and the file after it.
-const WALK_COLUMNS_CLASS =
+export const WALK_COLUMNS_CLASS =
   'grid grid-cols-[minmax(0,1fr)] items-start gap-6 @[700px]:grid-cols-[minmax(280px,5fr)_minmax(400px,6fr)] @[700px]:gap-x-8'
 
 /** The words of the key legend, by what the keys do. */
@@ -1071,8 +1076,9 @@ export function ReviewWalk({
         icon={CheckIcon}
         title={remaining === 0 ? t('empty_pending_title') : t('review_done_title')}
         description={remaining === 0 ? undefined : t('review_done_body', { count: remaining })}
-        actionLabel={t('review_back')}
-        actionHref="/pending"
+        // Through the last one: on to Hem, which says what is next, not to the empty queue.
+        actionLabel={remaining === 0 ? tHem('back_home') : t('review_back')}
+        actionHref={remaining === 0 ? HEM_HREF : '/pending'}
       />
     )
   }

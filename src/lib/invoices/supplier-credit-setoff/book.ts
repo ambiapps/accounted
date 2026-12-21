@@ -31,6 +31,7 @@ import { buildSupplierDescription, supplierInvoiceReference } from '@/lib/bookke
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { paymentInFlightSupplierInvoiceIds } from '@/lib/invoices/counterparty-setoff/state'
 import { linkSupplierInvoiceToVoucher } from '@/lib/invoices/supplier-voucher-matching'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { postingPort } from '@/lib/posting/port'
@@ -46,7 +47,7 @@ import {
 } from './plan'
 
 /** How many of the supplier's open invoices the dialog offers, oldest due first. */
-const OFFERED_INVOICES_MAX = 200
+export const OFFERED_INVOICES_MAX = 200
 
 type CreditSetoffRow = Pick<
   SupplierInvoice,
@@ -339,6 +340,15 @@ export async function bookCreditSetoff(
   if (!planned.ok) return planned
   const { plan } = planned
 
+  // A payment of one of them that the books already hold: the set-off would
+  // settle the same skuld a second time.
+  try {
+    const standing = await unlinkedVerifikatRefusal(supabase, companyId, [...rows.keys()], 'supplier_payment')
+    if (standing) return { ok: false, code: standing.code, details: { ...standing.details } }
+  } catch (err) {
+    return failed(err)
+  }
+
   const lock = await checkPeriodLock(supabase, companyId, plan.setoffDate)
   if (lock.locked) {
     return { ok: false, code: 'SETOFF_PERIOD_LOCKED', details: { setoff_date: plan.setoffDate, reason: lock.reason } }
@@ -347,12 +357,14 @@ export async function bookCreditSetoff(
     return { ok: false, code: 'SETOFF_NO_FISCAL_PERIOD', details: { setoff_date: plan.setoffDate } }
   }
 
-  const { data: supplier } = await supabase
+  // The name goes into the text of a verifikat that cannot be changed after it is posted.
+  const { data: supplier, error: supplierError } = await supabase
     .from('suppliers')
     .select('name')
     .eq('company_id', companyId)
     .eq('id', credit.supplier_id)
     .maybeSingle()
+  if (supplierError) return failed(supplierError)
 
   const entryInput = setoffEntryInput(plan, rows, lock.fiscal_period_id, (supplier as { name: string } | null)?.name)
   let entry: JournalEntry
@@ -399,23 +411,16 @@ export async function bookCreditSetoff(
         journalEntryId: entry.id,
         code: linked.code,
       })
-      await reverseOrphanedJournalEntry(
+      const storno = await reverseOrphanedJournalEntry(
         supabase,
         companyId,
         userId,
         entry.id,
         'Kvittningen av en leverantörskreditfaktura kunde inte slutföras',
       )
-      // The compensation never throws and does not say whether it got through.
-      const { data: left } = await supabase
-        .from('journal_entries')
-        .select('status')
-        .eq('company_id', companyId)
-        .eq('id', entry.id)
-        .maybeSingle()
       return {
         ok: false,
-        code: (left as { status: string } | null)?.status === 'reversed' ? 'SI_SETOFF_REVERSED' : 'SI_SETOFF_INCOMPLETE',
+        code: storno === 'reversed' ? 'SI_SETOFF_REVERSED' : 'SI_SETOFF_INCOMPLETE',
         details: { supplier_invoice_id: id, journal_entry_id: entry.id, reason: linked.code },
       }
     }

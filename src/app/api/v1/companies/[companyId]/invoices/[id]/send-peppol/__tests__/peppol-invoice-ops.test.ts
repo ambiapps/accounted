@@ -51,6 +51,7 @@ vi.mock('@/lib/invoices/issue-and-book-invoice', () => ({
   markInvoiceSentAndBook: (...a: unknown[]) => markSentMock(...a),
   restoreUnbookedDraft: (...a: unknown[]) => restoreDraftMock(...a),
   finishIssuedInvoice: (...a: unknown[]) => finishIssuedMock(...a),
+  issueStandingRefusal: async () => null,
 }))
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
@@ -296,7 +297,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send-peppol', () => {
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company, scoped by company_id', async () => {
-    const client = sendClient({ invoices: { data: null, error: { message: 'no rows' } } })
+    const client = sendClient({ invoices: { data: null, error: null } })
     mockServiceClient.mockReturnValue(client)
     const res = await send()
     expect(res.status).toBe(404)
@@ -826,7 +827,7 @@ describe('GET /api/v1/companies/:companyId/invoices/:id/peppol', () => {
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company', async () => {
-    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: { message: 'no rows' } } }))
+    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: null } }))
     const res = await readiness()
     expect(res.status).toBe(404)
     expect((await res.json()).error.code).toBe('INVOICE_NOT_FOUND')
@@ -936,7 +937,7 @@ describe('GET /api/v1/companies/:companyId/invoices/:id/peppol/deliveries', () =
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company', async () => {
-    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: { message: 'no rows' } } }))
+    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: null } }))
     expect((await deliveries()).status).toBe(404)
   })
 

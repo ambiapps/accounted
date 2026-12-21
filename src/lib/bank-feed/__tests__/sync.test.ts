@@ -194,6 +194,18 @@ describe('syncOpenPaymentsAccount', () => {
     expect((await readAt('Swedbank')).map((r) => r.description)).toEqual(['Reservation Kortköp FACEBK *7K4XZ2PQ9M', 'Kortköp 261119 KAFFEROSTERIET'])
   })
 
+  it("keeps a Nordea payment whose payer's message starts with the word: only a card purchase is held", async () => {
+    const incoming = row({ amount: 3126, description: 'Reservation no 1000001' })
+    mocks.ingest.mockClear()
+    await syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12',
+      bankRoute: ROUTE, party: PARTY, bankName: 'Nordea', connect: fakeConnect({ syncTransactions: vi.fn().mockResolvedValue(page([incoming])) }),
+    })
+    const [, , , rows, options] = mocks.ingest.mock.calls[0] as [unknown, string, string, Array<{ description: string; amount: number }>, IngestOptions]
+    expect(rows.map((r) => [r.description, r.amount])).toEqual([['Reservation no 1000001', 3126]])
+    expect(options.isNotBooked?.('Reservation no 1000001')).toBe(false)
+  })
+
   it("tells ingest how the bank's card holds read, so a hold stored before never takes a purchase (crm#2076)", async () => {
     const isNotBookedAt = async (bankName?: string) => {
       mocks.ingest.mockClear()
@@ -258,6 +270,17 @@ describe('syncOpenPaymentsAccount', () => {
     expect(acc.balance).toBe(5)
     expect((mocks.ingest.mock.calls[0] as unknown[])[4]).toMatchObject({ skipAutoCategorization: true, rawInsertOnly: true })
     expect(result).toMatchObject({ truncated: true, historyNarrowed: true, effectiveFromDate: '2026-09-15' })
+  })
+
+  it('reads the balance when a person asked, however fresh the stored one is (crm#2774)', async () => {
+    const connect = fakeConnect()
+    const acc = { ...account(), balance: 5, balance_updated_at: new Date().toISOString() }
+    await syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE,
+      party: { ...PARTY, psuIpAddress: '203.0.113.7' }, connect,
+    })
+    expect(connect.balances).toHaveBeenCalledTimes(1)
+    expect(acc.balance).toBe(1000)
   })
 
   it('fails the sync when rows were rejected, keeping the cursor for a retry', async () => {

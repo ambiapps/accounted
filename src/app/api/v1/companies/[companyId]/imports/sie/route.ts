@@ -118,6 +118,13 @@ export const GET = withApiV1<{ params: Promise<{ companyId: string }> }>(
   },
 )
 
+const ImportQuery = z.object({
+  include: z
+    .enum(['lines'])
+    .optional()
+    .describe('lines: with dry_run=true on an append, each of append.vouchers carries the lines it would be booked with (account after the mapping, amounts, text, dimensions). Default: the vouchers without their lines.'),
+})
+
 registerEndpoint({
   operation: 'imports.sie',
   method: 'POST',
@@ -134,10 +141,11 @@ registerEndpoint({
     'Files up to 50 MB use POST /imports/sie/upload, then upload bytes to Storage and submit storagePath + filename. Inline multipart is limited by the hosting gateway.',
     'An identical retry returns the same execution. Deliberate replacement requires options.onExistingPeriod=replace and options.supersedesImportId naming the reviewed predecessor, and uses a new batch after storno.',
     'A fiscal year that already has a posted ingående balans booked outside an import (by hand or by a year-end close) answers 409 SIE_IMPORT_PERIOD_HAS_OPENING_BALANCE when the import would book the file\'s IB on top of it (importOpeningBalances true and no earlier bookkeeping): resend with options.importOpeningBalances=false to import the vouchers on top of the posted IB. A year that already holds an import answers 409 SIE_IMPORT_PERIOD_ALREADY_IMPORTED.',
-    'To add only the file\'s vouchers the year does not hold yet (the last weeks booked in the old system, a card provider, payroll or POS export), send options.onExistingPeriod=append: they post as their own batch beside the year\'s import, numbers continuing per series, and undo alone. A voucher with the same source series and number as a posted one is skipped when identical and refuses the whole append when changed (409 SIE_IMPORT_APPEND_CONFLICT, details.conflicts). One with the same date and lines as a posted entry but no matching number is a possible duplicate, skipped unless options.includePossibleDuplicates=true. Also 409: an #IB unlike the year\'s (SIE_IMPORT_APPEND_OPENING_BALANCE_DIFFERS), an unbalanced or unmapped new voucher (SIE_IMPORT_APPEND_INVALID_VOUCHERS), nothing new (SIE_IMPORT_APPEND_NOTHING_NEW), a closed or locked period (SIE_IMPORT_PERIOD_LOCKED). options.seriesMap books a source series in another ({"K":"A"}). The year\'s import cannot be undone or replaced while an append is live (409 SIE_IMPORT_HAS_LIVE_APPEND).',
+    'To add only the file\'s vouchers the year does not hold yet (the last weeks booked in the old system, a card provider, payroll or POS export), send options.onExistingPeriod=append: they post as their own batch beside the year\'s import, numbers continuing per series, and undo alone. A voucher with the same source series and number as a posted one, or, when none is posted, as an imported one the company has since reversed itself, is skipped when identical and refuses the whole append when changed (409 SIE_IMPORT_APPEND_CONFLICT, details.conflicts). One with no matching number but the same date and lines as a posted entry, as such a reversed one or as its storno (also on the reversed one\'s date) is a possible duplicate, skipped unless options.includePossibleDuplicates=true. Also 409: new vouchers under an #IB unlike the year\'s (SIE_IMPORT_APPEND_OPENING_BALANCE_DIFFERS; a dry-run warning instead when the year opens on the file\'s own #UB -1 with that year\'s result added), an unbalanced or unmapped new voucher (SIE_IMPORT_APPEND_INVALID_VOUCHERS), nothing new (SIE_IMPORT_APPEND_NOTHING_NEW), a closed or locked period (SIE_IMPORT_PERIOD_LOCKED). options.seriesMap books a source series in another ({"K":"A"}). The year\'s import cannot be undone or replaced while an append is live (409 SIE_IMPORT_HAS_LIVE_APPEND).',
     'A file with #VER and no #IB, #UB or #RES (a card provider, payroll or POS export) is never a replacement of an imported year: 409 SIE_IMPORT_VOUCHERS_ONLY_FILE. Never undo the year\'s import for it: append it (options.onExistingPeriod=append).',
     'A file whose #ORGNR is not the company\'s organisation number answers 409 SIE_IMPORT_ORG_NUMBER_MISMATCH with both numbers in details. Check with the user, then resend with options.confirmOrgNumberMismatch=true to import it anyway. A file without #ORGNR is not checked.',
     'Preview first with dry_run=true: send the same request and nothing is archived, queued or booked. 200 answers data.preview: mode (import or append), file (company, fiscal year and counts), fiscal_period_id (null when the import would create the year), org_number_match, validation (errors and warnings, in Swedish) and, for an append, append with counts (total, already_booked, possible_duplicates, to_add), vouchers (at most 500, each with would_add) and series. What the import would refuse is refused with the same code. A file or year that is already imported answers 409 SIE_IMPORT_PERIOD_ALREADY_IMPORTED (resending an identical import for real answers its operation_id again). The import decides again, since the books can change in between. onExistingPeriod=replace cannot be previewed (400).',
+    'To review the accounts and dimensions before booking an append, send ?dry_run=true&include=lines: each of append.vouchers then carries lines with account_number (after the account mapping), debit_amount, credit_amount, line_description and dimensions ({"<dim_no>": "<code>"}: "1" kostnadsställe, "6" projekt), the names GET /journal-entries?include=lines gives the booked lines. The lines take at most about 3 MB of the answer: a voucher whose lines do not fit has lines null and append.lines_truncated is true. A dimension code the import refuses (over 40 characters, or with ", { or }) is named in validation.warnings. A plain import previews no vouchers (append is null), with or without include. Without dry_run include changes nothing, so the import is the same request without dry_run. Any other value is 400 VALIDATION_ERROR.',
     'validation.valid=false in a preview says the file has errors, such as vouchers that do not balance: export it again instead of importing it.',
     'The operation can take 1-5 minutes for multi-year files. The HTTP response returns immediately with operation_id; poll /operations/{id} every ~2s for status.',
     'Chunks are visible while importing. Filing and export are held until completion. Undo uses batch storno and retains accounting history.',
@@ -160,18 +168,22 @@ registerEndpoint({
   idempotent: true,
   reversible: true,
   dryRunSupported: true,
-  request: { contentType: 'multipart/form-data' },
+  request: { contentType: 'multipart/form-data', query: ImportQuery },
   response: { success: dataEnvelope(SieImportAccepted) },
 })
 
 export const POST = withApiV1<{ params: Promise<{ companyId: string }> }>(
   'imports.sie',
   async (request, ctx) => {
+    const query = ImportQuery.safeParse({ include: new URL(request.url).searchParams.get('include') ?? undefined })
+    if (!query.success) return v1ValidationError(ctx, query.error)
+
     // Parse multipart form
     let formData: FormData
     try {
       formData = await request.formData()
     } catch {
+      // A body that cannot be read as form data is the caller's error: answered as a 400.
       return v1ErrorResponseFromCode('VALIDATION_ERROR', ctx.log, {
         requestId: ctx.requestId,
         details: { field: 'body', message: 'Expected multipart/form-data with a `file` field.' },
@@ -293,7 +305,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string }> }>(
     let job
     try {
       if (ctx.dryRun) {
-        const preview = await previewSIEJob(ctx.supabase, ctx.companyId!, content, mappings, { filename: file.name, ...options })
+        const preview = await previewSIEJob(ctx.supabase, ctx.companyId!, content, mappings, { filename: file.name, ...options },
+          { includeLines: query.data.include === 'lines' })
         return dryRunPreview(preview, { requestId: ctx.requestId, log: ctx.log })
       }
       job = await submitSIEJob(ctx.supabase,ctx.companyId!,ctx.userId,content,mappings,{filename:file.name,...options},file,'sie_file',{

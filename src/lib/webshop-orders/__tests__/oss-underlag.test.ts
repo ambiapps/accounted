@@ -59,6 +59,7 @@ function order(id: string, overrides: Partial<OssOrder> = {}): OssOrder {
     manually_booked_at: null,
     invoice_id: null,
     legacy_transaction_id: null,
+    hidden_at: null,
     is_paid: true,
     paid_date: '2026-08-15',
     order_date: '2026-08-15',
@@ -604,7 +605,7 @@ describe('classifyOssBookings + finalizeOssUnderlag', () => {
         order('u1'),
         order('u2', { is_paid: false }),
         order('u3', { manually_booked_at: '2026-08-20T08:00:00Z' }),
-        order('u4', { vat_breakdown: [{ rate: 0, net: 100, tax: 0 }] }),
+        order('u4', { vat_breakdown: [{ rate: 0, net: 100, tax: 0 }], total: 100, total_tax: 0 }),
         // No split from the store: its lines give the VAT, as in the booking.
         order('u5', { vat_breakdown: [], line_items: LINES_19 }),
         order('b1', { journal_entry_id: 'elsewhere' }),
@@ -621,6 +622,50 @@ describe('classifyOssBookings + finalizeOssUnderlag', () => {
     // Orders known to be missing: an empty underlag is not a nil return yet.
     expect(result.rows).toEqual([])
     expect(result.nil_return).toBe(false)
+  })
+
+  it('names a hidden order on its own, without the advice to book it', () => {
+    const result = underlag(input({
+      quarterOrders: [order('u1'), order('h1', { hidden_at: '2026-08-20T08:00:00Z' })],
+    }))
+    expect(result.warnings.map((w) => [w.code, w.order_numbers])).toEqual([
+      ['unbooked_orders', ['#u1']],
+      ['hidden_orders', ['#h1']],
+    ])
+    expect(result.warnings[1].message_sv).not.toContain('Bokför')
+    // The sale may still have to be declared: not a quarter without sales.
+    expect(underlag(input({ quarterOrders: [order('h1', { hidden_at: '2026-08-20T08:00:00Z' })] })).nil_return).toBe(false)
+  })
+
+  it('names an unbooked order that carries VAT but no split of it, and answers no nil return', () => {
+    // The store sent no split (a blocked tax endpoint), and the lines are
+    // missing or name no rate: the booking has no buckets to read.
+    const withoutLines = order('u1', { vat_breakdown: [] })
+    const withoutRate = order('u2', { vat_breakdown: [], line_items: [{ ...LINES_19[0], vat_rate: null }] })
+    // A refund of such an order, and a split that lost the VAT the order states.
+    const refund = order('u3', { row_type: 'refund', vat_breakdown: [], total: -1190, total_tax: -190 })
+    const lostVat = order('u4', { vat_breakdown: [{ rate: 19, net: 1000, tax: 0 }] })
+    for (const missing of [withoutLines, withoutRate, refund, lostVat]) {
+      const result = underlag(input({ quarterOrders: [missing] }))
+      expect(result.warnings.map((w) => [w.code, w.order_numbers])).toEqual([['unbooked_orders', [missing.order_number]]])
+      expect(result.nil_return).toBe(false)
+    }
+
+    // A hidden one is named among the hidden orders, as one with a split is.
+    const hidden = underlag(input({ quarterOrders: [order('h1', { vat_breakdown: [], hidden_at: '2026-08-20T08:00:00Z' })] }))
+    expect(hidden.warnings.map((w) => [w.code, w.order_numbers])).toEqual([['hidden_orders', ['#h1']]])
+    expect(hidden.nil_return).toBe(false)
+
+    // Without VAT, unpaid or handled elsewhere it is no more a sale to declare than one with a split.
+    const nothingMissing = underlag(input({
+      quarterOrders: [
+        order('n1', { vat_breakdown: [], total: 1000, total_tax: 0 }),
+        order('n2', { vat_breakdown: [], is_paid: false }),
+        order('n3', { vat_breakdown: [], manually_booked_at: '2026-08-20T08:00:00Z' }),
+      ],
+    }))
+    expect(nothingMissing.warnings).toEqual([])
+    expect(nothingMissing.nil_return).toBe(true)
   })
 
   it('warns about an order a storno released in the quarter, and counts one whose verifikat is reversed only later', () => {
@@ -765,6 +810,20 @@ describe('verifikat placed by the country their accounts name', () => {
     ])
     expect(result.totals.vat_sek).toBe(508.01)
     expect(result.ledger_vat_sek).toBe(508.01)
+  })
+
+  it('shares a VAT line on the decimal proportions, a refund mirroring the sale', () => {
+    // 75.05 x 2 251.50 / 7 505.00 is exactly 22.515: 22.52 to 19 %, and 7 % takes what is left, 52.53.
+    const sale = underlag(byAccount({ entries: [voucher('e1', [['3149', 118.5], ['3151', 750.5], ['2671', 75.05]])] }))
+    expect(sale.rows.map((row) => [row.country, row.vat_rate, row.net_sek, row.vat_sek, row.rate_mismatch])).toEqual([
+      ['DE', 7, 750.5, 52.53, false],
+      ['DE', 19, 118.5, 22.52, false],
+    ])
+    const refund = underlag(byAccount({ entries: [voucher('e1', [['3149', -118.5], ['3151', -750.5], ['2671', -75.05]])] }))
+    expect(refund.rows.map((row) => [row.country, row.vat_rate, row.net_sek, row.vat_sek])).toEqual([
+      ['DE', 7, -750.5, -52.53],
+      ['DE', 19, -118.5, -22.52],
+    ])
   })
 
   it('shares a VAT line by unrounded proportions, so sales of a few öre still carry their part', () => {

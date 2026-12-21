@@ -70,7 +70,7 @@ export const BOKSLUT_CHECKLIST: readonly ChecklistItemDef[] = [
   { key: 'tax_provision', group: 'dispositioner', label_sv: 'Årets skatt beräknad och bokförd', label_en: 'Current tax calculated and posted', auto: false, href: '/bookkeeping/year-end' },
   { key: 'no_drafts', group: 'kontroll', label_sv: 'Inga utkast kvar i perioden', label_en: 'No draft entries left in the period', auto: true, href: '/bookkeeping?status=draft' },
   { key: 'voucher_gaps_explained', group: 'kontroll', label_sv: 'Luckor i verifikationsnummerserien förklarade', label_en: 'Voucher number gaps explained', auto: true },
-  { key: 'trial_balance_balanced', group: 'kontroll', label_sv: 'Saldobalansen balanserar', label_en: 'The trial balance balances', auto: true, href: '/reports/saldobalans' },
+  { key: 'trial_balance_balanced', group: 'kontroll', label_sv: 'Saldobalansen balanserar', label_en: 'The trial balance balances', auto: true, href: '/reports/trial-balance' },
   { key: 'annual_accounts_reviewed', group: 'rapportering', label_sv: 'Årsbokslut eller årsredovisning upprättat och granskat', label_en: 'Annual accounts or annual report prepared and reviewed', auto: false, href: '/bookkeeping/year-end/arsredovisning' },
 ]
 
@@ -253,8 +253,7 @@ export async function buildBokslutChecklist(
       windowFrom: period.period_start,
       windowTo: period.period_end,
     })
-  // Awaited below; this only keeps a failure that lands earlier from counting as unhandled.
-  accountsRead.catch(() => undefined)
+  accountsRead.catch(() => undefined) // awaited below, where a failure is handled; this only keeps an early one from counting as unhandled
   const readinessRead: Promise<ChecklistReadinessInput | null> =
     options.readiness !== undefined
       ? Promise.resolve(options.readiness)

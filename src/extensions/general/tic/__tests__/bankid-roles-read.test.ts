@@ -74,10 +74,19 @@ const TIMED_OUT = new TICAPIError('Request timeout', undefined, 'TIMEOUT')
 
 type Row = Record<string, unknown>
 
-/** The database as the routes see it; `rows` is live, `stored()` the roles written. */
-function database(rows: { bankid_identities: Row[] }) {
+/** The database as the routes see it; `rows` is live, `stored()` the roles written. `spent`: the session was claimed before. */
+function database(rows: { bankid_identities: Row[] }, { spent = false, deleteFails = false }: { spent?: boolean; deleteFails?: boolean } = {}) {
   const writes: { table: string; method: string; row: unknown }[] = []
-  const { supabase } = createRowsMockSupabase({ ...rows, bankid_enrichment: [], bankid_consumed_sessions: [] }, writes)
+  const { supabase } = createRowsMockSupabase({ ...rows, bankid_enrichment: [], bankid_consumed_sessions: [] }, writes, {
+    answerWrite: (write) => {
+      // The test rows are live: a deleted link is gone for the next read.
+      if (write.table === 'bankid_identities' && write.method === 'delete') {
+        if (deleteFails) return { data: null, error: { code: 'XX000', message: 'boom' } }
+        rows.bankid_identities.length = 0
+      }
+      return spent && write.table === 'bankid_consumed_sessions' ? { data: null, error: { code: '23505', message: 'duplicate key' } } : undefined
+    },
+  })
   const admin = {
     createUser: vi.fn().mockResolvedValue({ data: { user: { id: 'user-1' } }, error: null }),
     updateUserById: vi.fn().mockResolvedValue({ data: {}, error: null }),
@@ -86,7 +95,10 @@ function database(rows: { bankid_identities: Row[] }) {
   }
   vi.mocked(createServiceClient).mockReturnValue({ ...supabase, auth: { admin } } as unknown as ReturnType<typeof createServiceClient>)
   return {
+    admin,
     stored: () => writes.filter((w) => w.table === 'bankid_enrichment').map((w) => w.row),
+    claimed: () => writes.filter((w) => w.table === 'bankid_consumed_sessions').map((w) => w.row),
+    bound: () => writes.filter((w) => w.table === 'bankid_identities').map((w) => w.row),
   }
 }
 
@@ -96,7 +108,7 @@ const linkedIdentity = (): Row => ({
   email_verified_at: '2026-01-01T00:00:00Z',
 })
 
-async function ask(path: '/bankid/complete' | '/bankid/link', mode: BankIdFlowMode, body?: unknown): Promise<Response> {
+async function ask(path: '/bankid/complete' | '/bankid/link', mode: BankIdFlowMode, body?: unknown, openedBy = 'user-1'): Promise<Response> {
   const route = testRoutes(ticExtension).find((r) => r.method === 'POST' && r.path === path)
   if (!route) throw new Error(`POST ${path} not found`)
   const cookie = await signBankIdFlow({
@@ -104,7 +116,7 @@ async function ask(path: '/bankid/complete' | '/bankid/link', mode: BankIdFlowMo
     sessionId: 'test-session',
     flowId: 'flow-1',
     mode,
-    userId: mode === 'link' ? 'user-1' : undefined,
+    userId: mode === 'link' ? openedBy : undefined,
     startedAt: Date.now(),
     expiresAt: Date.now() + 60_000,
     result: sealBankIdResult(ANNA),
@@ -118,7 +130,7 @@ async function ask(path: '/bankid/complete' | '/bankid/link', mode: BankIdFlowMo
   )
 }
 
-/** The three doors a BankID identification ends at, each with the answer that means it worked. */
+/** The doors a BankID identification ends at, each with the answer that means it worked. */
 const DOORS = [
   {
     door: 'sign-in',
@@ -137,6 +149,12 @@ const DOORS = [
     rows: () => ({ bankid_identities: [] }),
     ask: () => ask('/bankid/link', 'link'),
     worked: { data: { linked: true } },
+  },
+  {
+    door: 'linking a BankID the account already has',
+    rows: () => ({ bankid_identities: [linkedIdentity()] }),
+    ask: () => ask('/bankid/link', 'link'),
+    worked: { data: { linked: true, alreadyLinked: true } },
   },
 ]
 
@@ -336,5 +354,108 @@ describe('roles that arrive late', () => {
     await afterTheAnswer()
 
     expect(db.stored()).toEqual([])
+  })
+})
+
+describe('linking a BankID the account already has', () => {
+  it('spends the identification and binds nothing', async () => {
+    const db = database({ bankid_identities: [linkedIdentity()] })
+    expect((await ask('/bankid/link', 'link')).status).toBe(200)
+
+    expect(db.claimed()).toEqual([{ session_id: 'test-session' }])
+    expect(db.bound()).toEqual([])
+  })
+
+  it('reads no roles off an identification that is already spent', async () => {
+    const db = database({ bankid_identities: [linkedIdentity()] }, { spent: true })
+    const { status, body } = await parseJsonResponse(await ask('/bankid/link', 'link'))
+
+    expect(status).toBe(200)
+    expect(body).toEqual({ data: { linked: true, alreadyLinked: true } })
+    expect(requestEnrichment).not.toHaveBeenCalled()
+    expect(db.stored()).toEqual([])
+  })
+
+  it('is refused, and spends and reads nothing, when the BankID is another account\'s', async () => {
+    const db = database({ bankid_identities: [{ ...linkedIdentity(), user_id: 'user-2' }] })
+    const { status, body } = await parseJsonResponse<{ error?: string }>(await ask('/bankid/link', 'link'))
+
+    expect(status).toBe(409)
+    expect(body.error).toBe('already_linked')
+    expect(requestEnrichment).not.toHaveBeenCalled()
+    expect(db.claimed()).toEqual([])
+    expect(db.stored()).toEqual([])
+  })
+
+  it('is refused, and spends and reads nothing, when another user opened the flow', async () => {
+    const db = database({ bankid_identities: [linkedIdentity()] })
+    const { status } = await parseJsonResponse(await ask('/bankid/link', 'link', undefined, 'user-2'))
+
+    expect(status).toBe(400)
+    expect(requestEnrichment).not.toHaveBeenCalled()
+    expect(db.claimed()).toEqual([])
+    expect(db.stored()).toEqual([])
+  })
+})
+
+describe('linking a BankID to an account that has another', () => {
+  it('is refused with a code of its own, and spends, binds and reads nothing', async () => {
+    const db = database({ bankid_identities: [{ ...linkedIdentity(), personal_number_hash: hashPersonalNumber('198001011234') }] })
+    const { status, body } = await parseJsonResponse<{ error?: string }>(await ask('/bankid/link', 'link'))
+
+    expect(status).toBe(409)
+    expect(body.error).toBe('other_bankid_linked')
+    expect(requestEnrichment).not.toHaveBeenCalled()
+    expect(db.claimed()).toEqual([])
+    expect(db.bound()).toEqual([])
+    expect(db.stored()).toEqual([])
+  })
+})
+
+describe('linking BankID to an account whose signup link was never confirmed', () => {
+  const pendingUser = { id: 'user-1', email: 'anna@example.com', app_metadata: { bankid_pending: true, has_password: false } }
+  const signedIn = () =>
+    vi.mocked(requireAuth).mockResolvedValue({ user: pendingUser, supabase: {}, error: null } as unknown as Awaited<ReturnType<typeof requireAuth>>)
+
+  it.each([
+    ['the same BankID', ANNA.personalNumber],
+    ['another BankID', '198001011234'],
+  ])('replaces the pending link, %s', async (_case, pendingNumber) => {
+    signedIn()
+    const db = database({
+      bankid_identities: [{ ...linkedIdentity(), personal_number_hash: hashPersonalNumber(pendingNumber), email_verified_at: null }],
+    })
+    db.admin.getUserById.mockResolvedValue({ data: { user: pendingUser } })
+
+    const { status, body } = await parseJsonResponse(await ask('/bankid/link', 'link'))
+
+    expect(status).toBe(200)
+    expect(body).toEqual({ data: { linked: true } })
+    expect(db.bound().at(-1)).toMatchObject({
+      user_id: 'user-1',
+      personal_number_hash: hashPersonalNumber(ANNA.personalNumber),
+      email_verified_at: expect.any(String),
+    })
+    expect(db.admin.updateUserById).toHaveBeenCalledWith('user-1', { app_metadata: { has_password: false, bankid_pending: null } })
+  })
+
+  it('links nothing when the pending link cannot be removed', async () => {
+    signedIn()
+    const db = database({ bankid_identities: [{ ...linkedIdentity(), email_verified_at: null }] }, { deleteFails: true })
+    db.admin.getUserById.mockResolvedValue({ data: { user: pendingUser } })
+
+    expect((await ask('/bankid/link', 'link')).status).toBe(500)
+    expect(db.claimed()).toEqual([])
+    expect(db.admin.updateUserById).not.toHaveBeenCalled()
+  })
+
+  it('links nothing when the account cannot be read', async () => {
+    signedIn()
+    const db = database({ bankid_identities: [{ ...linkedIdentity(), email_verified_at: null }] })
+    db.admin.getUserById.mockResolvedValue({ data: { user: null } } as never)
+
+    expect((await ask('/bankid/link', 'link')).status).toBe(500)
+    expect(db.claimed()).toEqual([])
+    expect(db.bound()).toEqual([])
   })
 })

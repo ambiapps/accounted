@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { withRouteContext } from '@/lib/api/with-route-context'
+import { readFormOr400 } from '@/lib/api/read-form'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { UnreadableWorkbookError } from './workbook-reader'
@@ -48,6 +49,11 @@ export interface RegisterParseRouteConfig<TColumns, TRow, TAnnotated> {
    * match personnummer.
    */
   requireWrite?: boolean
+  /**
+   * File types this register reads besides REGISTER_IMPORT_EXTENSIONS: the
+   * employee register also takes a PAXml personnel file (.pax, .xml).
+   */
+  extraExtensions?: readonly string[]
   parse: (buffer: ArrayBuffer, filename: string, overrides: TColumns | undefined) => Promise<ParsedRegisterFile<TColumns, TRow>>
   /**
    * Checks the client's column mapping before it drives the parser; null
@@ -79,7 +85,9 @@ export function registerParseRoute<TColumns, TRow, TAnnotated>(
   return withRouteContext(config.operation, async (request, ctx) => {
     const { supabase, companyId, log, requestId } = ctx
 
-    const formData = await request.formData()
+    const read = await readFormOr400(request, log, requestId)
+    if (!read.ok) return read.response
+    const formData = read.form
     const file = formData.get('file') as File | null
     const columnOverridesRaw = formData.get('column_overrides') as string | null
 
@@ -95,10 +103,11 @@ export function registerParseRoute<TColumns, TRow, TAnnotated>(
     }
 
     const ext = '.' + file.name.split('.').pop()?.toLowerCase()
-    if (!REGISTER_IMPORT_EXTENSIONS.includes(ext)) {
+    const allowed = [...REGISTER_IMPORT_EXTENSIONS, ...(config.extraExtensions ?? [])]
+    if (!allowed.includes(ext)) {
       return errorResponseFromCode('REG_IMPORT_INVALID_FORMAT', log, {
         requestId,
-        details: { extension: ext, allowed: REGISTER_IMPORT_EXTENSIONS },
+        details: { extension: ext, allowed },
       })
     }
 
@@ -110,6 +119,7 @@ export function registerParseRoute<TColumns, TRow, TAnnotated>(
       try {
         raw = JSON.parse(columnOverridesRaw)
       } catch {
+        // Not JSON: answered as invalid column overrides.
         return errorResponseFromCode('REG_IMPORT_INVALID_COLUMN_OVERRIDES', opLog, { requestId })
       }
       if (config.validateOverrides) {

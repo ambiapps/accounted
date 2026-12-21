@@ -42,15 +42,22 @@ const LATE_DAYS =
 const PAY_INPUTS =
   'a pay input names its pay type (never deleted, only switched off) and, when late, the later salary run that pays it (20261211130000); both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
 
+const PAY_INPUT_REPORTS =
+  'a tillägg an employee reported names its pay type (never deleted, only switched off; 20261214153917); both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
+
 const REFUSED_ON_PURPOSE: Record<string, string> = {
   'arsredovisning_submissions.annual_report_version_id':
     'a filing sent to Bolagsverket; its WORM trail outranks a demo teardown',
   'arsredovisning_submissions.dokument_id':
     'a filing sent to Bolagsverket; its WORM trail outranks a demo teardown',
+  'income_tax_return_submissions.document_id':
+    'an INK2 or INK3 put in Skatteverket\'s eget utrymme; the upload refuses sandbox companies (isSandboxCompany in the skatteverket extension\'s POST /income-tax/upload), so a row means Skatteverket saw it',
   'company_migration_resets.replacement_company_id':
     'links a reset source to its replacement company; unwinding that is an operator decision',
   'company_migration_resets.source_company_id':
     'links a reset source to its replacement company; unwinding that is an operator decision',
+  'supplier_invoice_provider_handoffs.supplier_invoice_id':
+    'Hand-overs to a payment provider are refused for sandbox companies (isSandboxCompany in lib/webshop-orders/payment-feeds/handoffs.ts, and a sandbox company connects no provider), so a row means a provider was handed the invoice',
   'payment_orders.batch_id':
     'Bank payments are refused for sandbox companies (isSandboxCompany in lib/payments/orders/prepare.ts, and create_payment_orders itself); a row means a bank saw the instruction',
   'payment_orders.cash_account_id':
@@ -82,6 +89,7 @@ const REFUSED_ON_PURPOSE: Record<string, string> = {
   'salary_worked_days.carried_to_run_id': LATE_DAYS,
   'salary_pay_inputs.carried_to_run_id': PAY_INPUTS,
   'salary_pay_inputs.pay_type_id': PAY_INPUTS,
+  'employee_pay_input_reports.pay_type_id': PAY_INPUT_REPORTS,
   'share_register_events.counterparty_party_id': BOLAGET_REGISTERS,
   'share_register_events.from_party_id': BOLAGET_REGISTERS,
   'share_register_events.share_class_id': BOLAGET_REGISTERS,

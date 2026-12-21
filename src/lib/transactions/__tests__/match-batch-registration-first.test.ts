@@ -16,6 +16,11 @@ const { mockCommitBatch, mockPlanBatch, mockBookBatch } = vi.hoisted(() => ({
   mockPlanBatch: vi.fn(),
   mockBookBatch: vi.fn(),
 }))
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
 // The gate has its own door test (src/lib/transactions/__tests__/match-batch-booked-row.test.ts);
 // this suite queues what follows it.
 vi.mock('@/lib/transactions/is-booked', async (importOriginal) => ({
@@ -121,6 +126,14 @@ describe('matchTransactionBatch: registration first (defer_invoice_booking)', ()
     const { settlementDate } = mockPlanBatch.mock.calls[0][2] as { settlementDate: () => Promise<string | null> }
     await expect(settlementDate()).resolves.toBe('2026-05-12')
     expect(db.findCall('transactions', 'select')).toEqual(['date'])
+  })
+
+  it('throws when the transaction date cannot be read, so the planner refuses instead of skipping the date check', async () => {
+    await matchTransactionBatch(ctx(), TX_ID, input)
+
+    const { settlementDate } = mockPlanBatch.mock.calls[0][2] as { settlementDate: () => Promise<string | null> }
+    db.enqueue({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+    await expect(settlementDate()).rejects.toMatchObject({ code: '57014' })
   })
 
   it('books the registrations before the samlingsverifikation and names them', async () => {

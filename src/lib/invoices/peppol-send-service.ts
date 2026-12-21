@@ -37,6 +37,7 @@
  * failed submission at the access point (replacesSubmissionId). The buyer's
  * business rejection is final: credit the invoice and issue a new one.
  */
+import { dbError } from '@/lib/errors/db-error'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -44,6 +45,7 @@ import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ens
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import {
   finishIssuedInvoice,
+  issueStandingRefusal,
   markInvoiceSentAndBook,
   restoreUnbookedDraft,
   type MarkSentAndBookResult,
@@ -61,6 +63,7 @@ import {
   getPeppolAccessSummary,
   type PeppolAccessSummary,
 } from '@/lib/invoices/peppol-access'
+import { openNextFiscalYear } from '@/lib/bookkeeping/next-fiscal-year'
 import {
   findReplaceableSubmission,
   isFiscalPeriodMissingError,
@@ -511,6 +514,12 @@ export async function sendInvoiceViaPeppol(
   const document = generated
 
   if (dryRun) {
+    // A verifikat already posted for the draft: the issue step refuses it
+    // (submitStagedDocument), so the dry run answers the same.
+    if (wasDraft) {
+      const standing = await issueStandingRefusal(supabase, companyId, invoice, company, false, log)
+      if (standing) return refuse(standing.code, standing.details ? { details: standing.details } : {})
+    }
     return {
       ok: true,
       dryRun: true,
@@ -578,9 +587,17 @@ async function submitStagedDocument(args: {
   try {
     let delivery: PeppolDeliverySummary
     try {
-      delivery = args.stageAsSession
-        ? await stagePeppolDelivery({ supabase, companyId, invoiceId, document })
-        : await stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
+      const stage = () =>
+        args.stageAsSession
+          ? stagePeppolDelivery({ supabase, companyId, invoiceId, document })
+          : stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
+      delivery = await stage().catch(async (err: unknown) => {
+        // The invoice of a year not recorded yet opens it, as the issue step does on every other send door.
+        if (isFiscalPeriodMissingError(err) && (await openNextFiscalYear(supabase, companyId, invoice.invoice_date, 'customer_invoice'))) {
+          return stage()
+        }
+        throw err
+      })
     } catch (err) {
       // No fiscal year covers the invoice date: the date and the way on, as
       // the issue step says it on every other send door.
@@ -1028,6 +1045,9 @@ export async function getInvoicePeppolReadiness(
         blockers.push(blocker('INVOICE_SEND_PAYMENT_ACCOUNT_MISSING', { field: 'company.payment_accounts' }))
       }
     }
+    // A verifikat already posted for the draft, which the issue step refuses.
+    const standing = await issueStandingRefusal(supabase, companyId, invoice, company, false, ctx.log)
+    if (standing) blockers.push(blocker(standing.code))
   }
 
   // The files the e-faktura would carry (crm#1545), checked on the stored
@@ -1113,8 +1133,9 @@ export async function listInvoicePeppolDeliveries(
     .select('id')
     .eq('id', invoiceId)
     .eq('company_id', companyId)
-    .single()
-  if (invoiceError || !invoice) return { ok: false, code: 'INVOICE_NOT_FOUND' }
+    .maybeSingle()
+  if (invoiceError && invoiceError.code !== '22P02') throw dbError(invoiceError, 'Failed to read the invoice for its Peppol deliveries')
+  if (!invoice) return { ok: false, code: 'INVOICE_NOT_FOUND' }
 
   try {
     const deliveries = await listPeppolDeliveriesForInvoice({ service, companyId, invoiceId })

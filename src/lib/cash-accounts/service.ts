@@ -3,6 +3,7 @@ import type { CashAccount, CashAccountSource, MappingResult } from '@/types'
 import { createLogger } from '@/lib/logger'
 import { dbError } from '@/lib/errors/db-error'
 import { isUuid } from '@/lib/invariants/uuid'
+import { isCashLedger } from '@/lib/bookkeeping/bank-leg'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import { syncMappedAccounts } from '@/lib/import/account-sync'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
@@ -195,6 +196,16 @@ function twinLedgersOf(
 }
 
 /**
+ * Whether money may be proposed to have moved to or from this account: it is
+ * switched on and no live account has taken its place (the orphaned set the
+ * commit guards refuse, so a proposal is never refused later). An account no
+ * connection reads, such as one fed by bank files, counts.
+ */
+function isTransferEnd(topology: CashAccountTopology, row: CashAccount): boolean {
+  return row.enabled && !topology.orphaned.has(row.ledger_account)
+}
+
+/**
  * Find the cash account an own-account TRANSFER may pair with, by IBAN.
  *
  * Replaces the old findByIban for this purpose (issue #1643): a broken reconnect
@@ -233,9 +244,7 @@ export async function findPairableCashAccountByIban(
   const ownId = opts.excludeCashAccountId ?? null
   const own = ownId ? (onIban.find((row) => row.id === ownId) ?? null) : null
 
-  let rows = onIban.filter(
-    (row) => row.enabled && row.id !== ownId && !topology.orphaned.has(row.ledger_account),
-  )
+  let rows = onIban.filter((row) => row.id !== ownId && isTransferEnd(topology, row))
   if (own) {
     const ownCurrency = currencyKey(own.currency)
     rows = rows.filter((row) => currencyKey(row.currency) !== ownCurrency)
@@ -480,9 +489,26 @@ export interface CounterLegContext {
   twins: ReadonlySet<string>
 }
 
+/** One of the company's own kronor accounts a transfer may be proposed to or from. */
+export interface TransferAccount {
+  /** Its 19xx ledger. */
+  ledger: string
+  name: string | null
+  /** Normalized (normalizeIban); null when the account has none. */
+  iban: string | null
+  /** The bank account the row stands for (physicalAccountKey). */
+  physicalKey: string | null
+}
+
 export interface CounterLegTopology {
   /** Ledgers that must never be PROPOSED or accepted as a counter leg. */
   orphaned: ReadonlySet<string>
+  /**
+   * The accounts a transfer may be proposed between, by cash_accounts id:
+   * isTransferEnd, in kronor, on a 19xx ledger. Cards (28xx) and clearing
+   * accounts (1686) are booked otherwise and are not among them.
+   */
+  transferAccounts: ReadonlyMap<string, TransferAccount>
   /** The ledgers of the company's cards: money ledgers besides 19xx (bank-leg.ts). */
   cardLedgers: readonly string[]
   /** The ledgers of the company's accounts in another currency than kronor. */
@@ -509,6 +535,14 @@ export async function loadCounterLegTopology(
     orphaned: topology.orphaned,
     cardLedgers: topology.rows.filter((row) => row.kind === 'card').map((row) => row.ledger_account),
     foreignLedgers: new Set(topology.rows.filter((row) => !isKronorCurrency(row.currency)).map((row) => row.ledger_account)),
+    transferAccounts: new Map(
+      topology.rows
+        .filter((row) => isTransferEnd(topology, row) && isKronorCurrency(row.currency) && isCashLedger(row.ledger_account))
+        .map((row) => [
+          row.id,
+          { ledger: row.ledger_account, name: row.name, iban: normalizeIban(row.iban), physicalKey: physicalAccountKey(row) },
+        ]),
+    ),
     contextFor: (cashAccountId) => {
       if (!cashAccountId) return { settlementLedger: null, twins: new Set() }
       const cached = cache.get(cashAccountId)
@@ -663,6 +697,16 @@ export async function getRevokedConnectionIds(
 ): Promise<Set<string>> {
   const statuses = await getConnectionStatuses(supabase, companyId, connectionIds, options)
   return new Set([...statuses.entries()].filter(([, status]) => status === 'revoked').map(([id]) => id))
+}
+
+/** isHeldByBank for a caller that has only the connection's id. Throws on a failed read. */
+export async function readHeldByBank(
+  supabase: SupabaseClient,
+  companyId: string,
+  connectionId: string | null,
+): Promise<boolean> {
+  if (connectionId === null) return false
+  return !(await getRevokedConnectionIds(supabase, companyId, [connectionId], { strictReads: true })).has(connectionId)
 }
 
 /**
@@ -1034,7 +1078,8 @@ export async function upsertFromPsd2(
  * recreate exactly what the disable guard refuses (open transactions on a
  * disabled account), refusing would stall unattended callers, and a second
  * row is impossible under UNIQUE (company_id, ledger_account). A row a bank
- * connection holds is left alone: its flag is the connection's, not ours.
+ * connection holds is left alone: its flag is the connection's, not ours. A
+ * revoked connection left on the row holds nothing (isHeldByBank).
  *
  * The one account it never turns on is an invoice payee. `enabled` is one of
  * isUsableInvoicePayee's conditions and flipping it by hand is owner/admin
@@ -1058,20 +1103,18 @@ export async function reenableIfUnused(
     invoice_payee?: boolean | null
   },
 ): Promise<boolean> {
-  if (row.enabled !== false || (row.bank_connection_id ?? null) !== null) return false
+  const connectionId = row.bank_connection_id ?? null
+  if (row.enabled !== false || (await readHeldByBank(supabase, companyId, connectionId))) return false
   if (row.invoice_payee === true) {
     throw Object.assign(
       new Error('cash_accounts re-enable refused: the account is an invoice payee, an owner or admin must turn it on'),
       { code: 'CASH_ACCOUNT_DISABLED_PAYEE' },
     )
   }
-  const { data, error } = await supabase
-    .from('cash_accounts')
-    .update({ enabled: true })
-    .eq('company_id', companyId)
-    .eq('id', row.id)
-    .is('bank_connection_id', null)
-    .select('id')
+  const write = supabase.from('cash_accounts').update({ enabled: true }).eq('company_id', companyId).eq('id', row.id)
+  const { data, error } = await (
+    connectionId === null ? write.is('bank_connection_id', null) : write.eq('bank_connection_id', connectionId)
+  ).select('id')
   if (error) throw new Error(`cash_accounts re-enable failed: ${error.message}`)
   // The guarded UPDATE matched nothing: a bank connection claimed the row (or
   // it went away) between the caller's read and this write. Fail closed rather
@@ -1349,11 +1392,13 @@ export async function isBankConnectionOfCompany(
  *
  * The rules live in the UPDATE's own predicate, not in a read before it, so
  * they hold for every caller and cannot go stale between check and write:
- *   - never a row a bank connection holds (bank_connection_id set). Its flag
- *     mirrors bank_connections.accounts_data[].enabled, which is also what the
- *     sync reads; upsertFromPsd2 rewrites it from there. Flipping only this
- *     copy would hide an account that keeps syncing, or show one the picker
- *     turned off because another company claims it.
+ *   - never a row a bank connection holds. Its flag mirrors
+ *     bank_connections.accounts_data[].enabled, which is also what the sync
+ *     reads; upsertFromPsd2 rewrites it from there. Flipping only this copy
+ *     would hide an account that keeps syncing, or show one the picker turned
+ *     off because another company claims it. A revoked connection holds
+ *     nothing: its id on the row (`endedConnectionId`, which the caller has
+ *     read as revoked) is a leftover, and the row is written while it is that.
  *   - never disable the primary: the primary must stay an enabled account
  *     (lib/cash-accounts/primary.ts), not a hidden row.
  *
@@ -1366,13 +1411,14 @@ export async function setEnabled(
   companyId: string,
   cashAccountId: string,
   enabled: boolean,
+  endedConnectionId: string | null = null,
 ): Promise<CashAccount | null> {
   let q = supabase
     .from('cash_accounts')
     .update({ enabled })
     .eq('company_id', companyId)
     .eq('id', cashAccountId)
-    .is('bank_connection_id', null)
+  q = endedConnectionId === null ? q.is('bank_connection_id', null) : q.eq('bank_connection_id', endedConnectionId)
   if (!enabled) q = q.eq('is_primary', false)
   const { data, error } = await q.select('*').maybeSingle()
   if (error) throw new Error(`cash_accounts setEnabled failed: ${error.message}`)

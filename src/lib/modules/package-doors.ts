@@ -82,6 +82,9 @@ export const SESSION_SEGMENT_PACKAGES: Readonly<Record<string, SwitchablePackage
   'webshop-orders': 'pos-and-webshop',
   bank: 'bank',
   koppla: 'bank',
+  // A byrå's client connect link: its steps reach the bank feed, Skatteverket
+  // and Kivra, each behind that connection's own door (lib/clients/connect-link).
+  anslut: null,
   arkiv: 'receipts-and-documents',
   'receipt-hunt': 'receipts-and-documents',
   inkorg: 'receipts-and-documents',
@@ -172,6 +175,7 @@ export const EXTENSION_PACKAGES: Readonly<Record<string, SwitchablePackageId | n
   'whatsapp-inbox': 'receipts-and-documents',
   woocommerce: 'pos-and-webshop',
   shopify: 'pos-and-webshop',
+  nyehandel: 'pos-and-webshop',
   zettle: 'pos-and-webshop',
   // A payment provider's feed into the inbox and payment links on invoices:
   // no package of its own.
@@ -237,6 +241,7 @@ const CUSTOMER_INVOICES: PackageDoors = {
     'POST /api/invoices',
     'POST /api/invoices/:id/convert',
     'POST /api/invoices/:id/convert-to-order',
+    'POST /api/invoices/:id/copy-to-customers',
     'POST /api/invoices/late-payment-interest/invoices',
     'POST /api/invoices/recurring',
     'POST /api/invoices/recurring/:id/run',
@@ -369,6 +374,7 @@ const CUSTOMER_INVOICES: PackageDoors = {
     // A set-off of two invoices already issued and registered.
     'op:invoices.setoff.book',
     'op:invoices.send-peppol',
+    'op:invoices.send-digital-mailbox',
     'op:invoices.send-payment-confirmation',
     'op:invoices.underlag.attach',
     'op:invoices.underlag.detach',
@@ -512,6 +518,8 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
   start: [
     'POST /api/digital-mailboxes/:provider/receive',
     'POST /api/extensions/ext/mail/oauth/start',
+    // The consent to reading a connected mailbox on a schedule: a way in, as connecting one is.
+    'PUT /api/extensions/ext/mail/connections/reader',
     // A supplier portal is a new way in for underlag, as a connected mailbox is.
     'POST /api/inkorg/portals',
     'POST /api/spend/connections',
@@ -551,7 +559,14 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
     'POST /api/inkorg/items/remove',
     // The removal undone: the item the inbox held comes back.
     'POST /api/inkorg/items/restore',
+    // The inflow sorter's two person decisions on an item already in the
+    // inbox: putting back what it linked or made a task, and a task's Klar.
+    // Both act on what the inbox holds; neither starts anything.
+    'POST /api/inkorg/items/:id/return',
+    'POST /api/inkorg/items/:id/handled',
     'DELETE /api/extensions/ext/mail/connections',
+    'POST /api/extensions/ext/whatsapp-inbox/company-link/revoke',
+    'POST /api/extensions/ext/whatsapp-inbox/company-link/start',
     'POST /api/extensions/ext/whatsapp-inbox/link/default-company',
     'POST /api/extensions/ext/whatsapp-inbox/link/questions',
     'POST /api/extensions/ext/whatsapp-inbox/link/revoke',
@@ -563,6 +578,7 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
     'PATCH /api/spend/connections/:id/settings',
     'POST /api/spend/fetch',
     'POST /api/spend/items/:id/book',
+    'POST /api/spend/items/:id/link-voucher',
     'POST /api/spend/items/book',
     'POST /api/v1/companies/:companyId/inbox-items/:id/stamp',
     'op:inbox-items.delete',
@@ -576,6 +592,7 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
     'op:spend.disconnect',
     'op:spend.fetch',
     'op:spend.item-book',
+    'op:spend.item-link-voucher',
     'op:spend.items-book',
     'op:spend.update-settings',
     'mcp:gnubok_bulk_book_inbox_items',
@@ -591,6 +608,9 @@ const RECEIPTS_AND_DOCUMENTS: PackageDoors = {
 const EXPENSES: PackageDoors = {
   start: [
     'POST /api/expense-claims',
+    // A login for a person who is not employed and only reports expenses: offered while Utlägg is on.
+    'POST /api/expense-claims/submitters',
+    'POST /api/expense-claims/submitters/:id',
     'POST /api/mileage/trips',
     'op:expense-claims.create',
     'op:mileage-trips.create',
@@ -599,6 +619,12 @@ const EXPENSES: PackageDoors = {
   ],
   continue: [
     'DELETE /api/expense-claims/:id',
+    // The attest of a claim already registered, before its payout.
+    'POST /api/expense-claims/:id/attest',
+    // The decision on an expense an employee already reported: approving registers its claim.
+    'POST /api/expense-claims/employee-reports/:id/decision',
+    // Ending such a login.
+    'DELETE /api/expense-claims/submitters/:id',
     'POST /api/expense-claims/payouts',
     'POST /api/expense-claims/suggest-template',
     'POST /api/mileage/book',
@@ -624,6 +650,7 @@ const PAYROLL: PackageDoors = {
   continue: [
     'POST /api/salary/absence-requests/:id/decision',
     'POST /api/salary/worked-hours-reports/:id/decision',
+    'POST /api/salary/pay-input-reports/:id/decision',
     'DELETE /api/salary/employees/:id/absence-login',
     'POST /api/salary/employees',
     // The employee register read from a file: employees made and updated like POST/PATCH above.
@@ -786,15 +813,23 @@ const ASSETS: PackageDoors = {
 
 const POS_AND_WEBSHOP: PackageDoors = {
   start: [
+    'POST /api/extensions/ext/nyehandel/connect',
     'POST /api/extensions/ext/shopify/connect',
     'POST /api/extensions/ext/woocommerce/connect',
     'POST /api/extensions/ext/woocommerce/manual-connect',
     'POST /api/extensions/ext/woocommerce/verify-store',
     'POST /api/extensions/ext/zettle/connect',
     'POST /api/pos-sales/connections',
+    // Connecting a payment provider opens a connection that keeps delivering
+    // (a reconnect of one the company holds goes through the same door).
+    'POST /api/webshop-orders/payment-feeds/connections',
     'op:pos-sales.connect',
   ],
   continue: [
+    'POST /api/extensions/ext/nyehandel/backfill',
+    'DELETE /api/extensions/ext/nyehandel/disconnect',
+    'POST /api/extensions/ext/nyehandel/sync',
+    'POST /api/extensions/ext/nyehandel/transaction-sync',
     'POST /api/extensions/ext/shopify/backfill',
     'DELETE /api/extensions/ext/shopify/disconnect',
     'POST /api/extensions/ext/shopify/sync',
@@ -817,9 +852,16 @@ const POS_AND_WEBSHOP: PackageDoors = {
     'POST /api/webshop-orders/:id/mark-booked',
     'POST /api/webshop-orders/:id/underlag',
     'POST /api/webshop-orders/bulk-book',
+    'POST /api/webshop-orders/bulk-mark-booked',
     // A Kustom settlement report read by hand opens no connection, as a
     // document upload opens no mailbox: it starts nothing that stays open.
     'POST /api/webshop-orders/kustom-settlement',
+    'POST /api/webshop-orders/payment-feeds/connections/:id/disconnect',
+    'PATCH /api/webshop-orders/payment-feeds/connections/:id/settings',
+    'POST /api/webshop-orders/payment-feeds/fetch',
+    'POST /api/webshop-orders/payment-feeds/supplier-invoices',
+    'POST /api/webshop-orders/payment-feeds/supplier-invoices/preview',
+    'POST /api/webshop-orders/payment-feeds/supplier-invoices/take-back',
     'PUT /api/webshop-orders/settings',
     'op:pos-sales.day-book',
     'op:pos-sales.disconnect',

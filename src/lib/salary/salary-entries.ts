@@ -1,7 +1,7 @@
 import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
 import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
 import { activateAccounts } from '@/lib/bookkeeping/chart-of-accounts-service'
-import { AccountsNotInChartError } from '@/lib/bookkeeping/errors'
+import { AccountsNotInChartError, NoOpenPeriodForDateError } from '@/lib/bookkeeping/errors'
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
 import {
   coerceDimensionsBag,
@@ -20,7 +20,7 @@ import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { createLogger } from '@/lib/logger'
 import type { LinkBasisColumns } from '@/lib/links/link-basis'
 import { linkBasisColumns } from '@/lib/links/stamp'
-import { roundOre } from '@/lib/money'
+import { multiplyDivideOre, roundOre, sumOre } from '@/lib/money'
 import { categoryForTemplateGroup } from '@/lib/posting/categories'
 import { mappingVersion } from '@/lib/posting/mapping-version'
 import { postingPort } from '@/lib/posting/port'
@@ -561,6 +561,12 @@ export function vacationVoucherDescription(desc: string, remeasure: boolean): st
  * payment date, counting the run itself as booked. Shared by the booking and
  * the journal preview route, so the previewed vacation verifikat is the one
  * that posts on unchanged books.
+ *
+ * A payment date no fiscal year covers (next year's first run, prepared
+ * before that year exists) throws NoOpenPeriodForDateError, which the
+ * journal preview answers 400 with its way forward: create the fiscal year
+ * first (the booking refuses such a date before it gets here,
+ * bookingPeriodRefusal). A failed read stays a plain error, a server failure.
  */
 export async function planRunVacationRemeasure(
   supabase: SupabaseClient,
@@ -569,11 +575,8 @@ export async function planRunVacationRemeasure(
 ): Promise<RemeasurePlan> {
   const planned = await planVacationLiabilityRemeasure(supabase, companyId, run.payment_date, { inFlightRunId: run.id })
   if (!planned.ok) {
-    throw new Error(
-      planned.code === 'VALIDATION_ERROR'
-        ? `Ingen räkenskapsperiod täcker ${run.payment_date}, så semesterlöneskulden kan inte räknas om.`
-        : 'Semesterlöneskulden kunde inte räknas om. Försök igen.',
-    )
+    if (planned.code === 'VALIDATION_ERROR') throw new NoOpenPeriodForDateError(run.payment_date)
+    throw new Error('Semesterlöneskulden kunde inte räknas om. Försök igen.')
   }
   return planned.data
 }
@@ -863,7 +866,7 @@ function buildSalaryLines(
     // full gross amount, book the remainder to the default salary account so the
     // entry balances. Without this, an employee with overtime line items but no
     // base-salary line item would fail the check_journal_entry_balance() trigger.
-    const baseRemainder = Math.round((emp.gross_salary - lineItemTotal) * 100) / 100
+    const baseRemainder = roundOre(emp.gross_salary - lineItemTotal)
     if (baseRemainder !== 0) {
       addExpense(salaryAccount, dimensions, baseRemainder)
     }
@@ -914,7 +917,7 @@ function buildSalaryLines(
     lines.push({
       account_number: SALARY_ACCOUNTS.TAX_WITHHELD,
       debit_amount: 0,
-      credit_amount: Math.round(totalTax * 100) / 100,
+      credit_amount: roundOre(totalTax),
       line_description: `${desc}: Personalskatt`,
     })
   }
@@ -925,7 +928,7 @@ function buildSalaryLines(
     lines.push({
       account_number: bankAccount,
       debit_amount: 0,
-      credit_amount: Math.round(totalNet * 100) / 100,
+      credit_amount: roundOre(totalNet),
       line_description: `${desc}: Nettolön`,
     })
   }
@@ -1005,9 +1008,9 @@ function splitOverWageBags(
   split: Array<{ dimensions?: LineDimensions; weight: number }>,
 ): Array<{ dimensions?: LineDimensions; amount: number }> {
   if (split.length === 1) return [{ dimensions: split[0].dimensions, amount }]
-  const total = split.reduce((sum, w) => sum + w.weight, 0)
+  const total = sumOre(split.map((w) => w.weight))
   const heaviest = split.reduce((best, w, i) => (w.weight > split[best].weight ? i : best), 0)
-  const parts = split.map((w, i) => ({ dimensions: w.dimensions, amount: i === heaviest ? 0 : roundOre((amount * w.weight) / total) }))
+  const parts = split.map((w, i) => ({ dimensions: w.dimensions, amount: i === heaviest ? 0 : multiplyDivideOre(amount, w.weight, total) }))
   parts[heaviest].amount = roundOre(amount - parts.reduce((sum, p) => sum + p.amount, 0))
   return parts
 }
@@ -1273,8 +1276,8 @@ function buildVacationLines(
   totalVacation: number,
   totalVacationAvgifter: number
 ): CreateJournalEntryLineInput[] {
-  const roundedVacation = Math.round(totalVacation * 100) / 100
-  const roundedAvgifter = Math.round(totalVacationAvgifter * 100) / 100
+  const roundedVacation = roundOre(totalVacation)
+  const roundedAvgifter = roundOre(totalVacationAvgifter)
 
   const lines: CreateJournalEntryLineInput[] = []
 
@@ -1341,7 +1344,7 @@ function buildPensionLines(
   desc: string,
   totalSlp: number
 ): CreateJournalEntryLineInput[] {
-  const roundedSlp = Math.round(totalSlp * 100) / 100
+  const roundedSlp = roundOre(totalSlp)
 
   // Dimensions PR8: pension + SLP cost per bag, liabilities aggregated.
   // Credits equal the sum of the rounded debit buckets (balance by

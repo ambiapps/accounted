@@ -20,8 +20,12 @@ import {
 } from './lib/bankid-flow-cookie'
 import { lookupCompanyByOrgNumber, lookupCompanyOutcome, searchCompaniesForLookup } from './lib/lookup'
 import { buildCompanyProfile } from './lib/profile'
+import { fetchOwnershipTreeOutcome } from './lib/ownership-tree'
+import { fetchRegisterFactsOutcome } from './lib/register-facts'
 import { toTicCallPurpose } from '@/lib/tic-budget/budget'
 import { COMPANY_SEARCH_MIN_CHARS, LOOKUP_COMPANY_SERVICE } from '@/lib/company-lookup/types'
+import { OWNERSHIP_TREE_SERVICE, type OwnershipTreeRequest } from '@/lib/commitments/ownership-tree'
+import { REGISTER_FACTS_SERVICE } from '@/lib/company-lookup/register-facts'
 import type { EnrichmentCompanyRole, RegistryHint } from '@/lib/company-lookup/types'
 import { createScbClient } from '@/lib/parties/scb/client'
 import { isScbConfigured, scbConfigFromEnv } from '@/lib/parties/scb/config'
@@ -29,16 +33,13 @@ import { isLegalPersonOrgNumber } from '@/lib/invariants/org-number'
 import { displayNameFromRegistry } from '@/lib/parties/registry-name'
 import { registrySummary } from '@/lib/parties/registry-summary'
 import { offerableSearchHits, ownCompanyRoles, ownPersonalNumberHash } from '@/lib/company-lookup/own-firm'
-import {
-  hasForeignCredential,
-  isUnadoptedPendingAccount,
-  revokePendingIdentity,
-} from './lib/bankid-pending'
+import { isUnadoptedPendingAccount, revokePendingIdentity } from '@/lib/auth/pending-bankid'
 import { sendBankIdSignupConfirmation } from './lib/bankid-confirmation-mail'
 import { hashPersonalNumber, encryptPersonalNumberForStorage } from '@/lib/auth/bankid'
 import { generateAuthPassword } from '@/lib/auth/generated-password'
 import { openBankIdResult, sealBankIdResult } from './lib/bankid-flow-result'
 import { bankIdSigningServices } from './lib/bankid-signing'
+import { bankIdIdentificationServices } from './lib/bankid-identification'
 import type { BankIdFlowResult, BankIdFlowState } from './lib/bankid-flow-cookie'
 import type { BankIdUser, CompanyRole } from './lib/bankid-types'
 import {
@@ -63,18 +64,30 @@ function forwardedHost(request: Request): string {
 }
 
 /**
+ * What a login refused for an unconfirmed address says about the re-sent
+ * confirmation mail: only what is known. `unknown` is a send whose outcome
+ * the email service cannot tell, so the mail may have gone out.
+ */
+const PENDING_LOGIN_MESSAGES = {
+  sent: 'Bekräfta din e-postadress först. Vi har skickat ett nytt bekräftelsemail till adressen du angav när kontot skapades.',
+  unknown:
+    'Bekräfta din e-postadress först. Ett nytt bekräftelsemail kan ha skickats till adressen du angav när kontot skapades. Titta i din inkorg innan du försöker igen.',
+  not_sent: 'Bekräfta din e-postadress först. Vi kunde inte skicka ett nytt bekräftelsemail just nu. Försök igen om en stund.',
+} as const
+
+/**
  * Login attempt by a BankID identity whose address was never proven
- * (`email_verified_at IS NULL`, see lib/bankid-pending.ts). Never mints a
+ * (`email_verified_at IS NULL`, see lib/auth/pending-bankid.ts). Never mints a
  * session. Two outcomes:
  *
- *  - The account has since been adopted through another credential (the real
- *    owner of the address set a password or signed in with Google): the
+ *  - The account is no longer the unconfirmed shell the signup made (its
+ *    address was confirmed, a password set or Google signed in with): the
  *    pending link is revoked so it can never be promoted, and the BankID
  *    holder is told there is no account, which for them is now true.
- *  - Otherwise the account is still the unconfirmed shell the signup made:
- *    the confirmation mail is re-sent (best effort; every attempt costs a
- *    BankID identification, which bounds the volume) and the caller is asked
- *    to confirm first. The message surfaces in the login page, so Swedish.
+ *  - Otherwise the confirmation mail is re-sent (best effort; every attempt
+ *    costs a BankID identification, which bounds the volume) and the caller
+ *    is asked to confirm first. The message surfaces in the login page, so Swedish,
+ *    and says only what is known of the re-sent mail (PENDING_LOGIN_MESSAGES).
  */
 async function refusePendingLogin(
   supabase: SupabaseClient,
@@ -83,9 +96,9 @@ async function refusePendingLogin(
   names: { givenName?: string; surname?: string },
   request: Request,
 ): Promise<NextResponse> {
-  if (!user || hasForeignCredential(user)) {
+  if (!user || !isUnadoptedPendingAccount(user)) {
     if (user) {
-      log.warn('pending bankid identity revoked at login: account adopted by another credential', {
+      log.warn('pending bankid identity revoked at login: account adopted in another way', {
         userId,
       })
     }
@@ -93,10 +106,10 @@ async function refusePendingLogin(
     return NextResponse.json({ error: 'no_account', ...names }, { status: 404 })
   }
 
+  let mail: keyof typeof PENDING_LOGIN_MESSAGES = 'not_sent'
   if (user.email) {
-    // /auth/callback only looks for a pending identity when the flag is set.
-    // Rows created by the old flow (before the column existed) have the flag
-    // missing; heal it here so the re-sent mail can actually promote them.
+    // /auth/callback only looks for a pending identity when the flag is set;
+    // heal a missing one so the re-sent mail can actually promote it.
     if (user.app_metadata?.bankid_pending !== true) {
       await supabase.auth.admin.updateUserById(userId, {
         app_metadata: { ...(user.app_metadata ?? {}), bankid_pending: true },
@@ -104,20 +117,18 @@ async function refusePendingLogin(
     }
     const sent = await sendBankIdSignupConfirmation({
       supabase,
+      userId,
       email: user.email,
       host: forwardedHost(request),
     })
     if (!sent.ok) {
       log.warn('could not re-send bankid confirmation mail', { userId, step: sent.step })
     }
+    mail = sent.ok ? 'sent' : sent.outcomeUnknown ? 'unknown' : 'not_sent'
   }
 
   return NextResponse.json(
-    {
-      error: 'email_unconfirmed',
-      message:
-        'Bekräfta din e-postadress först. Vi har skickat ett nytt bekräftelsemail till adressen du angav när kontot skapades.',
-    },
+    { error: 'email_unconfirmed', message: PENDING_LOGIN_MESSAGES[mail] },
     { status: 403 }
   )
 }
@@ -586,6 +597,7 @@ async function orgNumberFromBody(request: Request): Promise<string | null> {
     const value = body && typeof body === 'object' ? body.org_number : null
     return typeof value === 'string' && value.trim() !== '' ? value : null
   } catch {
+    // Not JSON: no org number, which the routes answer as a missing one.
     return null
   }
 }
@@ -601,7 +613,8 @@ export const ticExtension: Extension = {
   // (lib/agent/composer/tic-fetch) reads the company profile here. The BankID
   // signing ceremony (lib/signing/bankid-provider) starts and polls sign
   // sessions here. The organisationsnummer lookup the v1 API serves
-  // (lib/company-lookup/registry-lookup.ts) asks here.
+  // (lib/company-lookup/registry-lookup.ts) asks here. The group map's
+  // ownership tree (lib/commitments/ownership-tree.ts) asks here.
   services: {
     // opts.purpose: what the Lens calls are charged to (lib/tic-budget).
     fetchCompanyProfile: (orgNumber: string, opts?: { purpose?: unknown }) =>
@@ -610,7 +623,16 @@ export const ticExtension: Extension = {
       }),
     [LOOKUP_COMPANY_SERVICE]: (orgNumber: string, charge?: { purpose?: unknown; subject?: unknown }) =>
       lookupCompanyOutcome(orgNumber, charge),
+    // The group map's public ownership tree (lib/commitments/ownership-tree.ts).
+    [OWNERSHIP_TREE_SERVICE]: (request: OwnershipTreeRequest, charge?: { purpose?: unknown; subject?: unknown }) =>
+      fetchOwnershipTreeOutcome(request, charge),
+    // A byrå's register check of a client for its kundkännedom (lib/clients/register-check.ts).
+    [REGISTER_FACTS_SERVICE]: (orgNumber: string, charge?: { purpose?: unknown }) =>
+      fetchRegisterFactsOutcome(orgNumber, charge),
     ...bankIdSigningServices,
+    // A BankID identification without an account, with the person's register
+    // roles (lib/auth/bankid-identification.ts): the client connect link.
+    ...bankIdIdentificationServices,
   },
 
   apiRoutes: [
@@ -1203,7 +1225,7 @@ export const ticExtension: Extension = {
           // address and keep a BankID login into it after the stranger adopted
           // it (account pre-hijacking, security audit 2026-09). The address is
           // confirmed by the mail sent below, and only then does the identity
-          // count (see lib/bankid-pending.ts).
+          // count (see lib/auth/pending-bankid.ts).
           //
           // The password is one the person never sees, so it must pass the
           // project's GoTrue password policy on its own: generateAuthPassword
@@ -1319,11 +1341,20 @@ export const ticExtension: Extension = {
           // and /auth/callback promotes the identity when they click.
           const sent = await sendBankIdSignupConfirmation({
             supabase,
+            userId,
             email: trimmedEmail!,
             host,
           })
 
-          if (!sent.ok) {
+          // No clear answer from the email service: the mail may have arrived,
+          // and rolling back would kill the link in it. The account stays, a
+          // BankID login sends a new mail, and a new signup starts over.
+          const mailUnconfirmed = !sent.ok && sent.outcomeUnknown === true
+          if (mailUnconfirmed) {
+            log.error('bankid signup confirmation mail: no clear answer, account kept', { message: sent.message })
+          }
+
+          if (!sent.ok && !mailUnconfirmed) {
             log.error('bankid signup confirmation mail failed', { step: sent.step, message: sent.message })
             await rollbackSignup(`confirmation mail (${sent.step})`)
             // The session was already consumed above, so this flow cannot be
@@ -1350,6 +1381,7 @@ export const ticExtension: Extension = {
             data: {
               status: 'confirmation_sent',
               email: trimmedEmail!,
+              ...(mailUnconfirmed ? { mail_unconfirmed: true } : {}),
             },
           }))
         } catch (error) {
@@ -1385,7 +1417,7 @@ export const ticExtension: Extension = {
       handler: async (request: Request) => {
         // A malformed cookie must still be clearable rather than turning
         // Avbryt into a 500.
-        const flow = await readBankIdFlow(request).catch(() => null)
+        const flow = await readBankIdFlow(request).catch(() => null) // see above: cleared all the same
 
         if (flow && request.headers.get(BANKID_FLOW_ID_HEADER) !== flow.flowId) {
           // A newer tab replaced the shared cookie. This caller may settle its
@@ -1479,6 +1511,15 @@ export const ticExtension: Extension = {
           const pnrHash = hashPersonalNumber(personalNumber)
           const supabase = createServiceClient()
 
+          // A link of this account that was never confirmed counts for
+          // nothing (lib/auth/pending-bankid.ts): this one replaces it.
+          if (auth.user.app_metadata?.bankid_pending === true) {
+            const { data: current } = await supabase.auth.admin.getUserById(userId)
+            if (!current?.user || !await revokePendingIdentity(supabase, userId, current.user.app_metadata)) {
+              return NextResponse.json({ error: 'Failed to link BankID' }, { status: 500 })
+            }
+          }
+
           // Check personnummer not already linked to another user
           const { data: existing } = await supabase
             .from('bankid_identities')
@@ -1494,7 +1535,33 @@ export const ticExtension: Extension = {
           }
 
           if (existing && existing.user_id === userId) {
+            // The account's own BankID: nothing to bind, but its roles may
+            // never have been stored (the read at the link failed, or the link
+            // is older than that read), and this identification can bring
+            // them. Claimed like any other, so a second tab with the same one
+            // gets the same answer and reads nothing.
+            if (await consumeBankIdSession(supabase, sessionId)) {
+              await refreshCompanyRoles(sessionId, userId, personalNumber, supabase)
+            }
             return settle(NextResponse.json({ data: { linked: true, alreadyLinked: true } }))
+          }
+
+          // An account has one BankID (UNIQUE user_id, which still refuses
+          // the insert below if this read fails): say that another is linked,
+          // so the person is not asked to try the same one again.
+          const { data: linkedToAccount } = await supabase
+            .from('bankid_identities')
+            .select('user_id')
+            .eq('user_id', userId)
+            .maybeSingle()
+          if (linkedToAccount) {
+            return settle(NextResponse.json(
+              {
+                error: 'other_bankid_linked',
+                message: 'Ett annat BankID är redan kopplat till ditt konto. Byt det under Inställningar.',
+              },
+              { status: 409 }
+            ))
           }
 
           // Single-use, same reason as /complete: two tabs sharing this

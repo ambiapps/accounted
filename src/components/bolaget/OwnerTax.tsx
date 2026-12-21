@@ -438,6 +438,10 @@ export function OwnerTax() {
   const { k10, loans, ku20 } = data
   // A KU20 recipient's particulars are completed from its row, whether or not the aktiebok names the lender.
   const ku20People = new Map((data.ku20_people ?? []).map((p) => [p.party_id, p]))
+  // With no interest to report and nothing filed to take back there is no KU20 to make: the page says so
+  // calmly, and the gaps a file would have (fåmansföretag, contact person) are not raised for it.
+  const ku20NothingToFile = ku20.recipients.length === 0 && !(ku20.withdrawals ?? []).some((w) => !w.never_filed)
+  const ku20Gaps = ku20NothingToFile ? [] : [...ku20.blockers, ...ku20.warnings]
   const ku20MissingDetails = new Set(ku20.blockers.filter((b) => KU20_PARTICULARS_CODES.has(b.code)).map((b) => b.party_id))
   const openKu20Person = (r: { party_id: string; name: string }) =>
     setKu20Person(
@@ -458,8 +462,9 @@ export function OwnerTax() {
     value: state[key] ?? '',
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => set({ ...state, [key]: e.target.value }),
   })
-  // A dividend booked on 2898 without recipients counts 0 kr: the K10 PDF waits until they are entered.
-  const pdfBlocked = k10.unlinked_dividend_payouts.length > 0
+  // A dividend booked on 2898 without recipients, or only decided, counts 0 kr: the K10 PDF waits until it is entered or booked.
+  const payoutsUnlinked = k10.unlinked_dividend_payouts.length > 0
+  const pdfBlocked = payoutsUnlinked || k10.unbooked_dividends > 0
   const dirLabel = (l: OwnerLoanView) => (l.kind === 'security' ? t('kind_security') : l.direction === 'lends' ? t('direction_lends') : t('direction_borrows'))
 
   return (
@@ -496,12 +501,16 @@ export function OwnerTax() {
               {(k10.payroll_ledger.salary_cost ?? 0) > 0 ? ` ${t('payroll_outside_line', { amount: formatCurrency(k10.payroll_ledger.salary_cost ?? 0) })}` : ''}
               {(k10.payroll_ledger.group_shares ?? 0) > 0 ? ` ${t('payroll_subsidiaries_line')}` : ''}
             </p>
-            {pdfBlocked ? (
+            {payoutsUnlinked ? (
               <AttnLine action={{ label: t('k10_payouts_action'), href: '/bolaget/kapital' }}>
                 {t('k10_payouts_unlinked', {
                   year: k10.income_year,
                   list: k10.unlinked_dividend_payouts.map((p) => `${p.voucher} ${formatDate(p.entry_date)} ${formatCurrency(p.amount)}`).join(', '),
                 })}
+              </AttnLine>
+            ) : pdfBlocked ? (
+              <AttnLine action={{ label: t('k10_dividends_unbooked_action'), href: '/bolaget/kapital' }}>
+                {t('k10_dividends_unbooked', { year: k10.income_year, count: k10.unbooked_dividends })}
               </AttnLine>
             ) : null}
             {k10.owners.length === 0 ? (
@@ -690,7 +699,7 @@ export function OwnerTax() {
       <section className="space-y-3">
         <h2 className="text-[15px] font-medium leading-[22px] text-strong">{t('ku20_heading', { year: ku20.income_year })}</h2>
         {ku20.recipients.length === 0 ? (
-          ku20.blockers.length === 0 && ku20.warnings.length === 0 && <p className="text-[13px] text-muted-foreground">{t('ku20_empty', { year: ku20.income_year })}</p>
+          ku20Gaps.length === 0 && <p className="text-[13px] text-muted-foreground">{t('ku20_empty', { year: ku20.income_year })}</p>
         ) : (
           <div className={cn(LIST_BLEED_CLASS, 'overflow-x-auto')}>
 <table className="stagger-enter w-full border-collapse text-[13px]">
@@ -735,9 +744,9 @@ export function OwnerTax() {
 </div>
         )}
         <KuWithdrawals withdrawals={ku20.withdrawals ?? []} canAdmin={data.can_download_ku20} onChanged={() => void load()} />
-        {ku20.blockers.length > 0 || ku20.warnings.length > 0 ? (
+        {ku20Gaps.length > 0 ? (
           <AttnLine
-            action={[...ku20.blockers, ...ku20.warnings].some((b) => KU20_ANSWERED_UNDER_KAPITAL.has(b.code)) ? { label: tNav('v3_capital'), href: '/bolaget/kapital' } : undefined}
+            action={ku20Gaps.some((b) => KU20_ANSWERED_UNDER_KAPITAL.has(b.code)) ? { label: tNav('v3_capital'), href: '/bolaget/kapital' } : undefined}
           >
             {ku20Attention(ku20)}
           </AttnLine>
@@ -748,7 +757,7 @@ export function OwnerTax() {
           </Button>
         ) : null}
         {/* SFL 34 kap. 3 §: each recipient is told by 31 January what the kontrolluppgift states. */}
-        {ku20.ready ? (
+        {canWrite && ku20.ready ? (
           <Button variant="outline" asChild>
             <a href={`/api/bolaget/owner-tax/ku20/${ku20.income_year}/statements`}>{t('ku20_statements_download')}</a>
           </Button>

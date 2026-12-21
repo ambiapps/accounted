@@ -14,20 +14,24 @@
  * card's account itself. This service reads the same rows first, so a
  * problem is named as a sentence rather than a refusal code.
  *
- * The attest rule is Ny betalning's (lib/payments/orders/prepare-manual.ts): a company whose
- * supplier payments wait for an attest (PAYMENT_ATTEST_GATE) gets no utlägg
- * payment either, since nothing in it is attested; elsewhere the person who
- * prepares it may approve and sign it, the claimant included. A policy that
- * cannot be read refuses too.
+ * The attest rule (PAYMENT_ATTEST_GATE): a company whose attest policy
+ * attests utlägg too pays only claims that are attested or need no attest
+ * (lib/supplier-invoices/expense-claim-attest.ts). A company whose supplier
+ * payments wait for an attest and whose utlägg do not gets no utlägg
+ * payment, Ny betalning's rule (lib/payments/orders/prepare-manual.ts), since
+ * nothing in it is attested; elsewhere the person who prepares it may
+ * approve and sign it, the claimant included. A policy that cannot be read
+ * refuses too.
  *
  * Only an employee's claims: an owner's utlägg (no employee card) has no
  * account on file and is paid another way.
  */
 
 import { randomUUID } from 'node:crypto'
+import { bookedEntryOf } from '@/lib/bookkeeping/booked-entry-of'
 import { PAYMENT_ATTEST_GATE } from '@/lib/composition/payment-attest-gate'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
-import { earliestExecutionDateIso, executionDateFor } from '@/lib/payments/bank-days'
+import { earliestExecutionDateIso, executionDateFor, executionDateTooFarAhead } from '@/lib/payments/bank-days'
 import { describePayeeAccountProblems, payeeAccountProblem } from '@/lib/payments/bank-account'
 import { giroMessage } from '@/lib/payments/supplier-payee'
 import { EXPENSE_PAYOUT_MAX_CLAIMS } from '@/lib/salary/expense-claim-bank-payment'
@@ -76,7 +80,6 @@ const RPC_CODES: Record<string, string> = {
   claim_not_registered: 'EXPENSE_PAYOUT_ALREADY_PAID',
   not_an_employee: 'EXPENSE_BANK_PAYMENT_NOT_AN_EMPLOYEE',
   mixed_claimants: 'EXPENSE_PAYOUT_MIXED_CLAIMANTS',
-  mixed_liability: 'EXPENSE_PAYOUT_MIXED_LIABILITY',
   on_payslip: 'EXPENSE_PAYOUT_ON_PAYSLIP',
   already_in_payment: 'EXPENSE_BANK_PAYMENT_ALREADY_IN_PAYMENT',
   employee_bank_missing: 'EXPENSE_BANK_PAYMENT_EMPLOYEE_BANK_MISSING',
@@ -86,8 +89,8 @@ interface ClaimRow {
   id: string
   status: string
   employee_id: string | null
-  liability_account: string
   amount_sek: number | string
+  journal_entry_id: string | null
 }
 
 interface EmployeeRow {
@@ -110,9 +113,10 @@ export async function prepareExpensePayoutOrder(
     return { ok: false, code: 'PAYMENTS_UNAVAILABLE', details: { reason: 'sandbox' } }
   }
   // Ny betalning's rule: an attest step before supplier payments has nothing
-  // to attest here, so the payment is refused rather than let past it. A
-  // failed read answers true.
-  if (await PAYMENT_ATTEST_GATE.attestsSupplierInvoices(supabase, companyId)) {
+  // to attest here unless the policy attests utlägg too, so the payment is
+  // refused rather than let past it. A failed read answers true.
+  const claimsAttested = await PAYMENT_ATTEST_GATE.attestsExpenseClaims(supabase, companyId)
+  if (!claimsAttested && (await PAYMENT_ATTEST_GATE.attestsSupplierInvoices(supabase, companyId))) {
     return { ok: false, code: 'EXPENSE_BANK_PAYMENT_ATTEST_POLICY' }
   }
   const claimIds = [...new Set(input.claimIds)]
@@ -138,7 +142,7 @@ export async function prepareExpensePayoutOrder(
   // database function checks every one of these again under a lock.
   const { data: claimData, error: claimError } = await supabase
     .from('expense_claims')
-    .select('id, status, employee_id, liability_account, amount_sek')
+    .select('id, status, employee_id, amount_sek, journal_entry_id')
     .eq('company_id', companyId)
     .in('id', claimIds)
   if (claimError) throw claimError
@@ -146,14 +150,26 @@ export async function prepareExpensePayoutOrder(
   if (claims.length !== claimIds.length) return { ok: false, code: 'EXPENSE_PAYOUT_CLAIMS_NOT_FOUND' }
   const notOpen = claims.find((c) => c.status !== 'registered')
   if (notOpen) return { ok: false, code: 'EXPENSE_PAYOUT_ALREADY_PAID', details: { claim_id: notOpen.id } }
+  // A claim that names no verifikat may never have been booked (its booking
+  // failed and the books could not be read): no money leaves for it until it
+  // is settled. One whose verifikat stands only lacks the link.
+  for (const claim of claims) {
+    if (claim.journal_entry_id !== null) continue
+    const booked = await bookedEntryOf(supabase, companyId, 'expense_claim', claim.id)
+    if (booked?.status !== 'posted') return { ok: false, code: 'EXPENSE_CLAIM_KEPT_UNREAD', details: { expense_claim_id: claim.id } }
+  }
   // An owner's claim has no employee card; one on the owner's own account
   // (enskild firma) is refused by the database function too.
   const owners = claims.find((c) => !c.employee_id)
   if (owners) return { ok: false, code: 'EXPENSE_BANK_PAYMENT_NOT_AN_EMPLOYEE', details: { claim_id: owners.id } }
   const employeeId = claims[0].employee_id as string
   if (claims.some((c) => c.employee_id !== employeeId)) return { ok: false, code: 'EXPENSE_PAYOUT_MIXED_CLAIMANTS' }
-  // The payout that books the debit takes one liability account.
-  if (new Set(claims.map((c) => c.liability_account)).size > 1) return { ok: false, code: 'EXPENSE_PAYOUT_MIXED_LIABILITY' }
+  // A claim the policy requires attest for is paid once it has it.
+  if (claimsAttested) {
+    const waiting = await PAYMENT_ATTEST_GATE.blockedExpenseClaimIds(supabase, companyId, claimIds)
+    const unattested = claimIds.find((id) => waiting.has(id))
+    if (unattested) return { ok: false, code: 'EXPENSE_CLAIM_AWAITS_ATTEST', details: { claim_id: unattested } }
+  }
 
   const payslipLines = await readPayslipLinesForClaims(supabase, companyId, claimIds)
   const onPayslip = claimIds.find((id) => payslipLines.has(id))
@@ -201,6 +217,8 @@ export async function prepareExpensePayoutOrder(
 
   // The bank takes a banking day from tomorrow on.
   const executionDate = executionDateFor(input.executionDate ?? earliestExecutionDateIso(input.today), input.today)
+  const tooFarAhead = executionDateTooFarAhead(executionDate, input.today)
+  if (tooFarAhead) return tooFarAhead
   const warnings: ExpensePayoutWarning[] = []
   if (input.executionDate && executionDate !== input.executionDate) {
     warnings.push({ code: 'date_moved', from: input.executionDate, to: executionDate })

@@ -7,6 +7,9 @@ import { INVOICER_ROUTE_REFUSAL, roleAllowsMcpTool, roleAllowsScope, roleReadsMc
 import { getMultiUserState, isMembershipDormant } from '@/lib/entitlements/multi-user'
 import { getUserCompanies } from '@/lib/company/context'
 import { readLiveMembership, type LiveMembership } from '@/lib/company/company-access'
+import { codedRefusal } from '@/lib/errors/refusal'
+import { limitRefusal, limitsAt, type ConnectionLimits } from '@/lib/permissions/connection-limits'
+import type { DoorRule } from '@/lib/permissions/doors'
 import { readOnlyRefusal, type ReadOnlyReason } from '@/lib/auth/require-write'
 import { resolveDormantCompanyIds } from '@/lib/company/active-company'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
@@ -17,7 +20,6 @@ import {
 } from '@/lib/portfolio/scope'
 import type { CompanyRole } from '@/types'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
-import { codedRefusal } from '@/lib/errors/refusal'
 import { toError } from '@/lib/errors/to-error'
 import { createLogger } from '@/lib/logger'
 import { COMPANY_PIN_QUERY_PARAM } from './tool-namespace'
@@ -160,10 +162,10 @@ export function isOperationScopedTool(toolName: string): boolean {
  * ownership on: actor_id is the credential that staged it, user_id the
  * person it acts for.
  *
- * A failed read of the operation still routes nothing (the tool then answers
- * for the default company). A failed read of the membership in its company is
- * thrown as a retryable TRANSIENT_ERROR: answering "not found" would be wrong
- * about an operation that exists.
+ * A read of the operation that throws or answers an error, and a failed
+ * read of the membership in its company, are thrown as a retryable
+ * TRANSIENT_ERROR: answering "not found" would be wrong about an operation
+ * that exists, and invites staging it again.
  */
 export async function resolveOperationCompanyId(
   supabase: SupabaseClient,
@@ -172,15 +174,25 @@ export async function resolveOperationCompanyId(
 ): Promise<string | null> {
   if (typeof operationId !== 'string' || !UUID_PATTERN.test(operationId)) return null
   let row: { company_id?: unknown; user_id?: unknown; actor_id?: unknown } | null
+  let readError: { message?: string } | null
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('pending_operations')
       .select('company_id, user_id, actor_id')
       .eq('id', operationId)
       .maybeSingle()
     row = data as typeof row
-  } catch {
-    return null
+    readError = error
+  } catch (err) {
+    row = null
+    readError = toError(err)
+  }
+  if (readError) {
+    log.error('operation routing: the operation could not be read', toError(readError), { operationId })
+    throw codedRefusal(
+      'TRANSIENT_ERROR',
+      'The company this operation belongs to could not be checked, so nothing was approved or changed. Repeat the call after a short wait.',
+    )
   }
   const companyId = row?.company_id
   if (typeof companyId !== 'string' || !UUID_PATTERN.test(companyId)) return null
@@ -272,7 +284,10 @@ export async function getReachableCompanyCount(
     if (reachableCountCache.size >= REACHABLE_COUNT_CACHE_MAX) reachableCountCache.clear()
     reachableCountCache.set(key, { count, expiresAt: now() + REACHABLE_COUNT_TTL_MS })
     return count
-  } catch {
+  } catch (err) {
+    // null is the unknown answer: the connection keeps the multi-company face
+    // (isSimpleCompanyMode), which names the company on every call.
+    log.warn('reachable company count could not be read', { userId, error: toError(err).message })
     return null
   }
 }
@@ -702,10 +717,20 @@ export async function resolveMcpCompanyContext(args: {
    * still reached, only its writes are refused (assertMcpCompanyWriteAccess).
    */
   readOnlyCompanyIds?: CompanyAllowlist
+  /**
+   * Companies where the byrå paused the connection (validateApiKey().
+   * pausedCompanyIds). They are out of the allowlist already; naming them lets
+   * the answer say the connection is paused instead of "not reachable". Only
+   * the key's own person's companies are ever on the list.
+   */
+  pausedCompanyIds?: CompanyAllowlist
 }): Promise<McpCompanyContext> {
   const companyId = args.requestedCompanyId ?? args.defaultCompanyId
   if (!companyId) {
     throw noCompanyYetError()
+  }
+  if (args.pausedCompanyIds && isCompanyAllowed(args.pausedCompanyIds, companyId)) {
+    throw codedRefusal('CONNECTION_PAUSED', 'The accounting firm has paused this connection at the company.')
   }
   if (!isCompanyAllowed(args.allowedCompanyIds, companyId)) {
     throw codedError('NOT_FOUND', 'Company not reachable with this key')
@@ -916,6 +941,30 @@ export function assertMcpCompanyWriteAccess(
       `This connection has read-only access to ${context.companyName}: tools that require the "${scope}" scope change company data and are refused there. Use read tools only, or give the connection write access to this company under Agents > Connect an agent.`
     )
   }
+}
+
+/**
+ * What the byrå lets the connection do at this client, for one tool call
+ * (lib/permissions/connection-limits.ts). Called right after
+ * assertMcpCompanyWriteAccess, for every company a call runs in: the key's
+ * scopes and the person's role have said yes by then, and a limit only
+ * narrows. `staged` is true for a tool that stages its write and for a call
+ * that writes nothing (a dry run, a test key).
+ */
+export function assertMcpConnectionLimit(
+  companyId: string,
+  limits: ConnectionLimits | null | undefined,
+  door: DoorRule | null,
+  staged: boolean,
+): void {
+  const refusal = limitRefusal(limitsAt(limits, companyId), door, { staged })
+  if (refusal === null) return
+  throw codedRefusal(
+    refusal,
+    refusal === 'CONNECTION_LIMIT_NEVER'
+      ? 'The accounting firm does not let this connection do this at the company.'
+      : 'This connection may only propose this at the company: stage it for a person to approve.',
+  )
 }
 
 /** The dashboard's answer to the invoicing role outside its routes, as a thrown tool error. */

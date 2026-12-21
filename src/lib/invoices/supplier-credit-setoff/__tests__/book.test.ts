@@ -5,11 +5,16 @@ import type { Logger } from '@/lib/logger'
 const mocks = vi.hoisted(() => ({
   post: vi.fn(),
   link: vi.fn(),
-  reverse: vi.fn(async (..._args: unknown[]) => undefined),
+  reverse: vi.fn(async (..._args: unknown[]): Promise<'reversed' | 'stands'> => 'reversed'),
   lock: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown>> => ({ locked: false, fiscal_period_id: 'fp-1' })),
   inFlight: vi.fn(async (..._args: unknown[]) => new Set<string>()),
 }))
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
 vi.mock('@/lib/posting/port', () => ({ postingPort: { postJournalEntry: (...args: unknown[]) => mocks.post(...args) } }))
 vi.mock('@/lib/invoices/supplier-voucher-matching', () => ({
   linkSupplierInvoiceToVoucher: (...args: unknown[]) => mocks.link(...args),
@@ -27,6 +32,7 @@ vi.mock('@/lib/dates/iso', async (importOriginal) => ({
 }))
 
 import { bookCreditSetoff, canRegisterOwnCredit, readCreditSetoff } from '../book'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 
 const { supabase, enqueueMany, reset } = createQueuedMockSupabase()
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger
@@ -78,6 +84,39 @@ beforeEach(() => {
 })
 
 describe('bookCreditSetoff', () => {
+  it('posts nothing when the books already hold a payment of one of them, or cannot be read', async () => {
+    const refusal = { code: 'VOUCHER_POSTED_NOT_LINKED' as const, details: { journal_entry_id: 'je-1', voucher: 'A7', invoice_id: 'inv-1' } }
+    vi.mocked(unlinkedVerifikatRefusal).mockResolvedValueOnce(refusal).mockRejectedValueOnce(new Error('timeout'))
+    const ask = () => {
+      enqueueMany([{ data: [credit(), row()] }, accrual, noCarry])
+      return bookCreditSetoff(ctx, { creditId: 'cre-1', allocations: [{ supplierInvoiceId: 'inv-1', amount: 400 }], setoffDate: '2026-05-20' })
+    }
+    expect(await ask()).toEqual({ ok: false, ...refusal })
+    expect([...vi.mocked(unlinkedVerifikatRefusal).mock.calls[0][2]].sort()).toEqual(['cre-1', 'inv-1'])
+    reset()
+    expect(await ask()).toMatchObject({ ok: false })
+    expect(mocks.post).not.toHaveBeenCalled()
+  })
+
+  it("posts nothing when the supplier's name cannot be read: it would be missing from the verifikat for good", async () => {
+    enqueueMany([
+      { data: [credit(), row()] },
+      accrual,
+      noCarry,
+      { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } },
+    ])
+
+    const outcome = await bookCreditSetoff(ctx, {
+      creditId: 'cre-1',
+      allocations: [{ supplierInvoiceId: 'inv-1', amount: 400 }],
+      setoffDate: '2026-05-20',
+    })
+
+    expect(outcome).toMatchObject({ ok: false, code: 'UNKNOWN_ERROR' })
+    expect(mocks.post).not.toHaveBeenCalled()
+    expect(mocks.link).not.toHaveBeenCalled()
+  })
+
   it('posts one balanced verifikat on 2440 and links the credit and each invoice to it with its share', async () => {
     enqueueMany([
       { data: [credit({ default_dimensions: { '6': 'P1' } }), row(), row({ id: 'inv-2', supplier_invoice_number: null, arrival_number: 9, total: 80, remaining_amount: 80 })] },
@@ -212,7 +251,8 @@ describe('bookCreditSetoff', () => {
   })
 
   it('reverses the verifikat when an invoice refuses its link, and links no further', async () => {
-    enqueueMany([{ data: [credit(), row(), row({ id: 'inv-2' })] }, accrual, noCarry, supplier, { data: { status: 'reversed' } }])
+    enqueueMany([{ data: [credit(), row(), row({ id: 'inv-2' })] }, accrual, noCarry, supplier])
+    mocks.reverse.mockResolvedValueOnce('reversed')
     mocks.link
       .mockResolvedValueOnce(linked('paid', 0))
       .mockResolvedValueOnce({ ok: false, code: 'LINK_SI_VOUCHER_INVOICE_FULLY_PAID' })
@@ -233,7 +273,8 @@ describe('bookCreditSetoff', () => {
   })
 
   it('reverses the verifikat when a link throws', async () => {
-    enqueueMany([{ data: [credit(), row()] }, accrual, noCarry, supplier, { data: { status: 'reversed' } }])
+    enqueueMany([{ data: [credit(), row()] }, accrual, noCarry, supplier])
+    mocks.reverse.mockResolvedValueOnce('reversed')
     mocks.link.mockResolvedValueOnce(linked('paid', 0)).mockRejectedValueOnce(new Error('read failed'))
     expect(
       await bookCreditSetoff(ctx, { creditId: 'cre-1', allocations: [{ supplierInvoiceId: 'inv-1', amount: 500 }] }),
@@ -242,7 +283,8 @@ describe('bookCreditSetoff', () => {
   })
 
   it('never says the set-off was reversed when the verifikat still stands', async () => {
-    enqueueMany([{ data: [credit(), row()] }, accrual, noCarry, supplier, { data: { status: 'posted' } }])
+    enqueueMany([{ data: [credit(), row()] }, accrual, noCarry, supplier])
+    mocks.reverse.mockResolvedValueOnce('stands')
     mocks.link.mockResolvedValueOnce({ ok: false, code: 'LINK_SI_VOUCHER_INVOICE_FULLY_PAID' })
     expect(
       await bookCreditSetoff(ctx, { creditId: 'cre-1', allocations: [{ supplierInvoiceId: 'inv-1', amount: 500 }] }),

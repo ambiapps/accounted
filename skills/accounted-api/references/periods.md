@@ -287,6 +287,7 @@ Sparse update of one kontoplan account: name, description, VAT defaults (code, b
 - At least one field must be sent: an empty body returns 400 ACCOUNT_NOTHING_TO_UPDATE.
 - default_vat_treatment must fit the class (400 ACCOUNT_VAT_TREATMENT_CLASS); null restores the BAS mapping.
 - vat_box only fits 26xx VAT accounts other than 2650; null restores the BAS momsruta.
+- The momsdeklaration reads an account by its settings as they are now, filed periods included: when a change of default_vat_treatment, default_vat_rate, vat_box or the name of a sales account (class 3) changes how it is read while the account has lines in a period already filed, the dry run's preview.warnings and the answer's warnings carry ACCOUNT_VAT_CHANGE_FILED_PERIODS naming those periods. The change is saved anyway.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1779,6 +1780,83 @@ Example response `200`:
       "notes": null
     },
     "changed": true
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `GET /api/v1/companies/{companyId}/deadlines/fyllnadsinbetalning`
+
+**Estimate the fyllnadsinbetalning for a räkenskapsår that has ended: the year's tax from the books against the debiterad F-skatt.**
+`scope:reports:read · risk:low · idempotent`
+
+For an aktiebolag or ekonomisk förening: bolagsskatt on the INK2 överskott plus särskild löneskatt on its underlag, less the year's debiterad F-skatt, and what to pay in so no kostnadsränta runs: the part over 30 000 kr by the 12th of the second month after the year, the rest by the 3rd of the fifth (SFL 65 kap. 4 § andra stycket). Without fiscal_period_id, the latest räkenskapsår that has ended whose later day is still ahead. estimate is null for a form that files no INK2, and when there is no such year. The figures the deadlines page shows.
+
+**Use when:** Asked whether, how much and by when to pay in extra to the skattekonto after a year has ended, to avoid kostnadsränta on the kvarskatt.
+**Do not use for:** A running year: no projection of the rest of a year is made (409). The tax itself as declared (the INK2), or what Skatteverket has decided (the skattekonto).
+
+**Pitfalls:**
+- preliminary true: the books as they stand before the year is closed; the figures move with every booking.
+- remaining negative: more F-skatt was debited than the estimated tax; nothing to pay in.
+- debited_f_skatt null: neither the skattekonto nor the settings say what was debited, so remaining is null.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `fiscal_period_id` | query | `string` | no | The räkenskapsår, one that has ended. Left out: the latest ended one whose later day is still ahead. |
+
+Response `200`:
+```ts
+{
+  data: {
+    estimate: { fiscal_year: { fiscal_period_id: string, name: string, start: string, end: string }, preliminary: boolean, bolagsskatt: number, sarskild_loneskatt: number | null, estimated_tax: number, debited_f_skatt: { amount: number, source: "skattekonto" | "stated" } | null, remaining: number | null, over_30000: { amount: number, due_date: string }, up_to_30000: { amount: number, due_date: string } } | null
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "estimate": {
+      "fiscal_year": {
+        "fiscal_period_id": "22222222-2222-4222-8222-222222222222",
+        "name": "Räkenskapsår 2026",
+        "start": "2026-01-01",
+        "end": "2026-12-31"
+      },
+      "preliminary": true,
+      "bolagsskatt": 103000,
+      "sarskild_loneskatt": 0,
+      "estimated_tax": 103000,
+      "debited_f_skatt": {
+        "amount": 60000,
+        "source": "stated"
+      },
+      "remaining": 43000,
+      "over_30000": {
+        "amount": 13000,
+        "due_date": "2027-02-12"
+      },
+      "up_to_30000": {
+        "amount": 30000,
+        "due_date": "2027-05-03"
+      }
+    }
   },
   "meta": {
     "request_id": "req_…",
@@ -6074,7 +6152,7 @@ Example response `200`:
 **Fetch the skattekonto from Skatteverket now instead of waiting for the hourly sync.**
 `scope:transactions:write · risk:low · idempotent · dry-run`
 
-Reads the company's skattekonto saldo and transactions (booked and upcoming) from Skatteverket and stores them, then refreshes the booking proposals and the reconciliation snapshot. Books nothing: booking skattekonto rows is a separate step. Read-only on Skatteverket's side. Runs on the company's connection (any member's BankID connection, or a verified läsombud grant). Idempotent. Dry-runnable: the dry run checks the connection locally and never calls Skatteverket.
+Reads the company's skattekonto saldo and transactions (booked and upcoming) from Skatteverket and stores them, then refreshes the match proposals and the reconciliation snapshot. Books nothing: booking skattekonto rows is a separate step. Read-only on Skatteverket's side. Runs on the company's connection (any member's BankID connection, or a verified läsombud grant). Idempotent. Dry-runnable: the dry run checks the connection locally and never calls Skatteverket.
 
 **Use when:** A payment to or from the skattekonto was just made and the reconciliation or the booking proposals should see it now.
 **Do not use for:** Booking skattekonto rows, or importing a skattekonto file (POST /imports/skattekonto-file).
@@ -6084,6 +6162,7 @@ Reads the company's skattekonto saldo and transactions (booked and upcoming) fro
 - The paid Skatteverket capability is required: 403 SKATTEVERKET_CAPABILITY_BLOCKED otherwise.
 - A company without an organisationsnummer is refused with 400 SKV_ORG_NUMBER_MISSING before Skatteverket is called (the dry run does not check it). Only a person can add the number, under Settings → Company details (Inställningar → Företagsuppgifter).
 - Skatteverket only returns roughly the last 555 days; older history comes from a skattekonto file import.
+- A sync started with an API key only proposes. The scheduled sync links a row by itself when exactly one posted verifikat already books it (same amount, at most three days apart, nothing else it could be); to link one now, POST /reconciliation/accounts/skattekonto/links (reconciliation:write).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -6160,7 +6239,21 @@ Request body:
   redovisningsPeriod: string,
   summaSkatteavdr?: number,
   summaArbAvgSlf?: number,
-  totalSjuklonekostnad?: number
+  totalSjuklonekostnad?: number,
+  ulagSkatteavdrPensFors?: number,
+  skatteavdrPensFors?: number,
+  ulagSkatteavdrRantaUtd?: number,
+  skatteavdrRantaUtd?: number,
+  ulagSlfVinstandel?: number,
+  slfVinstandelFK486?: number,
+  ulagFoU?: number,
+  avdragFoU?: number,
+  ulagRegionaltStod?: number,
+  avdragRegionaltStod?: number,
+  annatDriftstod?: number,
+  ulagRederiRegress?: number,
+  avdragRederiRegress?: number,
+  ejFastDriftstalleISv?: boolean
 }
 ```
 
@@ -6240,31 +6333,87 @@ Request body:
 {
   agRegistreradId: string,
   redovisningsPeriod: string,
-  betalningsmottagarId: string,
   specifikationsnummer: number,
-  kontantErsattningUlagAG?: number,
+  betalningsmottagarId?: string,
+  fodelsetid?: string,
+  annatId?: string,
+  fornamn?: string,
+  efternamn?: string,
+  gatuadress?: string,
+  gatuadress2?: string,
+  postnummer?: string,
+  postort?: string,
+  landskodPostort?: string,
+  friAdress?: string,
+  orgNamn?: string,
+  fodelseort?: string,
+  landskodFodelseort?: string,
+  landskodMedborgare?: string,
+  tIN?: string,
+  landskodTIN?: string,
   avdrPrelSkatt?: number,
+  avdrSkattSINK?: number,
+  avdrSkattASINK?: number,
+  skattebefrEnlAvtal?: boolean,
+  lokalanstalld?: boolean,
+  ambassadanstISvMAvtal?: boolean,
+  ejskatteavdragEjbeskattningSv?: boolean,
+  kontantErsattningUlagAG?: number,
+  skatteplOvrigaFormanerUlagAG?: number,
   skatteplBilformanUlagAG?: number,
   drivmVidBilformanUlagAG?: number,
-  skatteplOvrigaFormanerUlagAG?: number,
+  betForDrivmVidBilformanUlagAG?: number,
+  avdragUtgiftArbetet?: number,
   bostadsformanSmahusUlagAG?: boolean,
   bostadsformanEjSmahusUlagAG?: boolean,
+  formanHarJusterats?: boolean,
+  andelStyrelsearvode?: number,
   kontantErsattningUlagEA?: number,
+  skatteplOvrigaFormanerUlagEA?: number,
   skatteplBilformanUlagEA?: number,
   drivmVidBilformanUlagEA?: number,
-  skatteplOvrigaFormanerUlagEA?: number,
   bostadsformanSmahusUlagEA?: boolean,
   bostadsformanEjSmahusUlagEA?: boolean,
   kontantErsattningEjUlagSA?: number,
+  skatteplOvrigaFormanerEjUlagSA?: number,
   skatteplBilformanEjUlagSA?: number,
   drivmVidBilformanEjUlagSA?: number,
-  skatteplOvrigaFormanerEjUlagSA?: number,
+  formanSomPensionEjUlagSA?: boolean,
   bostadsformanSmahusEjUlagSA?: boolean,
   bostadsformanEjSmahusEjUlagSA?: boolean,
+  avrakningAvgiftsfriErs?: number,
+  andraKostnadsers?: number,
+  underlagRutarbete?: number,
+  underlagRotarbete?: number,
+  tjanstepension?: number,
+  ersEjSocAvgEjJobbavd?: number,
+  forskarskattenamnden?: number,
+  ersFormanBostadMmSINK?: number,
+  vissaAvdrag?: number,
+  hyresersattning?: number,
+  bilersattning?: boolean,
+  traktamente?: boolean,
+  personaloption?: boolean,
+  ersattningsKod1?: number,
+  ersattningsBelopp1?: number,
+  ersattningsKod2?: number,
+  ersattningsBelopp2?: number,
+  ersattningsKod3?: number,
+  ersattningsBelopp3?: number,
+  ersattningsKod4?: number,
+  ersattningsBelopp4?: number,
+  arbetsstallenummer?: number,
   arbetsplatsensGatuadress?: string,
   arbetsplatsensOrt?: string,
-  arbetsstallenummer?: number,
-  formanHarJusterats?: boolean,
+  landskodArbetsland?: string,
+  utsandUnderTid?: "A" | "B" | "C",
+  konventionMed?: string,
+  ejFastDriftstalleIndivid?: boolean,
+  antalDagarSjoinkomst?: number,
+  narfartFjarrfart?: "N" | "F",
+  fartygssignal?: string,
+  fartygetsNamn?: string,
+  verksamhetensArt?: string,
   forstaAnstalld?: boolean,
   vaxaStod?: boolean,
   borttag?: boolean
@@ -6334,6 +6483,7 @@ Fetches the momsdeklaration for one period as Skatteverket has it on file: `subm
 - This is a live Skatteverket read: it fails with SKATTEVERKET_NOT_CONNECTED (401) when the company has neither a member's BankID connection (made under Installningar) nor a verified ombud grant, and the response reflects SKV's state, not the books. Personal BankID sessions expire after ~1 hour by design, so an expired connection is normal: ask the user to reconnect; only a person can, so do not retry until they confirm.
 - submitted=null and decided=null with HTTP 200 means "nothing on file for the period": it is not an error.
 - A submitted declaration can lack a beslut for days: poll decided separately rather than assuming both appear together.
+- decided_read=unavailable (only with state=both, and only when submitted holds a filing) means Skatteverket answered the filing but not the beslut: decided is null because it is unknown, not because the period is undecided. Read it again with state=decided.
 - submitted lists every filing of the period, so a corrected period has more than one: the latest is the one with the newest inlamnadTidpunkt, and a correction counts as filed only once its own kvittensnummer appears.
 - redovisningsperiod is SKV's YYYYMM format (the period's LAST month): quarterly period 1 is 03, not 01.
 
@@ -6348,7 +6498,13 @@ Fetches the momsdeklaration for one period as Skatteverket has it on file: `subm
 Response `200`:
 ```ts
 {
-  data: { redovisare: string, redovisningsperiod: string, submitted?: unknown, decided?: unknown },
+  data: {
+    redovisare: string,
+    redovisningsperiod: string,
+    submitted?: unknown,
+    decided?: unknown,
+    decided_read?: "unavailable"
+  },
   meta: {
     request_id: string,
     api_version: string,

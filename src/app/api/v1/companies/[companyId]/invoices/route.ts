@@ -57,6 +57,7 @@ import {
 } from '@/lib/reports/invoice-register-coverage'
 import type { Invoice, InvoiceDocumentType } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { ISO_DATE_MESSAGE, ISO_DATE_RE } from '@/lib/invariants/iso-date'
 
 // Map a self-billed-sale service failure onto the v1 invoice error envelope.
 function selfBilledFailureResponse(failure: SelfBilledSaleFailure, ctx: ApiV1Context) {
@@ -92,6 +93,8 @@ function selfBilledFailureResponse(failure: SelfBilledSaleFailure, ctx: ApiV1Con
       return v1ErrorResponseFromCode('SELF_BILLED_INVOICE_DUPLICATE', ctx.log, base)
     case 'review_changed':
       return v1ErrorResponseFromCode('SELF_BILLED_INVOICE_REVIEW_CHANGED', ctx.log, base)
+    case 'kept_unread':
+      return v1ErrorResponseFromCode('SELF_BILLED_INVOICE_KEPT_UNREAD', ctx.log, { ...base, details: { invoice_id: failure.invoiceId } })
     case 'insert_failed':
       return v1ErrorResponseFromCode('INVOICE_CREATE_INSERT_FAILED', ctx.log, {
         ...base,
@@ -218,12 +221,12 @@ const ListFilters = z.object({
   // the business date.
   date_from: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, 'date_from must be ISO YYYY-MM-DD')
+    .regex(ISO_DATE_RE, ISO_DATE_MESSAGE)
     .optional()
     .describe('YYYY-MM-DD. Invoices with invoice_date on or after this date.'),
   date_to: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, 'date_to must be ISO YYYY-MM-DD')
+    .regex(ISO_DATE_RE, ISO_DATE_MESSAGE)
     .optional()
     .describe('YYYY-MM-DD. Invoices with invoice_date on or before this date.'),
 })

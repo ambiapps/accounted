@@ -300,6 +300,7 @@ import '@/app/api/v1/companies/[companyId]/reports/budget-vs-actual/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/deliveries/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/send-peppol/route'
+import '@/app/api/v1/companies/[companyId]/invoices/[id]/send-digital-mailbox/route'
 import '@/app/api/v1/companies/[companyId]/peppol/registration/route'
 import '@/app/api/v1/companies/[companyId]/peppol/access-request/route'
 import '@/app/api/v1/companies/[companyId]/fiscal-periods/[id]/arsredovisning/narrative/route'
@@ -417,6 +418,7 @@ import '@/app/api/v1/companies/[companyId]/spend/connections/[connectionId]/sett
 import '@/app/api/v1/companies/[companyId]/spend/items/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/book/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/link-voucher/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/book/route'
 import '@/app/api/v1/companies/[companyId]/spend/fetch/route'
 // Operation registry, wave 2: booking, payment files, utlägg, payroll.
@@ -512,9 +514,11 @@ import '@/app/api/v1/companies/[companyId]/expense-claims/route'
 import '@/app/api/v1/companies/[companyId]/expense-claims/[id]/route'
 import '@/app/api/v1/companies/[companyId]/expense-claims/payouts/route'
 
-// Deadlines: the list, and the tick that completes one or puts it back (lib/operations/deadlines.ts).
+// Deadlines: the list, the tick that completes one or puts it back, and the
+// fyllnadsinbetalning estimate (lib/operations/deadlines.ts).
 import '@/app/api/v1/companies/[companyId]/deadlines/route'
 import '@/app/api/v1/companies/[companyId]/deadlines/[id]/complete/route'
+import '@/app/api/v1/companies/[companyId]/deadlines/fyllnadsinbetalning/route'
 import '@/app/api/v1/companies/[companyId]/transactions/[id]/match-expense-payout/route'
 import '@/app/api/v1/companies/[companyId]/mileage-trips/route'
 import '@/app/api/v1/companies/[companyId]/mileage-trips/book/route'
@@ -554,6 +558,7 @@ import '@/app/api/v1/byra/tasks/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/[id]/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/[id]/complete/route'
+import '@/app/api/v1/companies/[companyId]/client-links/route'
 
 // crm#1367: kvittning, a customer invoice set off against a supplier invoice
 // of the same counterparty, and the counterparty's open items and net.

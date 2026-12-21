@@ -30,6 +30,7 @@ import type { SalaryRun } from '@/types'
 import { salaryRunStatusDisplay } from '@/lib/salary/run-status-display'
 import { AbsenceRequestsPanel } from '@/components/salary/AbsenceRequestsPanel'
 import { WorkedHoursReportsPanel } from '@/components/salary/WorkedHoursReportsPanel'
+import { PayInputReportsPanel } from '@/components/salary/PayInputReportsPanel'
 import { PayrollCycleSection } from '@/components/salary/PayrollCycleSection'
 
 /** Runs the landing lists before the "Visa alla" line: a year of months. */
@@ -74,7 +75,7 @@ export default function SalaryPage() {
   const tNav = useTranslations('nav')
 
   const load = useCallback(async () => {
-    const runsRes = await fetch('/api/salary/runs').catch(() => null)
+    const runsRes = await fetch('/api/salary/runs').catch(() => null) // null: the else branch below shows the runs as failed
     if (runsRes?.ok) {
       const { data, extra_runs: extraRunsOn } = await runsRes.json()
       setRuns(data || [])
@@ -402,6 +403,8 @@ export default function SalaryPage() {
         <AbsenceRequestsPanel canWrite={canWrite} />
         {/* Hours employees reported through their own login, likewise. */}
         <WorkedHoursReportsPanel canWrite={canWrite} />
+        {/* Tillägg (restid, mattillägg) employees reported, likewise. */}
+        <PayInputReportsPanel canWrite={canWrite} />
       </div>
     </div>
   )

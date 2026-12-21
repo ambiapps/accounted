@@ -6,15 +6,16 @@
  * copies the employee's pay config onto salary_run_employees and seeds the
  * base salary line item. In a draft the calculation prices the employee's
  * live pay type, rate, degree and tax table; the row's monthly salary is the
- * one per-run figure (a salary typed in the run), and it follows a corrected
- * employee salary until one is typed (followEmployeeSalaryInDraftRuns).
- * An approved or booked run keeps what it was calculated with.
+ * one per-run figure (a salary typed in the run), and on an ordinary draft it
+ * follows a corrected employee salary until one is typed
+ * (followEmployeeSalaryInDraftRuns). A correction keeps the salary its month
+ * was paid. An approved or booked run keeps what it was calculated with.
  *
  * Result-object convention mirrors lib/salary/run-calculation.ts.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { roundOre } from '@/lib/money'
+import { multiplyOre, roundOre } from '@/lib/money'
 import { isMissingColumnError } from '@/lib/pending-operations/agent-reason'
 import { degreeAdjustedMonthlySalary } from '@/lib/salary/work-schedule'
 import { runDeviationWindow } from '@/lib/salary/deviation-period'
@@ -27,7 +28,7 @@ import {
   type SwappedPayslipRow,
 } from '@/lib/salary/base-salary-line'
 import { calculationClearedColumn, invalidateRunCalculation, invalidateRunCalculationAgain } from '@/lib/salary/invalidate-calculation'
-import { baseSalaryLineType, payslipLineFlags, pricedPayType } from '@/lib/salary/line-item-roles'
+import { baseSalaryLineType, payslipLineFlags, pricedPayType, pricedRateAndDegree } from '@/lib/salary/line-item-roles'
 import { onlyOpenRuns, runNoLongerOpen, whileRunOpen } from '@/lib/salary/open-run'
 import { lateDayReaderRunIds, lateDaysCarriedTo } from '@/lib/salary/late-days'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
@@ -218,7 +219,7 @@ export async function addEmployeeToRun(
   const baseAmount =
     emp.salary_type === 'monthly'
       ? degreeAdjustedMonthlySalary(emp.monthly_salary, emp.employment_degree)
-      : roundOre((emp.hourly_rate || 0) * (args.hoursWorked || 0))
+      : multiplyOre(emp.hourly_rate || 0, args.hoursWorked || 0)
 
   const { error: lineError } = await whileRunOpen(supabase.from('salary_line_items').insert({
     salary_run_employee_id: (sre as { id: string }).id,
@@ -340,9 +341,10 @@ export async function setRunEmployeeSalary(
 
   const { data: sre, error: sreError } = await supabase
     .from('salary_run_employees')
-    .select(
-      'id, employee_id, salary_type, employment_degree, monthly_salary, hours_worked, employee:employees(salary_type, employment_type)',
-    )
+    // Every column, so the read needs none that may not exist yet: the code
+    // can reach production before migration 20261214221000 adds
+    // priced_hourly_rate and priced_employment_degree.
+    .select('*, employee:employees(salary_type, employment_type, employment_degree)')
     .eq('salary_run_id', args.salaryRunId)
     .eq('employee_id', args.employeeId)
     .eq('company_id', args.companyId)
@@ -366,8 +368,17 @@ export async function setRunEmployeeSalary(
     employment_degree: number
     monthly_salary: number
     hours_worked: number | null
-    employee?: { salary_type?: string | null; employment_type?: string | null } | null
+    priced_hourly_rate?: number | null
+    priced_employment_degree?: number | null
+    employee?: { salary_type?: string | null; employment_type?: string | null; employment_degree?: number | null } | null
   }
+  // The rate and degree the calculation prices the row on, as the display
+  // lines below show them: on a correction the paid payslip's saved ones.
+  const pricedWith = (employeeHourlyRate: number | null) =>
+    pricedRateAndDegree(gate.data, row, {
+      hourly_rate: employeeHourlyRate,
+      employment_degree: Number(row.employee?.employment_degree ?? row.employment_degree),
+    })
 
   // The run is a draft (gated above), and the calculation prices the
   // employee's LIVE pay type: the row's salary_type is only the snapshot
@@ -459,7 +470,7 @@ export async function setRunEmployeeSalary(
     if (empError) {
       return { ok: false, code: 'INTERNAL_ERROR', details: { message: empError.message } }
     }
-    hourlyRate = (employee as { hourly_rate: number | null } | null)?.hourly_rate ?? null
+    hourlyRate = pricedWith((employee as { hourly_rate: number | null } | null)?.hourly_rate ?? null).hourlyRate
     // Without a rate the calculation refuses the row anyway; accepting the
     // hours here would write a zero Timlön line and report success.
     if (hourlyRate === null || !Number.isFinite(Number(hourlyRate))) {
@@ -471,7 +482,7 @@ export async function setRunEmployeeSalary(
     salary_run_employee_id: row.id,
     employee_id: row.employee_id,
     salary_type: salaryType,
-    employment_degree: row.employment_degree,
+    employment_degree: pricedWith(null).employmentDegree,
     previous_monthly_salary: row.monthly_salary,
     monthly_salary: monthly,
     previous_hours_worked: row.hours_worked,
@@ -572,7 +583,7 @@ export async function setRunEmployeeSalary(
   // and reporting failure for an applied change is worse than a briefly stale
   // display row (matches the pre-refactor route behavior).
   if (hasMonthly) {
-    const baseAmount = roundOre(monthly * (row.employment_degree / 100))
+    const baseAmount = degreeAdjustedMonthlySalary(monthly, data.employment_degree)
     await whileRunOpen(
       supabase
         .from('salary_line_items')
@@ -582,7 +593,7 @@ export async function setRunEmployeeSalary(
         .eq('item_type', 'monthly_salary'),
     )
   } else {
-    const baseAmount = roundOre((hourlyRate || 0) * (hours || 0))
+    const baseAmount = multiplyOre(hourlyRate || 0, hours || 0)
     await whileRunOpen(
       supabase
         .from('salary_line_items')
@@ -610,6 +621,7 @@ async function forgetCalendarSum(
   salaryRunId: string,
   salaryRunEmployeeId: string,
 ): Promise<void> {
+  // read-error-ignored: best effort after the hours are written (a stop here would invite a second write); an unread run skips the cleanup and writes nothing, and the next calculation names the hours
   const { data: run } = await supabase
     .from('salary_runs')
     .select('calculation_params, updated_at')
@@ -642,7 +654,12 @@ async function forgetCalendarSum(
  * is never overwritten. The caller has cleared the calculation
  * (updateEmployee: invalidate-calculation.ts), as a per-run salary edit
  * clears it, so booking needs a recalculation first. Approved and booked
- * runs are never touched.
+ * runs are never touched, and neither is a correction draft: its rows hold
+ * the salary the corrected month was paid, as its pay type is the one that
+ * month was paid on (line-item-roles.ts pricedPayType), and a salary saved on
+ * the card since is how the employee is paid from a later month. The
+ * corrected month's salary is changed on the correction itself
+ * (setRunEmployeeSalary).
  */
 export async function followEmployeeSalaryInDraftRuns(
   supabase: SupabaseClient,
@@ -668,9 +685,10 @@ export async function followEmployeeSalaryInDraftRuns(
     return { ok: false, code: 'INTERNAL_ERROR', details: { message: draftError.message } }
   }
   // A run whose pay lines are given pays the Grundlön the other system sent:
-  // following the card would overwrite that row (external-pay-lines.ts).
-  const draftRunIds = ((drafts ?? []) as Array<{ id: string; external_pay_lines?: boolean }>)
-    .filter((r) => !isExternalPayLinesRun(r))
+  // following the card would overwrite that row (external-pay-lines.ts). A
+  // correction keeps the salary its month was paid.
+  const draftRunIds = ((drafts ?? []) as Array<{ id: string; external_pay_lines?: boolean; corrects_run_id?: string | null }>)
+    .filter((r) => !isExternalPayLinesRun(r) && !r.corrects_run_id)
     .map((r) => r.id)
   if (draftRunIds.length === 0) return none
 

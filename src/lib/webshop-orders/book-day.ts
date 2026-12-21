@@ -29,6 +29,7 @@ import { isCancelledWithoutRefund, whereWebshopOrderBooked } from './booking-sta
 import { ensureWebshopPrefillAccounts } from './ensure-accounts'
 import { readCompanyReleasedWebshopBookings, type ReleasedWebshopBooking } from './released-booking'
 import { deriveUnattendedOrderLines } from './unattended-lines'
+import { readSameOrderRefusals, sameOrderSourceOf, type SameOrderRefusal } from './same-order'
 
 /**
  * Book a store's orders and refunds of one day and one payment method as ONE
@@ -363,6 +364,7 @@ async function archiveDaySummary(
 ): Promise<string | null> {
   try {
     const { buildDayUnderlagModel, renderWebshopDayUnderlagPdf } = await import('./day-underlag')
+    // read-error-ignored: the company name and org number only head the day summary, which is valid without them (as the order underlag's header)
     const { data: settings } = await ctx.supabase
       .from('company_settings')
       .select('company_name, org_number')
@@ -687,12 +689,35 @@ export async function bookWebshopDay(
       : { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: changed } }
   }
 
+  // The same order from Kustom and the shop's feed (./same-order.ts), read
+  // again with every row claimed: a row of the other source posted since the
+  // derivation, or claimed at the same moment, loses the day.
+  const sameOrderSource = sameOrderSourceOf(input.platform)
+  if (sameOrderSource) {
+    let refusals: Map<string, SameOrderRefusal>
+    try {
+      refusals = await readSameOrderRefusals(supabase, companyId, sameOrderSource, included.map(({ order }) => order.order_number))
+    } catch (err) {
+      log.error('webshop day same-order check failed', err as Error, { entryId: draft.id })
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_BOOKING_FAILED' }
+    }
+    const bookedElsewhere = included.filter(({ order }) => refusals.has(order.order_number)).map(({ order }) => order.id)
+    if (bookedElsewhere.length > 0) {
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: bookedElsewhere } }
+    }
+  }
+
   let committed: JournalEntry | null
   try {
     committed = await postingPort.commitJournalEntry({ supabase, companyId, userId, entryId: draft.id })
   } catch (err) {
     // A commit whose answer was lost may still have posted: a posted voucher
     // keeps its links (the freeze trigger refuses the unlink anyway).
+    // read-error-ignored: an unread verifikat is undone as unposted, which is safe either way: the cancel touches only a draft and the freeze trigger refuses releasing an order from a posted one
     const { data: landed } = await supabase
       .from('journal_entries')
       .select('id, status, voucher_series, voucher_number')

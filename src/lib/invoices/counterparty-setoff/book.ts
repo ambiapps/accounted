@@ -24,6 +24,7 @@ import { releaseDoubtfulReserveAfterChange } from '@/lib/customer-loss/doubtful'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { clearSettledInvoiceSuggestions } from '@/lib/invoices/clear-settled-invoice-suggestions'
 import { emitInvoicePaidIfSettled, emitSupplierInvoicePaidIfSettled } from '@/lib/invoices/paid-events'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
 import { postingPort } from '@/lib/posting/port'
@@ -170,6 +171,18 @@ export async function bookCounterpartySetoff(
     return { ok: false, code: 'SETOFF_PARTY_MISMATCH', details: { expected_party_id: input.expectedPartyId } }
   }
 
+  // A payment of either invoice that the books already hold: the set-off
+  // would settle the same fordran or skuld a second time.
+  try {
+    const standing =
+      (await unlinkedVerifikatRefusal(supabase, companyId, [plan.supplierInvoice.id], 'supplier_payment')) ??
+      (await unlinkedVerifikatRefusal(supabase, companyId, [plan.invoice.id], 'payment'))
+    if (standing) return { ok: false, code: standing.code, details: { ...standing.details } }
+  } catch (err) {
+    log.error('counterparty set-off stopped: a verifikat already posted could not be ruled out', err as Error)
+    return { ok: false, code: 'SETOFF_BOOKING_FAILED' }
+  }
+
   const lock = await checkPeriodLock(supabase, companyId, setoffDate)
   if (lock.locked) {
     return { ok: false, code: 'SETOFF_PERIOD_LOCKED', details: { setoff_date: setoffDate, reason: lock.reason } }
@@ -278,6 +291,9 @@ async function archiveSetoffNote(
       ctx.supabase.from('company_settings').select('company_name, org_number').eq('company_id', ctx.companyId).maybeSingle(),
       ctx.supabase.from('parties').select('display_name, legal_name, org_number').eq('company_id', ctx.companyId).eq('id', plan.partyId).maybeSingle(),
     ])
+    // The verifikat is committed: an unread name leaves it off the note, logged, rather than losing the note.
+    if (settingsRes.error) ctx.log.warn('set-off note: company settings unreadable, the note has no company name', { message: settingsRes.error.message })
+    if (partyRes.error) ctx.log.warn('set-off note: counterparty unreadable, the note names the invoices\' parties', { message: partyRes.error.message })
     const company = (settingsRes.data ?? {}) as { company_name?: string | null; org_number?: string | null }
     const party = (partyRes.data ?? {}) as { display_name?: string | null; legal_name?: string | null; org_number?: string | null }
     const voucherLabel = result.voucher_series && result.voucher_number ? formatVoucher(result) : null
@@ -350,6 +366,9 @@ async function afterSetoffBooked(ctx: OperationContext, args: { plan: SetoffPlan
       supabase.from('invoices').select('*').eq('company_id', companyId).eq('id', plan.invoice.id).maybeSingle(),
       supabase.from('supplier_invoices').select('*').eq('company_id', companyId).eq('id', plan.supplierInvoice.id).maybeSingle(),
     ])
+    // After the commit nothing may stop: an unread invoice only loses its paid event, logged.
+    if (invoiceRes.error) log.warn('counterparty set-off: invoice unreadable, invoice.paid not emitted', { setoffId: result.setoff_id, message: invoiceRes.error.message })
+    if (supplierRes.error) log.warn('counterparty set-off: supplier invoice unreadable, supplier_invoice.paid not emitted', { setoffId: result.setoff_id, message: supplierRes.error.message })
     if (invoiceRes.data) {
       await emitInvoicePaidIfSettled({
         newStatus: result.invoice.status,

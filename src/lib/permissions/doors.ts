@@ -615,6 +615,9 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/attest': OUTSIDE.link,
     '/api/betala': OUTSIDE.link,
     '/api/koppla': OUTSIDE.link,
+    // A byrå's client connect link: the client's representative identifies
+    // with BankID and connects the company, authenticated by the link.
+    '/api/anslut': OUTSIDE.link,
     '/api/signera': OUTSIDE.link,
     // A proposal's BankID link: the person decides it in person with BankID.
     '/api/godkann': OUTSIDE.link,
@@ -687,11 +690,11 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     // the owner's alone (the handler checks the role).
     'POST /api/billing/payment-packs': SETTINGS,
     // More of a priced service than the month includes: any member who
-    // records may press. An owner or an admin of a company with a payer
-    // opens the charge with it, at the price the screen states
-    // (lib/usage/requests.ts decides); anyone else asks, and the operators
-    // open it by hand.
+    // records may press. Somebody who decides for the side that pays turns
+    // the charge on with it, at the price the screen states, and off again
+    // (lib/usage/openers.ts decides); anyone else asks them.
     'POST /api/billing/usage/requests': BOOK_RECORD,
+    'DELETE /api/billing/usage/charges': BOOK_RECORD,
     '/api/calendar': BOOK_HOUSE,
     '/api/deadlines': BOOK_HOUSE,
     '/api/tax-deadlines': BOOK_HOUSE,
@@ -785,16 +788,28 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'POST /api/pos-sales/days/:id/book': BOOK,
     // Kortköp (spend platforms through Accounted Connect), the same doors as
     // the kassa: connecting, the accounts and disconnecting are records, the
-    // fetch is housekeeping, booking an expense posts its verifikat.
+    // fetch is housekeeping, booking an expense posts its verifikat. Linking
+    // one to a verifikat booked by hand posts nothing, but makes its receipts
+    // that verifikat's underlag for good: the ledger door, as booking.
     '/api/spend': BOOK_RECORD,
     'POST /api/spend/fetch': BOOK_HOUSE,
     'POST /api/spend/items/:id/book': BOOK,
+    'POST /api/spend/items/:id/link-voucher': BOOK,
     'POST /api/spend/items/book': BOOK,
     '/api/webshop-orders': BOOK,
     'POST /api/webshop-orders/:id/create-invoice': INVOICING,
     // Reads a Kustom settlement file onto the Orders page; books nothing.
     'POST /api/webshop-orders/kustom-settlement': BOOK_HOUSE,
     'PUT /api/webshop-orders/settings': BOOK_RECORD,
+    // Payment feeds (payment providers through Accounted Connect), the same
+    // doors as the kassa: connecting, the choices per balance and
+    // disconnecting are records, the fetch is housekeeping. Nothing here
+    // posts a verifikat.
+    '/api/webshop-orders/payment-feeds': BOOK_RECORD,
+    'POST /api/webshop-orders/payment-feeds/fetch': BOOK_HOUSE,
+    // A supplier invoice handed over to be paid at a provider: the payment file's own doors.
+    '/api/webshop-orders/payment-feeds/supplier-invoices': PAYMENTS,
+    'POST /api/webshop-orders/payment-feeds/supplier-invoices/preview': PAYMENTS_READ,
 
     // ── Bolaget: the company's statutory registers ─────────────────────
     // Ownership and signatories: the aktiebok, the share classes, the roles,
@@ -873,6 +888,9 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     // An employee's reported hours: approving registers a payroll day, like
     // POST /api/salary/employees/:id/worked-hours.
     '/api/salary/worked-hours-reports': PAYROLL_RECORD,
+    // An employee's reported tillägg: approving writes a pay input, like
+    // PUT /api/salary/pay-inputs.
+    '/api/salary/pay-input-reports': PAYROLL_RECORD,
     '/api/salary/runs/:id/payment': PAYMENTS,
     // The vacation liability method: requireAdmin today.
     'POST /api/salary/vacation-liability/method': SETTINGS,
@@ -907,6 +925,10 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     // Disconnecting only reduces access: the person who connected the
     // mailbox may always do it, a colleague's needs an owner or admin.
     'DELETE /api/extensions/ext/mail/connections': READER_HOUSE,
+    // The consent to scheduled reading: the person who connected the mailbox
+    // may always take it back; giving it needs a writing role (the handler checks).
+    'PUT /api/extensions/ext/mail/connections/reader': READER_HOUSE,
+    '/api/extensions/ext/nyehandel': BOOK_HOUSE,
     '/api/extensions/ext/shopify': BOOK_HOUSE,
     '/api/extensions/ext/stripe': BOOK_HOUSE,
     // Where the Stripe balance books: requireAdmin, as the ledger change of any account is owner/admin.
@@ -931,6 +953,8 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'POST /api/extensions/ext/tic/lookup': OUTSIDE.newCompany,
     '/api/extensions/ext/tic/bankid': OUTSIDE.personal,
     '/api/extensions/ext/whatsapp-inbox': OUTSIDE.personal,
+    // A customer's number linked to the company, not to the caller: requireWrite.
+    '/api/extensions/ext/whatsapp-inbox/company-link': BOOK_HOUSE,
   })
 
 interface ParsedRule {

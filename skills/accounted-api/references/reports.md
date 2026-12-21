@@ -2642,7 +2642,7 @@ Computes the income tax return of an aktiebolag or ekonomisk förening from the 
 - Only for aktiebolag and ekonomisk förening: another legal form answers 400 TAX_DECL_INK2_WRONG_LEGAL_FORM.
 - Amounts are whole kronor as Skatteverket takes them; codes with no amount are 0.
 - Run it after the year-end closing: before bokslut the tax (8910) and bokslutsdispositioner are missing, and warnings say so.
-- ink2s is not the whole INK2S. Computed: 7650/7750 (4.1/4.2), 7651 (4.3a), 7652 (4.3b, write-downs of financial assets), 7653 (4.3c), 7753 (4.5b, dividends) and 7754 (4.5c) from the year-end adjustments, 7673 (4.6d, the 6 % or 4 % uppräkning on periodiseringsfonder set aside before 2021 and återförda this year, oldest first; 0 with a warning when a fond names no year or its year cannot be told), 7654 (4.6a, schablonintäkt on the opening periodiseringsfonder: statslåneräntan of 30 November the year before the calendar year the räkenskapsår ends in, at least 0.5 %, times whole months / 12, so brutet, short and long years are covered; a year that starts or ends mid-month, or whose rate is not published yet, gets 0 with a warning naming the opening fonder), 7666/7765 (4.9), 7763 (4.14a), 7671/7672 (4.14b/4.14c) and 7670/7770 (4.15/4.16). 7763 is the deficit saved in the year-end flow or, with an underskottsregister row, the whole deficit brought forward, with the beloppsspärr on 7671 and the koncernbidragsspärr on 7672 (also in INK2 7114, point 1.2); it is never read from last year's return: 0 means none was entered, not that none exists. The upplysningar about the årsredovisning (8040/8041 uppdragstagare, 8044/8045 revision) are the company's own answers from the year-end tax step: the SRU file carries the answered box of each pair and neither box of an unanswered one, with a warning. Every other INK2S row is neither computed nor in the SRU file. Filöverföring takes the whole return from the file, so a return that needs any of them is filed in Skatteverket's e-tjänst Inkomstdeklaration 2, 3 och 4 instead of uploading the SRU file.
+- ink2s is not the whole INK2S. Computed: 7650/7750 (4.1/4.2), 7651 (4.3a), 7652 (4.3b, write-downs of financial assets), 7653 (4.3c), 7753 (4.5b, dividends) and 7754 (4.5c) from the year-end adjustments, 7673 (4.6d, the 6 % or 4 % uppräkning on periodiseringsfonder set aside before 2021 and återförda this year, oldest first; 0 with a warning when a fond names no year or its year cannot be told), 7654 (4.6a, schablonintäkt on the opening periodiseringsfonder: statslåneräntan of 30 November the year before the calendar year the räkenskapsår ends in, at least 0.5 %, times whole months / 12, so brutet, short and long years are covered; a year that starts or ends mid-month, or whose rate is not published yet, gets 0 with a warning naming the opening fonder), 7755/7656 (4.7a/b, the booked vinst and förlust of the sales of aktier and andra delägarrätter, by the company's answer per sale: näringsbetingade andelar or kapitalplacering), 7658/7757 (4.7e/f, the taxable vinst and deductible förlust the company confirms), 7758/7660 (4.8a/c, a sold handelsbolagsandel), 7666/7765 (4.9), 7763 (4.14a), 7671/7672 (4.14b/4.14c) and 7670/7770 (4.15/4.16). shareSales lists each verifikat on a share-sale account (BAS 802x, 812x, 822x, 835x) with the answer; while a sale is unanswered or 4.7e/f are unconfirmed, sruBlockers names it and no SRU file is made (the answers are given on the INK2 page). 7763 is the deficit saved in the year-end flow or, with an underskottsregister row, the whole deficit brought forward, with the beloppsspärr on 7671 and the koncernbidragsspärr on 7672 (also in INK2 7114, point 1.2); it is never read from last year's return: 0 means none was entered, not that none exists. The upplysningar about the årsredovisning (8040/8041 uppdragstagare, 8044/8045 revision) are the company's own answers from the year-end tax step: the SRU file carries the answered box of each pair and neither box of an unanswered one, with a warning. Every other INK2S row is neither computed nor in the SRU file. Filöverföring takes the whole return from the file, so a return that needs any of them is filed in Skatteverket's e-tjänst Inkomstdeklaration 2, 3 och 4 instead of uploading the SRU file.
 - A period id from another company answers 404 FISCAL_PERIOD_NOT_FOUND.
 
 | Parameter | In | Type | Required | Notes |
@@ -2660,6 +2660,8 @@ Response `200`:
     ink2s: Record<string, number | string>,
     breakdown: Record<string, { accounts: { accountNumber: string, accountName: string, amount: number }[], total: number }>,
     totals: { totalAssets: number, totalEquityLiabilities: number, operatingResult: number, aretsResultat: number },
+    resultWithOre: number,
+    resultNotInEquity: number,
     companyInfo: { companyName: string, orgNumber: string | null, entityType: string, addressLine1: string | null, postalCode: string | null, city: string | null, email: string | null },
     warnings: string[],
     sru_file: { download: string, content_type: "application/zip", files: string[] }
@@ -2708,6 +2710,8 @@ Example response `200`:
       "operatingResult": 190000,
       "aretsResultat": 146000
     },
+    "resultWithOre": 145998.35,
+    "resultNotInEquity": 0,
     "warnings": [],
     "sru_file": {
       "download": "/api/v1/companies/…/reports/ink2/sru?period_id=7c2b…",
@@ -2743,7 +2747,7 @@ The income tax return of an aktiebolag or ekonomisk förening as the two SRU fil
 - Filöverföring takes the whole return from the file. A return that needs figures the file does not carry (see the pitfalls of GET /reports/ink2 and its warnings) is filed in Skatteverket's e-tjänst Inkomstdeklaration 2, 3 och 4 instead of uploading the file; after a correction, upload new files and sign again (the signed return received last applies).
 - Only for aktiebolag and ekonomisk förening: another legal form answers 400 TAX_DECL_INK2_WRONG_LEGAL_FORM.
 - Refused while an SIE import is unfinished: complete or undo it first.
-- A declaration with sruBlockers (an account without an SRU field, a balance sheet that does not tie, a closed year whose declared result is not the booked 2099, a postnummer or postort missing or malformed in the company details, which INFO.SRU must carry) answers 422 TAX_DECL_INK2_SRU_BLOCKED with the reason in details.reason: correct the books, do not retry.
+- A declaration with sruBlockers (an account without an SRU field, a balance sheet that does not tie, a closed year whose resultatavslut did not put the declared result into fritt eget kapital, 2090-2099, a postnummer or postort missing or malformed in the company details, which INFO.SRU must carry) answers 422 TAX_DECL_INK2_SRU_BLOCKED with the reason in details.reason: correct the books, do not retry.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -2770,6 +2774,7 @@ The figures an ideell förening types into Skatteverket's e-tjänst Inkomstdekla
 - A field with needsInput true has no final figure yet: a shared or unclassified account feeds it. The treatments and overrides are set in the app, not over v1 or MCP.
 - allmannyttig null means the company has not stated it; INK3SUF is left out of filing until it says yes.
 - complete stays false for an allmännyttig förening until INK3SUF names at least one ändamål enligt stadgarna.
+- A non-empty blockers list says what to put right before anything is filed: the INK3R does not tie to the books (correct the entries, accounts or overrides), or something is left to fill in (complete is then false). The same sentences come first in warnings.
 - Amounts are whole kronor with öre dropped.
 
 | Parameter | In | Type | Required | Notes |
@@ -2793,7 +2798,9 @@ Response `200`:
     firstPage: { ruta: string, group: "inkomstskatt" | "sarskild_loneskatt" | "fastighetsavgift" | "fastighetsskatt" | "skattereduktion", label: string, unit: "kr" | "kWh", value: number | null, computed: number | null, source: "books" | "computed" | "input" | "override", overridable: boolean }[],
     accounts: { accountNumber: string, accountName: string, ruta: string, amount: number, treatment: "exempt" | "taxable" | "shared" | null }[],
     totals: { totalAssets: number, totalEquityLiabilities: number, bookkeepingResult: number, taxableResult: number, taxableSurplus: number },
+    resultNotInEquity: number,
     complete: boolean,
+    blockers: string[],
     warnings: string[]
   },
   meta: {
@@ -2845,7 +2852,9 @@ Example response `200`:
       "taxableResult": 9000,
       "taxableSurplus": 9000
     },
+    "resultNotInEquity": 0,
     "complete": true,
+    "blockers": [],
     "warnings": []
   },
   "meta": {
@@ -3153,6 +3162,7 @@ Response `200`:
   data: {
     fiscalYear: { fiscal_period_id: string, name: string, start: string, end: string, isClosed: boolean },
     rutor: Record<string, number>,
+    resultWithOre: number,
     balans: Record<string, number>,
     breakdown: Record<string, { accounts: { accountNumber: string, accountName: string, amount: number }[], total: number }>,
     companyInfo: { companyName: string, orgNumber: string | null, entityType: string, addressLine1: string | null, postalCode: string | null, city: string | null, email: string | null },
@@ -3195,6 +3205,7 @@ Example response `200`:
       "R10": 12000,
       "R11": 253000
     },
+    "resultWithOre": 252998.4,
     "balans": {
       "B4": 36000,
       "B7": 40000,
@@ -4500,6 +4511,7 @@ Posts the settlement proposal of GET /reports/vat-declaration/settlement-proposa
 - Pass expected_fingerprint from the proposal you reviewed: if the ledger changed since, 409 VAT_SETTLEMENT_PROPOSAL_CHANGED instead of booking different lines.
 - A locked or closed period, or a date on or before the company lock date, answers 400 PERIOD_LOCKED; no voucher number is spent.
 - A posted verifikat is permanent: undo it with storno (POST /journal-entries/{id}/reverse), never by editing.
+- Booked before the period has ended (its last day has not passed in Sweden), the dry run's preview.warnings and the answer's warnings carry VAT_SETTLEMENT_PERIOD_NOT_ENDED: VAT booked in the period afterwards is not in the settlement. It books anyway; usually wait until the period is over.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|

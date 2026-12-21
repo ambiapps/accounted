@@ -2,7 +2,6 @@
 
 import { Fragment, useState, useEffect, useCallback, useId, useRef, useSyncExternalStore, type ComponentProps, type ComponentType } from 'react'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
-import { isInboxMailProposal, isInboxProposal } from '@/lib/pending-operations/inbox-proposal-actor'
 import { useCompanyOptional } from '@/contexts/CompanyContext'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
@@ -16,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Checkbox } from '@/components/ui/checkbox'
 import { DataListEmpty, DataListLoading } from '@/components/ui/data-list'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
+import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { PageHeader } from '@/components/ui/page-header'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -46,7 +46,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { useToast } from '@/components/ui/use-toast'
 import { ToastAction } from '@/components/ui/toast'
 import { cn, formatAmount, formatCurrency, formatDate } from '@/lib/utils'
-import { BULK_SEND_FAILURES_NAMED, bulkSendFailureLines } from '@/lib/invoices/bulk-send'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { createClient } from '@/lib/supabase/client'
@@ -105,7 +104,7 @@ import {
   type RejectFeedback,
   type ReviewPrimary,
 } from '@/components/pending-operations/ProposalReview'
-import { headlineAmount, isAutoExpired, missingFields, stepAfterLeaving, stepPosition } from '@/components/pending-operations/review-model'
+import { headlineAmount, isAutoExpired, missingFields, periodStatusOf, stepAfterLeaving, stepPosition, type PeriodStatusShape } from '@/components/pending-operations/review-model'
 import { ProposalNumber, proposalNumberLabel } from '@/components/pending-operations/ProposalNumber'
 import { factLabelText } from '@/components/pending-operations/preview-parts'
 import {
@@ -121,8 +120,9 @@ import {
   type ApprovalResults,
 } from '@/components/pending-operations/approval-results'
 import { describeRetrievedSkills } from '@/lib/agent-skills/retrieved-skills'
-import { useAttribution, type ActorRef } from '@/lib/attribution/use-attribution'
-import type { AttributionOptions } from '@/lib/attribution/format-actor'
+import { useAttribution } from '@/lib/attribution/use-attribution'
+import { originLabel } from '@/components/pending-operations/origin-label'
+import { afterCommitAnswer, bulkSendPartialToast, refreshChartAfter, SigningPromptDialog, type SigningPrompt } from '@/components/pending-operations/approval-outcome'
 import {
   chunkIds,
   sharedAcknowledgmentGroup,
@@ -130,6 +130,7 @@ import {
   type SharedAcknowledgmentGroup,
 } from '@/lib/pending-operations/shared-acknowledgment'
 import { oldestStagedFirst } from '@/lib/pending-operations/commit-order'
+import { proposalReviewHref } from '@/lib/worklist/decision-inbox-address'
 import { SECOND_PRESS_HELD, SECOND_PRESS_IDLE, pressSecond, type SecondPressState } from '@/lib/pending-operations/second-press'
 import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
 import {
@@ -150,7 +151,7 @@ import type { ReminderBatchDialog as ReminderBatchDialogType } from '@/component
 import { REMINDER_BATCH_TYPE } from '@/lib/reminders/batch'
 import { reminderRunItems, wantsReminderBatchReview } from '@/lib/reminders/batch-dialog'
 import { dailyBatchTypeOf, pendingDailyBatchTypeOf, type DailyBatchType } from '@/lib/pending-operations/daily-batches'
-import { isHandledElsewhere } from '@/lib/pending-operations/handled-elsewhere'
+import { HANDLED_ELSEWHERE_REASON, HANDLED_ELSEWHERE_TEXT, handledElsewhereReason, isHandledElsewhere } from '@/lib/pending-operations/handled-elsewhere'
 import { AVTAL_ACCEPTED_PREFIX, KONTROLL_WARNINGS_CONFIRMED } from '@/lib/bokslut/arsredovisning/bolagsverket-filing-types'
 import { matchedRuleId, walkDecisionOf, walkStreak } from '@/lib/pending-operations/walk-streak'
 import {
@@ -199,10 +200,13 @@ const REGISTER_BOOKED_BULK_KEYS = {
 // fixable-refusals.ts (the list of codes lives there; the words live here).
 // The toast says the refusal's own sentence (it names the numbers) unless
 // noteInToast: Skatteverket's "Sessionen har gått ut. Logga in med BankID
-// igen." names neither Skatteverket nor where to log in, and the unfinished
+// igen." names neither Skatteverket nor where to log in, the unfinished
 // SIE import's registry sentence ends "Försök sedan igen.", where here the
-// way on is approving the same proposal again.
+// way on is approving the same proposal again, and NO_OPEN_PERIOD_FOR_DATE's
+// registry sentence speaks of "det valda datumet", where for a salary
+// booking no date was chosen: it is the run's utbetalningsdag.
 const FIXABLE_REFUSAL_COPY: Record<string, { note: string; link: string; noteInToast?: boolean }> = {
+  NO_OPEN_PERIOD_FOR_DATE: { note: 'refusal_fix_salary_fiscal_year', link: 'refusal_fix_fiscal_years_link', noteInToast: true },
   SKATTEVERKET_NOT_CONNECTED: { note: 'refusal_fix_skatteverket', link: 'refusal_fix_skatteverket_link', noteInToast: true },
   INVOICE_NUMBER_SERIES_BEHIND: { note: 'refusal_fix_invoice_series', link: 'refusal_fix_invoicing_link' },
   INVOICE_SEND_PAYMENT_ACCOUNT_MISSING: { note: 'refusal_fix_payment_details', link: 'refusal_fix_invoicing_link' },
@@ -252,33 +256,6 @@ const DAILY_BATCH_DIALOG: Record<DailyBatchType, ComponentType<ComponentProps<ty
   reminder_daily_batch: ReminderBatchDialog,
 }
 
-// The lock that stops a waiting proposal's approval, attached to
-// preview_data by the list route when the date the approval posts on is
-// locked now (StagedPeriodLock, lib/pending-operations/period-lock.ts). Read
-// on every list load, never stored: unlocking makes the proposal approvable.
-interface PeriodStatusShape {
-  period_id: string | null
-  status: 'open' | 'locked' | 'closed'
-  /** The company lock date ("låst t.o.m."); null when the year's own lock or closing stops it. */
-  lock_date: string | null
-  /** The date the approval would post on. */
-  date: string | null
-}
-
-function getPeriodStatus(op: PendingOperation): PeriodStatusShape | null {
-  const raw = (op.preview_data as Record<string, unknown>)?.period_status
-  if (!raw || typeof raw !== 'object') return null
-  const obj = raw as Record<string, unknown>
-  const status = obj.status
-  if (status !== 'open' && status !== 'locked' && status !== 'closed') return null
-  return {
-    period_id: typeof obj.period_id === 'string' ? obj.period_id : null,
-    status,
-    lock_date: typeof obj.lock_date === 'string' ? obj.lock_date : null,
-    date: typeof obj.date === 'string' ? obj.date : null,
-  }
-}
-
 /** Why a proposal in a locked or closed period cannot be approved, as its row's one line. */
 function periodLockRowText(
   period: PeriodStatusShape,
@@ -300,7 +277,7 @@ function isBulkSelectable(op: PendingOperation): boolean {
   if (op.status !== 'pending') return false
   if (missingFields(op).length > 0) return false
   if (op.risk_level === 'high' && sharedAcknowledgmentGroup(op) == null) return false
-  const period = getPeriodStatus(op)
+  const period = periodStatusOf(op)
   return !(period && period.status !== 'open')
 }
 
@@ -343,41 +320,6 @@ const LIST_PAGE_SIZE = 50
 const PENDING_API_MAX_LIMIT = 100
 
 /**
- * Human origin line for a staged operation. Many reviewers never used the AI
- * chat themselves (a colleague or consultant did), so the raw actor_label is
- * not enough context: name the agent and the person it worked for ("Claude
- * åt Jonas Ek", lib/attribution), never the credential it came through.
- * A connector arrives as actor_type='mcp_oauth' (api_key on rows staged before
- * 2026-11-01) with its client's label; op.user_id is the person (a service
- * account's sponsor, whoever chatted).
- */
-function originLabel(
-  op: PendingOperation,
-  t: (key: string, values?: Record<string, string>) => string,
-  attribute: (actor: ActorRef, options?: AttributionOptions) => string,
-): string | null {
-  switch (op.actor_type) {
-    case 'agent_chat':
-    case 'mcp_oauth':
-    case 'api_key':
-    case 'service_account':
-      return t('origin_agent', {
-        who: attribute({ actorType: op.actor_type, actorLabel: op.actor_label, userId: op.user_id }, { inline: true }),
-      })
-    case 'cron':
-      return t('origin_cron')
-    // A suggestion a detector staged on its own (lib/suggestions), or the
-    // inbox's ready proposal from its reading of the document or from a mailed
-    // SIE file.
-    case 'system':
-      if (isInboxMailProposal(op)) return t('origin_inbox_mail')
-      return isInboxProposal(op) ? t('origin_inbox_reading') : t('origin_system')
-    default:
-      return null
-  }
-}
-
-/**
  * failed_partial rows (issue #842): the executor posted an irreversible
  * voucher/credit note and then failed a later step. The dispatcher persisted
  * the ids of what WAS posted in result_data.posted_ids; render them so the
@@ -403,6 +345,18 @@ function failedPartialText(op: PendingOperation, t: (key: string, values?: Recor
   return recovery?.evidence === 'reconciliation_pairs_partly_linked' && typeof linked === 'number' && typeof total === 'number'
     ? t('failed_partial_links_detail', { linked, total })
     : t('failed_partial_detail')
+}
+
+/**
+ * What an 'unknown' row says. The stuck-approval sweep names the verifikat
+ * posted while the approval ran that carry what the voucher was staged with:
+ * the person checks those before anything is staged again.
+ */
+function unknownText(op: PendingOperation, t: (key: string, values?: Record<string, string>) => string): string {
+  const posted = (op.result_data as { recovery?: { matching_verifikat?: Array<{ voucher: string }> } } | null)
+    ?.recovery?.matching_verifikat
+  const vouchers = (posted ?? []).map((entry) => entry.voucher)
+  return vouchers.length > 0 ? t('unknown_voucher_detail', { vouchers: vouchers.join(', ') }) : t('unknown_detail')
 }
 
 function formatRelativeTime(dateStr: string, t: (key: string, values?: Record<string, number>) => string): string {
@@ -521,6 +475,7 @@ function stagedDay(op: PendingOperation): string {
 
 export default function PendingOperationsPage() {
   const t = useTranslations('pending')
+  const tHem = useTranslations('hem')
   // A proposal's title in the viewer's language (lib/pending-operations/staged-title.ts).
   const proposalTitle = useProposalTitle()
   const tCollections = useTranslations('collections')
@@ -657,7 +612,7 @@ export default function PendingOperationsPage() {
   const [isRejecting, setIsRejecting] = useState(false)
   // An approved Skatteverket filing is locked there, not filed: its BankID
   // signing link opens in a dialog right after the approval (crm#1478).
-  const [signingPrompt, setSigningPrompt] = useState<{ title: string; url: string } | null>(null)
+  const [signingPrompt, setSigningPrompt] = useState<SigningPrompt | null>(null)
   // An approval refused for something the person fixes around the proposal:
   // the proposal is still pending. The row says what to fix (by refusal
   // code) until the approval goes through; a create_voucher refused for its
@@ -707,7 +662,7 @@ export default function PendingOperationsPage() {
         setReviewGone(false)
         setReviewId(id)
       } else {
-        router.push(`/pending/${id}`)
+        router.push(proposalReviewHref(id))
       }
     }
     window.addEventListener(SHOW_PROPOSAL_EVENT, onShow)
@@ -1024,11 +979,9 @@ export default function PendingOperationsPage() {
           : {}),
       })
       const json = await res.json().catch(() => ({}))
+      // The chart read again, the tab guard told of a batch a company switch stopped (approval-outcome.tsx).
+      afterCommitAnswer(op, json)
       const code = json?.error?.code
-      // A batch a company switch in another tab stopped (bulk_send_invoices),
-      // part-way or before anything went out: the tab guard checks which
-      // company is active and raises its dialog, as for the bulk approval.
-      noteActiveCompanyChanged(json?.data?.stopped ?? code)
       // Already approved (another tab, or a second click), rejected, or being
       // approved right now: nothing ran and nothing failed. Say that, not
       // "Misslyckades", and let the row go.
@@ -1055,31 +1008,9 @@ export default function PendingOperationsPage() {
       // `{ error: { code, message } }` envelope (the latter would otherwise
       // toast "[object Object]") and never surfaces raw English.
       if (!res.ok) throw new Error(getErrorMessage(json, { statusCode: res.status }))
-      // A batch send answers per draft (commitBulkSendInvoices): the row
-      // leaving the list says the batch ran, so the drafts that did not go
-      // out are said here, or nobody would know.
-      const sendSummary = op.operation_type === 'bulk_send_invoices' ? json.data?.summary : undefined
-      if (typeof sendSummary?.failed === 'number' && sendSummary.failed > 0) {
-        toast({
-          title: t('bulk_send_partial_title'),
-          description: [
-            t('bulk_send_partial_description', {
-              sent: typeof sendSummary.sent === 'number' ? sendSummary.sent : 0,
-              failed: sendSummary.failed,
-            }),
-            ...bulkSendFailureLines(op.preview_data, json.data?.results, {
-              amount: (total, currency) => formatCurrency(total, currency),
-              reason: (error) => getErrorMessage(error, { context: 'invoice' }),
-            }),
-            sendSummary.failed > BULK_SEND_FAILURES_NAMED
-              ? t('bulk_send_failed_more', { count: sendSummary.failed - BULK_SEND_FAILURES_NAMED })
-              : '',
-          ]
-            .filter(Boolean)
-            .join(' '),
-          variant: 'destructive',
-        })
-      }
+      // A batch send that left drafts unsent says which, or nobody would know.
+      const partial = bulkSendPartialToast(op, json.data, t)
+      if (partial) toast(partial)
       // The row leaving the list is the confirmation: no "Godkänd" toast. One
       // opened top-right, over the next row's Godkänn and Avvisa, and a
       // pointer resting there paused its timer, so approving rows in a row
@@ -1213,6 +1144,9 @@ export default function PendingOperationsPage() {
       onProgress: (done, total) => setBulkProgress({ done, total }),
     })
 
+    const approved = new Set(ids)
+    refreshChartAfter(operations.filter((op) => approved.has(op.id)))
+
     const counts = countBulkResults(results)
     const parts = BULK_SUMMARY_KEYS.filter(([status]) => counts[status] > 0).map(([status, key]) =>
       t(key, { count: counts[status] }),
@@ -1287,16 +1221,18 @@ export default function PendingOperationsPage() {
       : waitingApart.length > 0
         ? {
             action: (
-              <ToastAction altText={t('review_one_by_one')} onClick={() => router.push(`/pending/${waitingApart[0]!.id}`)}>
+              <ToastAction altText={t('review_one_by_one')} onClick={() => router.push(proposalReviewHref(waitingApart[0]!.id))}>
                 {t('review_one_by_one')}
               </ToastAction>
             ),
           }
         : {}
+    const unclearPayslips = results.reduce((sum, r) => sum + (r.unconfirmed_payslips ?? 0), 0)
     toast({
       title: undone.length > 0 ? t('bulk_partial_title') : t('bulk_done_title'),
       description: [
         parts.join(', '),
+        unclearPayslips > 0 ? t('payslips_unclear_description', { count: unclearPayslips }) : null,
         committedInvoiceDrafts && invoiceDraftsCtaUseful ? t('bulk_invoice_drafts_hint') : null,
         undone.length > 0 ? t('bulk_undone_on_rows') : null,
         waitingApartLine,
@@ -1682,7 +1618,7 @@ export default function PendingOperationsPage() {
   const detailOp = detailOpId
     ? filteredOperations.find((op) => op.id === detailOpId) ?? null
     : null
-  const detailPeriod = detailOp ? getPeriodStatus(detailOp) : null
+  const detailPeriod = detailOp ? periodStatusOf(detailOp) : null
   const detailPeriodLocked = detailPeriod != null && detailPeriod.status !== 'open'
   const detailConversationId = detailOp?.agent_metadata?.conversation_id ?? null
   // The open daily batch's own review dialog (the same props for each).
@@ -1726,7 +1662,7 @@ export default function PendingOperationsPage() {
   }
   const reviewPrimaryOf = (op: PendingOperation): ReviewPrimary => {
     const batchType = dailyBatchTypeOf(op.operation_type)
-    const period = getPeriodStatus(op)
+    const period = periodStatusOf(op)
     const locked = period != null && period.status !== 'open'
     return {
       // After a request that got no answer, the same approval is a retry.
@@ -1759,7 +1695,7 @@ export default function PendingOperationsPage() {
   const reviewQueueKey = reviewMode ? filteredOperations.map((op) => op.id).join(',') : ''
   const reviewOp = reviewMode && reviewId ? filteredOperations.find((op) => op.id === reviewId) ?? null : null
   const reviewPosition = stepPosition(reviewQueueKey ? reviewQueueKey.split(',') : [], reviewOp?.id ?? null)
-  const reviewPeriod = reviewOp ? getPeriodStatus(reviewOp) : null
+  const reviewPeriod = reviewOp ? periodStatusOf(reviewOp) : null
   const reviewGate = useReviewGate(reviewOp, consequenceOf(reviewOp))
   // A locked or closed period stops the approval: the bar says so in place of
   // the consequence sentence, which would promise a booking that cannot happen.
@@ -1892,7 +1828,7 @@ export default function PendingOperationsPage() {
               <span className="flex items-center gap-2">
                 {/* The walk through the queue, one proposal on the review template at a time. */}
                 <Button size="toolbar" variant="outline" asChild>
-                  <Link href={`/pending/${filteredOperations[0].id}`}>{t('review_one_by_one')}</Link>
+                  <Link href={proposalReviewHref(filteredOperations[0].id)}>{t('review_one_by_one')}</Link>
                 </Button>
                 {bulkEligible.length > 0 &&
                   topApproveButton(t('approve_proposals', { count: bulkEligible.length }), () => {
@@ -1954,7 +1890,7 @@ export default function PendingOperationsPage() {
                         </Button>
                       ) : (
                         <Button variant="ghost" asChild>
-                          <Link href={`/pending/${op.id}`}>{tCommon('open')}</Link>
+                          <Link href={proposalReviewHref(op.id)}>{tCommon('open')}</Link>
                         </Button>
                       )}
                       <Button variant="ghost" disabled={!canWrite || isRejecting} title={lockedTitle} onClick={() => openReasons(op)}>
@@ -2175,12 +2111,14 @@ export default function PendingOperationsPage() {
           <LoadError title={t('load_failed_title')} onRetry={() => void fetchOperations()} />
         ) : filteredOperations.length === 0 ? (
           activeTab === 'pending' ? (
-            /* Concept empty state: the queue is the good news. */
+            /* The queue is the good news; what else waits is on Hem. */
             <EmptyState
               tone="done"
               icon={CheckIcon}
               title={t('empty_pending_title')}
               description={t('empty_pending_description')}
+              actionLabel={tHem('back_home')}
+              actionHref={HEM_HREF}
             />
           ) : (
             <DataListEmpty
@@ -2192,7 +2130,7 @@ export default function PendingOperationsPage() {
         ) : (
           <div className="stagger-enter">
             {filteredOperations.map((op) => {
-              const period = getPeriodStatus(op)
+              const period = periodStatusOf(op)
               const periodLocked = period != null && period.status !== 'open'
               // The same stop as the review's Godkänn: a required field is missing.
               const rowMissing = missingFields(op).map((label) => factLabelText(label, t))
@@ -2250,7 +2188,9 @@ export default function PendingOperationsPage() {
                       <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{t('badge_approved')}</span>
                     ) : isHandledElsewhere(op) ? (
                       // Closed by the system, nobody's verdict: muted text like the normal outcome.
-                      <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{t('badge_handled_elsewhere')}</span>
+                      <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">
+                        {t(HANDLED_ELSEWHERE_TEXT[handledElsewhereReason(op) ?? HANDLED_ELSEWHERE_REASON].badge)}
+                      </span>
                     ) : (
                       <Badge
                         variant={
@@ -2292,7 +2232,7 @@ export default function PendingOperationsPage() {
                         </p>
                       )}
                       {op.status === 'unknown' && (
-                        <p className="mt-1 text-xs text-muted-foreground">{t('unknown_detail')}</p>
+                        <p className="mt-1 text-xs text-muted-foreground">{unknownText(op, t)}</p>
                       )}
                       {/* Closed by a refused approval, nobody's verdict: why,
                           in words for a person. data-ph-mask: may name a
@@ -2578,7 +2518,9 @@ export default function PendingOperationsPage() {
                     detailOp.status === 'pending' ? undefined : (
                       <div className="space-y-2 text-[13px]">
                         {isHandledElsewhere(detailOp) && (
-                          <p className="text-muted-foreground">{t('handled_elsewhere_detail')}</p>
+                          <p className="text-muted-foreground">
+                            {t(HANDLED_ELSEWHERE_TEXT[handledElsewhereReason(detailOp) ?? HANDLED_ELSEWHERE_REASON].detail)}
+                          </p>
                         )}
                         {detailOp.status === 'rejected' && detailOp.rejection_category && detailOp.rejection_category !== 'expired' && !isHandledElsewhere(detailOp) && (
                           <p className="break-words text-muted-foreground" data-ph-mask="">
@@ -2601,7 +2543,7 @@ export default function PendingOperationsPage() {
                           </p>
                         )}
                         {detailOp.status === 'unknown' && (
-                          <p className="text-muted-foreground">{t('unknown_detail')}</p>
+                          <p className="text-muted-foreground">{unknownText(detailOp, t)}</p>
                         )}
                       </div>
                     )
@@ -2674,20 +2616,8 @@ export default function PendingOperationsPage() {
         />
       )}
 
-      {/* After approving a Skatteverket filing: the declaration is locked
-          there and filed only once someone signs with BankID (crm#1478). */}
-      <Dialog open={signingPrompt != null} onOpenChange={(open) => { if (!open) setSigningPrompt(null) }}>
-        <DialogContent size="confirm">
-          <DialogHeader>
-            <DialogTitle>{tSigning('sign_action')}</DialogTitle>
-            <DialogDescription data-ph-mask="">{signingPrompt?.title}</DialogDescription>
-          </DialogHeader>
-          {signingPrompt && <SigningStep url={signingPrompt.url} />}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSigningPrompt(null)}>{tCommon('close')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* After approving a Skatteverket filing: signed with BankID before it is filed (approval-outcome.tsx). */}
+      <SigningPromptDialog prompt={signingPrompt} onClose={() => setSigningPrompt(null)} />
 
       {/* A possible duplicate stopped an approval: the proposal waits while
           the person matches the bank row to the verifikat that is already

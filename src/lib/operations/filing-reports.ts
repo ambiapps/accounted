@@ -177,7 +177,7 @@ export const reportsInk2 = defineOperation({
       'Only for aktiebolag and ekonomisk förening: another legal form answers 400 TAX_DECL_INK2_WRONG_LEGAL_FORM.',
       'Amounts are whole kronor as Skatteverket takes them; codes with no amount are 0.',
       'Run it after the year-end closing: before bokslut the tax (8910) and bokslutsdispositioner are missing, and warnings say so.',
-      'ink2s is not the whole INK2S. Computed: 7650/7750 (4.1/4.2), 7651 (4.3a), 7652 (4.3b, write-downs of financial assets), 7653 (4.3c), 7753 (4.5b, dividends) and 7754 (4.5c) from the year-end adjustments, 7673 (4.6d, the 6 % or 4 % uppräkning on periodiseringsfonder set aside before 2021 and återförda this year, oldest first; 0 with a warning when a fond names no year or its year cannot be told), 7654 (4.6a, schablonintäkt on the opening periodiseringsfonder: statslåneräntan of 30 November the year before the calendar year the räkenskapsår ends in, at least 0.5 %, times whole months / 12, so brutet, short and long years are covered; a year that starts or ends mid-month, or whose rate is not published yet, gets 0 with a warning naming the opening fonder), 7666/7765 (4.9), 7763 (4.14a), 7671/7672 (4.14b/4.14c) and 7670/7770 (4.15/4.16). 7763 is the deficit saved in the year-end flow or, with an underskottsregister row, the whole deficit brought forward, with the beloppsspärr on 7671 and the koncernbidragsspärr on 7672 (also in INK2 7114, point 1.2); it is never read from last year\'s return: 0 means none was entered, not that none exists. The upplysningar about the årsredovisning (8040/8041 uppdragstagare, 8044/8045 revision) are the company\'s own answers from the year-end tax step: the SRU file carries the answered box of each pair and neither box of an unanswered one, with a warning. Every other INK2S row is neither computed nor in the SRU file. Filöverföring takes the whole return from the file, so a return that needs any of them is filed in Skatteverket\'s e-tjänst Inkomstdeklaration 2, 3 och 4 instead of uploading the SRU file.',
+      'ink2s is not the whole INK2S. Computed: 7650/7750 (4.1/4.2), 7651 (4.3a), 7652 (4.3b, write-downs of financial assets), 7653 (4.3c), 7753 (4.5b, dividends) and 7754 (4.5c) from the year-end adjustments, 7673 (4.6d, the 6 % or 4 % uppräkning on periodiseringsfonder set aside before 2021 and återförda this year, oldest first; 0 with a warning when a fond names no year or its year cannot be told), 7654 (4.6a, schablonintäkt on the opening periodiseringsfonder: statslåneräntan of 30 November the year before the calendar year the räkenskapsår ends in, at least 0.5 %, times whole months / 12, so brutet, short and long years are covered; a year that starts or ends mid-month, or whose rate is not published yet, gets 0 with a warning naming the opening fonder), 7755/7656 (4.7a/b, the booked vinst and förlust of the sales of aktier and andra delägarrätter, by the company\'s answer per sale: näringsbetingade andelar or kapitalplacering), 7658/7757 (4.7e/f, the taxable vinst and deductible förlust the company confirms), 7758/7660 (4.8a/c, a sold handelsbolagsandel), 7666/7765 (4.9), 7763 (4.14a), 7671/7672 (4.14b/4.14c) and 7670/7770 (4.15/4.16). shareSales lists each verifikat on a share-sale account (BAS 802x, 812x, 822x, 835x) with the answer; while a sale is unanswered or 4.7e/f are unconfirmed, sruBlockers names it and no SRU file is made (the answers are given on the INK2 page). 7763 is the deficit saved in the year-end flow or, with an underskottsregister row, the whole deficit brought forward, with the beloppsspärr on 7671 and the koncernbidragsspärr on 7672 (also in INK2 7114, point 1.2); it is never read from last year\'s return: 0 means none was entered, not that none exists. The upplysningar about the årsredovisning (8040/8041 uppdragstagare, 8044/8045 revision) are the company\'s own answers from the year-end tax step: the SRU file carries the answered box of each pair and neither box of an unanswered one, with a warning. Every other INK2S row is neither computed nor in the SRU file. Filöverföring takes the whole return from the file, so a return that needs any of them is filed in Skatteverket\'s e-tjänst Inkomstdeklaration 2, 3 och 4 instead of uploading the SRU file.',
       'A period id from another company answers 404 FISCAL_PERIOD_NOT_FOUND.',
     ],
     example: {
@@ -189,6 +189,8 @@ export const reportsInk2 = defineOperation({
           ink2r: { '7251': 250000, '7410': 1200000 },
           ink2s: { '7650': 146000, '7651': 38200, '7670': 184200 },
           totals: { totalAssets: 910000, totalEquityLiabilities: 910000, operatingResult: 190000, aretsResultat: 146000 },
+          resultWithOre: 145998.35,
+          resultNotInEquity: 0,
           warnings: [],
           sru_file: { download: '/api/v1/companies/…/reports/ink2/sru?period_id=7c2b…', content_type: 'application/zip', files: ['INFO.SRU', 'BLANKETTER.SRU'] },
         },
@@ -210,6 +212,12 @@ export const reportsInk2 = defineOperation({
         operatingResult: z.number(),
         aretsResultat: z.number(),
       }),
+      resultWithOre: z
+        .number()
+        .describe('Årets resultat in the books, with its öre: what the resultatavslut of a closed year must have put into fritt eget kapital (2090-2099). It lacks an account that no row takes, which sruBlockers then names. totals.aretsResultat is the filed figure, whose rows each drop their öre.'),
+      resultNotInEquity: z
+        .number()
+        .describe('How much of årets resultat is not moved to equity: all of it before the bokslut, 0 after. INK2R lacks it, totals.totalEquityLiabilities has it added.'),
       companyInfo: CompanyInfo,
       warnings: z.array(z.string()),
       sru_file: SruFileRef,
@@ -262,6 +270,7 @@ export const reportsNeBilaga = defineOperation({
         data: {
           fiscalYear: { fiscal_period_id: '7c2b…', name: '2025', start: '2025-01-01', end: '2025-12-31', isClosed: true },
           rutor: { R1: 480000, R2: 0, R3: 0, R4: 0, R5: 120000, R6: 95000, R7: 0, R8: 0, R9: 0, R10: 12000, R11: 253000 },
+          resultWithOre: 252998.4,
           balans: { B4: 36000, B7: 40000, B9: 210000, B10: 238000, B16: 48000 },
           companyInfo: { companyName: 'Anna Svensson Konsult', orgNumber: '19800101-XXXX', entityType: 'enskild_firma', addressLine1: null, postalCode: null, city: null, email: null },
           warnings: [],
@@ -276,6 +285,7 @@ export const reportsNeBilaga = defineOperation({
     .object({
       fiscalYear: FiscalYear,
       rutor: z.record(z.string(), z.number()),
+      resultWithOre: z.number().describe('R11 with the öre that R1-R10 each drop.'),
       balans: z.record(z.string(), z.number()),
       breakdown: Breakdown,
       companyInfo: CompanyInfo,
@@ -363,6 +373,7 @@ export const reportsInk3 = defineOperation({
       'A field with needsInput true has no final figure yet: a shared or unclassified account feeds it. The treatments and overrides are set in the app, not over v1 or MCP.',
       'allmannyttig null means the company has not stated it; INK3SUF is left out of filing until it says yes.',
       'complete stays false for an allmännyttig förening until INK3SUF names at least one ändamål enligt stadgarna.',
+      'A non-empty blockers list says what to put right before anything is filed: the INK3R does not tie to the books (correct the entries, accounts or overrides), or something is left to fill in (complete is then false). The same sentences come first in warnings.',
       'Amounts are whole kronor with öre dropped.',
     ],
     example: {
@@ -376,7 +387,9 @@ export const reportsInk3 = defineOperation({
           blanketter: ['INK3R', 'INK3S', 'INK3SUF'],
           filing: { '8640': 42000, '8650': 42000, '8653': 120000, '8673': 120000, '8663': 18000, '8685': 9000, '8686': 9000, '8695': 9000, '8822': 'X' },
           totals: { totalAssets: 310000, totalEquityLiabilities: 310000, bookkeepingResult: 18000, taxableResult: 9000, taxableSurplus: 9000 },
+          resultNotInEquity: 0,
           complete: true,
+          blockers: [],
           warnings: [],
         },
         meta: META,
@@ -427,7 +440,13 @@ export const reportsInk3 = defineOperation({
         taxableResult: z.number(),
         taxableSurplus: z.number(),
       }),
+      resultNotInEquity: z
+        .number()
+        .describe('How much of årets resultat is not moved to equity: all of it before the bokslut, 0 after. INK3R lacks it, totals.totalEquityLiabilities has it added.'),
       complete: z.boolean(),
+      blockers: z
+        .array(z.string())
+        .describe('What to put right before anything is filed, in Swedish: the INK3R does not tie to the books, or something is left to fill in. Empty when there is nothing. Also first in warnings.'),
       warnings: z.array(z.string()),
     })
     .loose(),

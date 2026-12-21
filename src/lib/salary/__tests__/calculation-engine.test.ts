@@ -187,6 +187,74 @@ describe('calculateSalary', () => {
     expect(result.grossSalary).toBe(40000) // 250 * 160
   })
 
+  it('rounds an hourly salary that lands on an exact half öre up', () => {
+    // 150,45 kr × 0,5 h is exactly 75,225 kr. The naive Math.round(x * 100) / 100
+    // gave 75,22 because the double nearest 75,225 sits just below it.
+    const result = calculateSalary(
+      makeBasicInput({
+        salaryType: 'hourly',
+        monthlySalary: 0,
+        hourlyRate: 150.45,
+        hoursWorked: 0.5,
+      }),
+      config2026,
+      emptyTaxRates
+    )
+
+    expect(result.grossSalary).toBe(75.23)
+  })
+
+  it('rounds an hourly salary on the exact product, not on its float', () => {
+    // 150,45 kr × 1,5 h is exactly 225,675 kr, but the float product is
+    // 225,67499999999998: rounding the float gave 225,67.
+    const result = calculateSalary(
+      makeBasicInput({
+        salaryType: 'hourly',
+        monthlySalary: 0,
+        hourlyRate: 150.45,
+        hoursWorked: 1.5,
+      }),
+      config2026,
+      emptyTaxRates
+    )
+
+    expect(result.grossSalary).toBe(225.68)
+  })
+
+  it('rounds arbetsgivaravgifter on the exact product, not on its float', () => {
+    // 20 675 kr × 31,42 % is exactly 6 496,085 kr, but the float product is
+    // 6 496,084999999999: rounding the float gave 6 496,08.
+    const result = calculateSalary(makeBasicInput({ monthlySalary: 20675 }), config2026, emptyTaxRates)
+
+    expect(result.grossSalary).toBe(20675)
+    expect(result.avgifterAmount).toBe(6496.09)
+  })
+
+  it('rounds the standard part of the youth avgifter on the exact product', () => {
+    // 45 675 kr for a 20-year-old: 25 000 × 20,81 % = 5 202,50 and
+    // 20 675 × 31,42 % = 6 496,085 exactly (the float gives 6 496,084999…).
+    const result = calculateSalary(
+      makeBasicInput({ monthlySalary: 45675, personnummer: 'mock_born_2005', paymentDate: '2026-05-25' }),
+      config2026,
+      emptyTaxRates
+    )
+
+    expect(result.avgifterCategory).toBe('youth')
+    expect(result.avgifterAmount).toBe(11698.59)
+  })
+
+  it('rounds the vacation accrual on the exact product', () => {
+    // 20 000,30 kr × 15 % is exactly 3 000,045 kr; the float product is
+    // 3 000,0449999999996, which both the naive form and roundOre took to 3 000,04.
+    const result = calculateSalary(
+      makeBasicInput({ monthlySalary: 20000.3, vacationPayRate: 0.15 }),
+      config2026,
+      emptyTaxRates
+    )
+
+    expect(result.vacationAccrual).toBe(3000.05)
+  })
+
   it('applies sidoinkomst flat 30%', () => {
     const result = calculateSalary(
       makeBasicInput({ isSidoinkomst: true }),
@@ -2810,5 +2878,42 @@ describe('procentregeln base with absence (Semesterlagen 16 b §, #60 C)', () =>
       expect(without).toEqual(omitted)
       expect(without.vacationAccrual).toBe(2880)
     })
+  })
+})
+
+describe('calculateSalary: idrottsersättning', () => {
+  const sports = (overrides = {}) =>
+    calculateSalary(makeBasicInput({ sportsCompensation: true, ...overrides }), config2026, emptyTaxRates)
+
+  it('takes no tax and no avgifter, and names why in the breakdown', () => {
+    const result = sports({ monthlySalary: 5000 })
+    expect(result).toMatchObject({
+      grossSalary: 5000,
+      taxWithheld: 0,
+      netSalary: 5000,
+      avgifterRate: 0,
+      avgifterBasis: 0,
+      avgifterAmount: 0,
+      avgifterCategory: 'sports_compensation',
+      vacationAccrualAvgifter: 0,
+    })
+    expect(result.steps.map((step) => step.label)).toContain('Skatteavdrag (idrottsersättning)')
+  })
+
+  it.each([
+    ['sidoinkomst', { isSidoinkomst: true }],
+    ['an unverified skattsedel', { fSkattStatus: 'not_verified' }],
+    ['jämkning', { jamkningPercentage: 20, jamkningValidFrom: '2026-01-01', jamkningValidTo: '2026-12-31' }],
+    ['an extra skatteavdrag', { extraTaxAmount: 500 }],
+  ])('takes no tax with %s either', (_name, overrides) => {
+    expect(sports(overrides)).toMatchObject({ taxWithheld: 0, avgifterAmount: 0, avgifterCategory: 'sports_compensation' })
+  })
+
+  it('leaves F-skatt as it was', () => {
+    expect(sports({ fSkattStatus: 'f_skatt' }).avgifterCategory).toBe('exempt')
+  })
+
+  it('needs no readable personnummer: the age decides nothing', () => {
+    expect(sports({ personnummer: 'mock_unreadable' }).personnummerUnreadable).toBe(false)
   })
 })

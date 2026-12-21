@@ -27,6 +27,12 @@ import { describe, it, expect, vi } from 'vitest'
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
+
 vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(),
   createServiceClient: vi.fn(),
@@ -177,6 +183,7 @@ vi.mock('@/lib/bokslut/arsredovisning/version-service', async (importOriginal) =
 })
 
 import { tools, isStagingTool, STAGE_BRIDGE_TARGETS } from '../server'
+import { addMonthsIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { createServiceClient } from '@/lib/supabase/server'
 import { makeCompanySettings, makeCustomer, makeInvoice } from '@/tests/helpers'
 import { registerPeppolTransport } from '@/lib/invoices/peppol-transport'
@@ -343,6 +350,10 @@ const READ_ONLY_RPCS = new Set([
   // The live bank payments of utlägg (migration 20261213235400): STABLE SQL,
   // the payout, delete and payslip previews read which claims a payment holds.
   'expense_claim_bank_payments',
+  // Whether a card expense may be linked to a verifikat booked by hand
+  // (migration 20261214113517): STABLE, the gnubok_link_spend_item_to_voucher
+  // preview reads it; link_spend_item_to_entry runs at approval.
+  'spend_item_link_verdict',
 ])
 
 /**
@@ -782,6 +793,9 @@ const K3_TRANSITION = {
   journal_entry: null,
 }
 
+/** The salary run a register write meets: a draft whose own month is its window. */
+const MARCH_DRAFT = { status: 'draft', period_year: 2026, period_month: 3, deviation_period_start: null, deviation_period_end: null }
+
 const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // Kapital och utdelning (Bolaget, generated only while BOLAGET_COMPANY_IDS
   // names a company): an aktiebolag whose aktiebok holds one owner of 1 000
@@ -1197,7 +1211,9 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       'kontantmetod_cutoff_entries',
       'counterparty_setoffs',
       'supplier_payment_batch_items',
+      'supplier_invoice_provider_handoffs',
       'payment_match_log',
+      'journal_entries',
     ],
   },
   // Uncredit: a credited original whose live credit note has a posted
@@ -1484,7 +1500,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       'rpc:company_capability_grant_rows': { expires_at: null },
       cash_accounts: { iban: 'SE3550000000054910000003', currency: 'SEK', name: 'Företagskonto', enabled: true, bank_connection: { bank_name: 'SEB' } },
       supplier_invoices: {
-        status: 'approved', approved_at: '2026-08-01T10:00:00Z', due_date: '2099-08-20', remaining_amount: 737.5, currency: 'SEK',
+        status: 'approved', approved_at: '2026-08-01T10:00:00Z', due_date: addMonthsIso(todayIsoStockholm(), 6), remaining_amount: 737.5, currency: 'SEK',
         is_credit_note: false, payment_reference: null, supplier_invoice_number: 'CD3014794407', supplier_id: SOME_UUID,
         payee_bankgiro: null, payee_plusgiro: null, payee_clearing: null, payee_account: null,
       },
@@ -1500,7 +1516,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     rows: {
       'rpc:company_capability_grant_rows': { expires_at: null },
       cash_accounts: { iban: 'SE3550000000054910000003', currency: 'SEK', name: 'Företagskonto', enabled: true, bank_connection: { bank_name: 'SEB' } },
-      salary_runs: { status: 'approved', period_year: 2099, period_month: 11, payment_date: '2099-11-25', payment_file_generated_at: null, corrects_run_id: null },
+      salary_runs: { status: 'approved', period_year: 2099, period_month: 11, payment_date: addMonthsIso(todayIsoStockholm(), 6), payment_file_generated_at: null, corrects_run_id: null },
       salary_run_employees: {
         employee_id: SOME_UUID, net_salary: 21500.5, tax_withheld: 6000, tax_withheld_override: null,
         employee: { first_name: 'Anna', last_name: 'Andersson', clearing_number: '6000', bank_account_number: '123456789' },
@@ -1744,7 +1760,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // No registered record holds the document either (lib/documents/deletion.ts reads these pins).
   gnubok_delete_document: {
     rows: { document_attachments: { file_name: 'kvitto.pdf', journal_entry_id: null } },
-    empty: ['supplier_invoices', 'expense_claims', 'transactions', 'invoice_inbox_items', 'signing_requests'],
+    empty: ['supplier_invoices', 'expense_claims', 'transactions', 'invoice_inbox_items', 'signing_requests', 'employee_expense_reports'],
   },
   // An archived document with no type yet (crm#2016): the dry run reads its row only.
   gnubok_set_document_type: {
@@ -1956,7 +1972,9 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // Payroll over MCP, employee setup: valid hours, a car förmån with its
   // monthly value, a union fee deduction (recurring lines are deductions and
   // carry a negative amount), and one field to patch on each update.
-  gnubok_set_worked_days: { args: { days: [{ work_date: '2026-03-02', hours: 8 }] } },
+  gnubok_set_worked_days: { args: { days: [{ work_date: '2026-03-02', hours: 8 }] }, rows: { salary_runs: MARCH_DRAFT } },
+  gnubok_delete_worked_days: { rows: { salary_runs: MARCH_DRAFT } },
+  gnubok_delete_absence: { rows: { salary_runs: MARCH_DRAFT } },
   gnubok_add_employee_benefit: {
     args: { benefit_type: 'car', description: 'Bilförmån', monthly_value: 3500, valid_from: '2026-01-01' },
   },
@@ -1986,7 +2004,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     empty: ['salary_runs', 'salary_pay_inputs'],
   },
   // A source's pay inputs in a window that no payslip line names.
-  gnubok_delete_pay_inputs: { empty: ['salary_line_items'] },
+  gnubok_delete_pay_inputs: { rows: { salary_runs: MARCH_DRAFT }, empty: ['salary_line_items'] },
   // An OB rule for everyone at kronor per hour: no named employee to check.
   gnubok_create_premium_rule: {
     args: {
@@ -2282,6 +2300,16 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       chart_of_accounts: { account_number: '6110', is_active: true, default_vat_treatment: 'standard_25' },
       fiscal_periods: { ...FISCAL_YEAR_2026, locked_at: null },
       company_settings: { bookkeeping_locked_through: null, vat_registered: true, dimensions_enabled: false },
+    },
+  },
+  // Kortköp, a verifikat booked by hand: an expense in review with no
+  // receipt, and the rules allow the verifikat; the preview reads them, the
+  // link is written on approval.
+  gnubok_link_spend_item_to_voucher: {
+    rows: {
+      spend_items: { raw_sha256: 'a'.repeat(64), journal_entry_id: null, document_ids: [], amount: 625, currency: 'SEK' },
+      'rpc:spend_item_link_verdict': { verdict: 'ok', current_entry_id: null, storno_entry_id: null, amount_matches: true },
+      journal_entries: { voucher_series: 'A', voucher_number: 43, entry_date: '2026-01-16', description: 'Kundlunch' },
     },
   },
   // Kortköp accounts: the connection exists and the chart answers; the

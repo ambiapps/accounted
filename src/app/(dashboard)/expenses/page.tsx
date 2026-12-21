@@ -21,6 +21,7 @@ import {
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -51,6 +52,8 @@ import InboxDocumentPicker, { type AvailableInboxDoc } from '@/components/bookke
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
 import { FriskvardAllowanceNote } from '@/components/expenses/FriskvardAllowanceNote'
+import { EmployeeExpenseReportsPanel } from '@/components/expenses/EmployeeExpenseReportsPanel'
+import { ExpenseSubmittersPanel } from '@/components/expenses/ExpenseSubmittersPanel'
 import { useAccounts, useBookingTemplates, useCompanySettings, useEmployees } from '@/lib/reference-data/hooks'
 import type { BookingTemplateWithUsage } from '@/lib/reference-data/fetchers'
 import { TemplateForm } from '@/components/settings/TemplateForm'
@@ -70,9 +73,10 @@ import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { formatCurrency, formatDate, formatAmount, formatRowAmount } from '@/lib/utils'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { ATTEST_COMMENT_MAX } from '@/lib/supplier-invoices/attest-policy'
 import { postDocumentForm, uploadViaSignedUrl } from '@/lib/documents/direct-upload'
 import { expenseClaimantKey, outstandingByClaimant as groupOutstandingByClaimant } from '@/lib/expenses/expense-payout-candidates'
-import { lastOwnerClaimantName } from '@/lib/expenses/payer'
+import { lastOwnerClaimantName, takesExpenseSubmitters } from '@/lib/expenses/payer'
 import { claimExpenseAccount, receiptCostSplit } from '@/lib/expenses/receipt-rows'
 import { readingRowsPerRate, type PartialReading } from '@/lib/supplier-invoices/reading-rate-rows'
 import {
@@ -115,6 +119,19 @@ interface ExpenseClaim {
   journal_entry_id: string | null
   document: { id: string; file_name: string | null } | null
   batch: { id: string; payout_date: string } | null
+  /**
+   * Where its attest stands for the signed-in user, where the attest policy
+   * attests utlägg (lib/supplier-invoices/expense-claim-attest.ts); null or
+   * left out: it needs none.
+   */
+  attest?: {
+    status: 'waiting' | 'attested' | 'rejected'
+    can_approve: boolean
+    can_reject: boolean
+    blocked: boolean
+    approvals_needed: number
+    rejection_comment: string | null
+  } | null
 }
 
 interface InboxOption {
@@ -208,6 +225,8 @@ export default function ExpenseClaimsPage() {
   const [inboxOptions, setInboxOptions] = useState<InboxOption[]>([])
   const [inboxLoaded, setInboxLoaded] = useState(false)
   const [payoutBatches, setPayoutBatches] = useState<PayoutBatch[]>([])
+  // A failed read of the booked payouts is not "none booked": the list says so, with a retry.
+  const [payoutsFailed, setPayoutsFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [statusFilter, setStatusFilter] = useState<'all' | 'registered' | 'paid'>('all')
@@ -223,6 +242,9 @@ export default function ExpenseClaimsPage() {
   const [deleting, setDeleting] = useState<ExpenseClaim | null>(null)
   /** Släpp: the claim whose executed bank payment an owner or admin lets its claims go. */
   const [releasing, setReleasing] = useState<ExpenseClaim | null>(null)
+  /** Neka: the claim whose attest the user rejects, with the comment the registrant reads. */
+  const [rejecting, setRejecting] = useState<ExpenseClaim | null>(null)
+  const [rejectComment, setRejectComment] = useState('')
 
   // Create form
   const [description, setDescription] = useState('')
@@ -338,9 +360,12 @@ export default function ExpenseClaimsPage() {
 
   const loadPayouts = useCallback(() => {
     fetch('/api/expense-claims/payouts')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json) => setPayoutBatches(json?.data ?? []))
-      .catch(() => {})
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`payouts read failed: ${res.status}`))))
+      .then((json) => {
+        setPayoutBatches(json?.data ?? [])
+        setPayoutsFailed(false)
+      })
+      .catch(() => setPayoutsFailed(true))
   }, [])
 
   useEffect(() => {
@@ -384,11 +409,12 @@ export default function ExpenseClaimsPage() {
   const selectedTotal = selectedClaims.reduce((sum, c) => sum + c.amount_sek, 0)
   const selectionValid =
     selectedClaims.length > 0 &&
-    new Set(selectedClaims.map(expenseClaimantKey)).size === 1 &&
-    new Set(selectedClaims.map((c) => c.liability_account)).size === 1
+    new Set(selectedClaims.map(expenseClaimantKey)).size === 1
   // An employee's claims can be paid through the bank, to the account on the
-  // employee card; an owner has no card (lib/expenses/bank-payment.ts).
-  const selectionPaysViaBank = selectionValid && selectedClaims.every((c) => c.employee_id !== null)
+  // employee card; an owner has no card (lib/expenses/bank-payment.ts). A
+  // claim that waits for its attest is not paid through the bank.
+  const selectionPaysViaBank =
+    selectionValid && selectedClaims.every((c) => c.employee_id !== null && (!c.attest || c.attest.status === 'attested'))
 
   useEffect(() => {
     if (!canWrite) return
@@ -641,7 +667,7 @@ export default function ExpenseClaimsPage() {
           if (aiRequestKey.current !== key) return
           setAiSuggestedIds(json?.data?.template_ids ?? [])
         })
-        .catch(() => {})
+        .catch(() => {}) // a suggestion only: on a failure the picker offers its plain list
         .finally(() => {
           if (aiRequestKey.current === key) setAiPending(false)
         })
@@ -1071,6 +1097,11 @@ export default function ExpenseClaimsPage() {
           description: getErrorMessage(result, { statusCode: res.status }),
           variant: 'destructive',
         })
+        // The claim was saved: it is in the list, to be taken out there, and never sent again from here.
+        if (result?.error?.code === 'EXPENSE_CLAIM_KEPT_UNREAD') {
+          resetCreate()
+          await load()
+        }
       }
     } catch {
       toast({ title: t('create_failed'), variant: 'destructive' })
@@ -1098,6 +1129,34 @@ export default function ExpenseClaimsPage() {
       }
     } catch {
       toast({ title: t('delete_failed'), variant: 'destructive' })
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleAttest(claim: ExpenseClaim, decision: 'approved' | 'rejected', comment?: string) {
+    setSubmitting(true)
+    try {
+      const res = await fetch(`/api/expense-claims/${claim.id}/attest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, comment: comment?.trim() || null }),
+      })
+      if (res.ok) {
+        toast({ title: t(decision === 'approved' ? 'attest_approved' : 'attest_rejected') })
+        setRejecting(null)
+        setRejectComment('')
+        await load()
+      } else {
+        const result = await res.json().catch(() => null)
+        toast({
+          title: t('attest_failed'),
+          description: getErrorMessage(result, { statusCode: res.status }),
+          variant: 'destructive',
+        })
+      }
+    } catch {
+      toast({ title: t('attest_failed'), variant: 'destructive' })
     } finally {
       setSubmitting(false)
     }
@@ -1187,6 +1246,8 @@ export default function ExpenseClaimsPage() {
           )
         }
       />
+
+      <EmployeeExpenseReportsPanel canWrite={canWrite} onDecided={() => void load()} />
 
       {outstandingByClaimant.length > 0 && (
         <div className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
@@ -1391,6 +1452,54 @@ export default function ExpenseClaimsPage() {
                       {formatDate(c.batch.payout_date)}
                     </span>
                   )}
+                  {/* Attest, where the policy attests utlägg, of a claim that
+                      awaits its payout: waiting and rejected are exceptions,
+                      attested reads as muted text. A claim already on a
+                      payslip or in a bank payment is past the gate. */}
+                  {/* ph-no-capture: the title carries the Neka's comment, and
+                      a recording keeps attributes as they are. */}
+                  {c.attest && c.awaits_payout && (
+                    <span
+                      className={`ph-no-capture ml-2 whitespace-nowrap text-xs ${c.attest.status === 'attested' ? 'text-muted-foreground' : c.attest.status === 'rejected' ? 'text-destructive' : 'text-attn'}`}
+                      title={c.attest.rejection_comment ?? undefined}
+                    >
+                      {t(
+                        c.attest.status === 'attested'
+                          ? 'attest_status_attested'
+                          : c.attest.status === 'rejected'
+                            ? 'attest_status_rejected'
+                            : c.attest.blocked
+                              ? 'attest_status_blocked'
+                              : 'attest_status_waiting',
+                      )}
+                    </span>
+                  )}
+                  {c.awaits_payout && c.attest?.can_approve && (
+                    <button
+                      type="button"
+                      className={`${QUIET_LINK_CLASS} ml-2`}
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleAttest(c, 'approved')
+                      }}
+                    >
+                      {t('attest_approve')}
+                    </button>
+                  )}
+                  {c.awaits_payout && c.attest?.can_reject && (
+                    <button
+                      type="button"
+                      className={`${QUIET_LINK_CLASS} ml-2`}
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setRejecting(c)
+                      }}
+                    >
+                      {t('attest_reject')}
+                    </button>
+                  )}
                 </td>
                 {/* One-line rows (convention 4): the original-currency amount
                     sits inline after the SEK amount instead of a second line. */}
@@ -1422,9 +1531,18 @@ export default function ExpenseClaimsPage() {
 
       {/* Booked payouts: each row is one bank transfer (skuld -> likvidkonto),
           so the list doubles as the transfer checklist after booking. */}
+      {payoutsFailed && payoutBatches.length === 0 && (
+        <div className="space-y-2 pt-4">
+          <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
+        </div>
+      )}
       {payoutBatches.length > 0 && (
         <div className="space-y-2 pt-4">
           <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          {payoutsFailed && (
+            <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
+          )}
           <div className="-mx-2 overflow-x-auto">
           <table className="w-full border-collapse text-[13px]">
             <thead>
@@ -1462,6 +1580,8 @@ export default function ExpenseClaimsPage() {
           </div>
         </div>
       )}
+
+      {takesExpenseSubmitters(entityType) && <ExpenseSubmittersPanel canWrite={canWrite} />}
 
       {/* Create dialog: step 1 receipt + details, step 2 verifikat review. */}
       <Dialog open={creating} onOpenChange={(open) => !open && !submitting && resetCreate()}>
@@ -2233,6 +2353,62 @@ export default function ExpenseClaimsPage() {
             </Button>
             <Button type="button" variant="destructive" onClick={handleDelete} loading={submitting}>
               {t('delete_confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Neka: the attest of a claim, with the comment the registrant reads */}
+      <Dialog
+        open={!!rejecting}
+        onOpenChange={(open) => {
+          if (!open && !submitting) {
+            setRejecting(null)
+            setRejectComment('')
+          }
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>{t('attest_reject_title')}</DialogTitle>
+            {/* data-ph-mask: the claim's description is user data. */}
+            <DialogDescription data-ph-mask="">
+              {rejecting &&
+                t('attest_reject_help', {
+                  description: rejecting.description,
+                  total: formatCurrency(rejecting.amount_sek),
+                })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="ec_reject_comment">{t('attest_reject_comment')}</Label>
+            <Textarea
+              id="ec_reject_comment"
+              value={rejectComment}
+              maxLength={ATTEST_COMMENT_MAX}
+              onChange={(e) => setRejectComment(e.target.value)}
+              rows={3}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setRejecting(null)
+                setRejectComment('')
+              }}
+              disabled={submitting}
+            >
+              {t('form_cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => rejecting && handleAttest(rejecting, 'rejected', rejectComment)}
+              loading={submitting}
+            >
+              {t('attest_reject_confirm')}
             </Button>
           </DialogFooter>
         </DialogContent>

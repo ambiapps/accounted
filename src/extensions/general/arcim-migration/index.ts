@@ -66,7 +66,7 @@ import {
 import { fetchFortnoxAssetPreview } from './lib/import-assets'
 import { countUnderlagOnReplacedCopies } from './lib/replaced-copy-underlag'
 import { countImportedVouchersWithoutUnderlag } from './lib/underlag-not-fetched'
-import { supportsUnderlagImport } from '@/lib/providers/underlag-import'
+import { supportsUnderlagImport, underlagRunLacksVoucherFiles } from '@/lib/providers/underlag-import'
 import { reconcileSupplierInvoiceVouchers } from '@/lib/invoices/bulk-reconcile-supplier-vouchers'
 import { relinkRegistrationVouchers } from './lib/relink-registration-vouchers'
 import { refreshMigratedSupplierPaymentState } from './lib/refresh-migrated-payment-state'
@@ -251,6 +251,7 @@ function requestOrigin(request: Request): string {
     }
     return candidate.origin
   } catch {
+    // A Host header that is not a host: the URL's own origin, as just above.
     return url.origin
   }
 }
@@ -279,7 +280,6 @@ async function buildArcimOAuthUrl(
   provider: ArcimProvider,
   initiatedByUserId: string,
   origin: string,
-  options?: { documentScopes?: boolean },
 ): Promise<string> {
   // Server-side state row: consent id, provider (via the consent), the user who
   // started the flow, expiry and a consumed marker all live in provider_otc.
@@ -293,9 +293,7 @@ async function buildArcimOAuthUrl(
   // above. It deliberately encodes NOTHING. The previous base64url JSON payload
   // was attacker-authored input the callback trusted, so anyone who learned a
   // consent id could redirect their own provider tokens onto that consent.
-  const { url } = await getAuthUrl(provider, otc.code, callbackUrl, {
-    documentScopes: options?.documentScopes,
-  })
+  const { url } = await getAuthUrl(provider, otc.code, callbackUrl)
   return url
 }
 
@@ -489,21 +487,32 @@ export const arcimMigrationExtension: Extension = {
           // connections list can answer "did everything come in?" after a
           // reload (crm#1410). Display only: a failed read shows nothing.
           const latestDocumentRun = ctx.settings
-            ? await readDocumentImportRun(ctx.settings).catch(() => null)
+            ? await readDocumentImportRun(ctx.settings).catch((error: unknown) => {
+              moduleLog.warn('document import run unavailable', {
+                companyId,
+                error: error instanceof Error ? error.message : String(error),
+              })
+              return null
+            })
             : null
           // Whether the server picks a silent run up again reads the same
           // facts its worker does: the run's connection and the latest ledger
           // import (document-import-continuation.ts).
           const latestDocumentImport = latestDocumentRun
-            ? documentImportRunStatus(
-              latestDocumentRun,
-              Date.now(),
-              documentImportRunFacts(
+            ? {
+              ...documentImportRunStatus(
                 latestDocumentRun,
-                consents.map(c => ({ id: c.id, provider: c.provider as string, createdAt: c.createdAt ?? null })),
-                latestCompletedSieImport ?? null,
+                Date.now(),
+                documentImportRunFacts(
+                  latestDocumentRun,
+                  consents.map(c => ({ id: c.id, provider: c.provider as string, createdAt: c.createdAt ?? null })),
+                  latestCompletedSieImport ?? null,
+                ),
               ),
-            )
+              ...(FORTNOX_DOCUMENT_SCOPES_APPROVED && underlagRunLacksVoucherFiles(latestDocumentRun)
+                ? { voucherFilesNeedReconnect: true as const }
+                : {}),
+            }
             : null
           // Verifikat whose underlag an earlier run left on the copy a re-run
           // migration then reversed (#51): the page offers "Hämta underlag"
@@ -590,18 +599,11 @@ export const arcimMigrationExtension: Extension = {
           companyName,
           orgNumber,
           reconnect,
-          documentScopes,
         } = await request.json() as {
           provider: ArcimProvider
           companyName?: string
           orgNumber?: string
           reconnect?: boolean
-          /**
-           * Reconnect specifically to grant the voucher-attachment scopes.
-           * Only the underlag follow-up sets it, so an ordinary connect never
-           * asks the customer for Arkivplats and Koppla filer.
-           */
-          documentScopes?: boolean
         }
 
         if (!provider) {
@@ -638,9 +640,7 @@ export const arcimMigrationExtension: Extension = {
                 await ctx.settings.set('provider', provider)
               }
               if (providerInfo.authType === 'oauth') {
-                const authUrl = await buildArcimOAuthUrl(stale.id, provider, ctx.userId, await resolveOAuthOrigin(request), {
-                  documentScopes: documentScopes === true,
-                })
+                const authUrl = await buildArcimOAuthUrl(stale.id, provider, ctx.userId, await resolveOAuthOrigin(request))
                 return NextResponse.json({
                   consentId: stale.id,
                   authType: 'oauth',
@@ -1476,6 +1476,12 @@ export const arcimMigrationExtension: Extension = {
           }
           const { files: sieFiles, failedYears, omittedYears } = fetched
 
+          if (sieFiles.length === 0 && failedYears.length > 0) {
+            // The years exist and no export came back: the first failed year
+            // says why, as in /preview. "No years" is for a source without them.
+            return errorResponseFromCode(failedYears[0].code, moduleLog, { details: { failedYears } })
+          }
+
           if (sieFiles.length === 0) {
             // Name the selection: the explicit years when the picker sent
             // them, else the rolling default window (interpolated so the
@@ -1487,7 +1493,6 @@ export const arcimMigrationExtension: Extension = {
             return errorResponseFromCode('PROVIDER_SIE_NO_YEARS', moduleLog, {
               messageSv: `Inga räkenskapsår ${range} hittades hos leverantören.`,
               messageEn: `No fiscal years available for ${range}.`,
-              ...(failedYears.length > 0 ? { details: { failedYears } } : {}),
             })
           }
 

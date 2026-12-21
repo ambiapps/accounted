@@ -105,7 +105,7 @@ beforeEach(() => {
   mockStoredBatchSigner.mockResolvedValue(NO_SIGNER)
   db = createTableMockSupabase({
     company_settings: { data: { org_number: '556677-8899', accounting_method: 'accrual' } },
-    cash_accounts: { data: { ledger_account: '1930' } },
+    cash_accounts: { data: { ledger_account: '1930', currency: 'SEK' } },
     payment_order_batches: { data: [] },
     payment_order_events: { data: [] },
     payment_orders: { data: [] },
@@ -703,6 +703,23 @@ describe('syncPaymentOrderStatuses', () => {
     expect(db.findCalls('rpc:release_payment_order', 'rpc')).toEqual([
       [expect.objectContaining({ p_order_id: 'o1', p_provider_payment_id: 'pay-o1', p_provider_status: 'CANC', p_reason: 'INVOICE_CLOSED', p_user_id: null })],
     ])
+  })
+
+  it('cancels nothing, and still reads the bank, when it cannot read whether the invoices are still owed', async () => {
+    const cancelPayment = vi.fn().mockResolvedValue({ outcome: 'cancelled', providerStatus: 'CANC' })
+    const status = vi.fn().mockResolvedValue({ providerStatus: 'RCVD', status: 'submitted', messages: [] })
+    registerPaymentInitiationProvider(provider(status, cancelPayment))
+    db.setTable('supplier_invoices', { data: null, error: { message: 'timeout' } })
+    db.setTable('payment_orders', [
+      { data: [order('o1', { status: 'submitted' })] },
+      { data: [{ id: 'o1' }] },
+    ])
+
+    const result = await run()
+
+    expect(status).toHaveBeenCalled()
+    expect(cancelPayment).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ cancelledForClosedInvoice: 0 })
   })
 
   it('leaves an unsigned skattekonto payment waiting beside a supplier payment whose invoice was paid another way', async () => {

@@ -60,7 +60,8 @@ import {
 } from '@/lib/vat/supplier-invoice-line-checks'
 import { SLP_RATE, isSlpPensionAccount } from '@/lib/bookkeeping/slp-lines'
 import { netVat } from '@/lib/bookkeeping/gross-split'
-import { roundOre, parseAmountInput } from '@/lib/money'
+import { PERSONBIL_HIRE_VAT_SHARE } from '@/lib/bookkeeping/personbil-hire-vat'
+import { multiplyOre, parseAmountInput, roundOre } from '@/lib/money'
 import {
   buildSupplierInvoicePayload,
   statedVatFromInvoiceField,
@@ -77,6 +78,7 @@ import {
   invoicedRowVat,
   isPersonbilLeaseOrHireAccount,
   limitedDeductionApplies,
+  personbilRowDeductsAllVat,
   reverseChargeDeductionRow,
 } from '@/lib/supplier-invoices/limited-deduction'
 import { reverseChargeDeductionRowConflict } from '@/lib/bookkeeping/supplier-invoice-registration-lines'
@@ -87,7 +89,7 @@ import { useCompanySettings } from '@/lib/reference-data/hooks'
 import { isInvoiceTypeEnabled } from '@/lib/invoices/invoice-type-toggles'
 import { accountAfterInvoiceWords, ownRowAccrual, useInboxPrefill, type InboxItemData } from '@/components/supplier-invoices/use-inbox-prefill'
 import { accrualFrameworkOf, accrualThresholdSek } from '@/components/bookkeeping/accrual-k2-hint'
-import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
+import { useCapability, useCompanyOptional, useInboxHref } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import {
   PLAIN_DOCUMENT_UPLOAD_URL,
@@ -104,7 +106,7 @@ import {
   ReusedReferenceSentence,
   duplicateNumberSentence,
 } from '@/components/supplier-invoices/DuplicateWarnings'
-import { InputVatRowHint, RowsCarryNoVatLine } from '@/components/supplier-invoices/VatGuidanceLines'
+import { InputVatRowHint, PersonbilFullVatRowHint, RowsCarryNoVatLine } from '@/components/supplier-invoices/VatGuidanceLines'
 import { PayerChoiceSelect } from '@/components/expenses/PayerChoiceSelect'
 import { ExpenseClaimantFields } from '@/components/expenses/ExpenseClaimantFields'
 import { isPersonPayer } from '@/lib/expenses/payer'
@@ -125,6 +127,8 @@ import {
 import { CURRENCIES } from '@/types'
 import type { Supplier, InvoiceExtractionResult } from '@/types'
 import { todayIsoStockholm, invoiceDueDate } from '@/lib/dates/iso'
+import { fiscalYearOpenedBy } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { fiscalYearLockedToCalendar } from '@/lib/company/entity-type'
 import { isIsoDateShaped } from '@/lib/invariants/iso-date'
 
 // The form's line/field shapes live in lib/supplier-invoices/form-payload.ts
@@ -242,6 +246,12 @@ export interface NewSupplierInvoiceFormProps {
    * the dialog can show it beside the form. Pass a stable function.
    */
   onUnderlagDocument?: (documentId: string | null) => void
+  /**
+   * A supplier chosen before the form opened (a supplier card's Ny faktura):
+   * selected once the company's own supplier list holds it, and its defaults
+   * applied as for a pick by hand. An id the list does not hold is ignored.
+   */
+  initialSupplierId?: string | null
 }
 
 export default function NewSupplierInvoiceForm({
@@ -253,6 +263,7 @@ export default function NewSupplierInvoiceForm({
   prefillAccount = null,
   asCredit = false,
   onUnderlagDocument,
+  initialSupplierId = null,
 }: NewSupplierInvoiceFormProps = {}) {
   const router = useRouter()
   const { canWrite } = useCanWrite()
@@ -262,6 +273,7 @@ export default function NewSupplierInvoiceForm({
   // descriptions for non-hardcoded accounts are available.
   useBasReference()
   const ta = useTranslations('accruals')
+  const inboxPageHref = useInboxHref()
 
   // When opened from an invoice-inbox item, every redirect should land the
   // user back in the inbox so they can pick the next document. Outside the
@@ -269,7 +281,7 @@ export default function NewSupplierInvoiceForm({
   // invoice id, otherwise the list).
   const afterCreate = (invoiceId?: string) =>
     inboxItemId
-      ? '/e/general/invoice-inbox'
+      ? inboxPageHref
       : invoiceId
         ? `/supplier-invoices/${invoiceId}`
         : '/supplier-invoices'
@@ -328,6 +340,9 @@ export default function NewSupplierInvoiceForm({
   const defaultDimsPickedRef = useRef(false)
   const [defaultDimsFromSupplier, setDefaultDimsFromSupplier] = useState(false)
   const [showNewSupplier, setShowNewSupplier] = useState(false)
+  // The form's own box: "Ny leverantör" opens over it, so an invoice shown
+  // beside the form stays readable while the card is typed from it.
+  const formRootRef = useRef<HTMLDivElement>(null)
   const [isCreatingSupplier, setIsCreatingSupplier] = useState(false)
   const [pendingSupplierSelect, setPendingSupplierSelect] = useState<string | null>(null)
   const [newSupplier, setNewSupplier] = useState<NewSupplierForm>(EMPTY_NEW_SUPPLIER)
@@ -653,7 +668,12 @@ export default function NewSupplierInvoiceForm({
     periodsLoaded &&
     !!bookedDateHere &&
     !periods.some((p) => bookedDateHere >= p.period_start && bookedDateHere <= p.period_end)
-  const showNoPeriodWarning = willBookAtRegistration && invoiceDateOutsidePeriod
+  // The year after the latest one is opened by the registration itself (fiscalYearOpenedBy).
+  const opensFiscalYear =
+    willBookAtRegistration && invoiceDateOutsidePeriod
+      ? fiscalYearOpenedBy(bookedDateHere, periods, todayIsoStockholm(), fiscalYearLockedToCalendar(entityType))
+      : null
+  const showNoPeriodWarning = willBookAtRegistration && invoiceDateOutsidePeriod && !opensFiscalYear
   // The date the registration books on, against the filed momsdeklarationer:
   // a late invoice dated in a filed period books there, and its moms then
   // changes a declaration already filed.
@@ -974,6 +994,25 @@ export default function NewSupplierInvoiceForm({
     }
   }, [suppliers, pendingSupplierSelect, setValue])
 
+  // The supplier the form was opened with, the same way: chosen once the
+  // company's own list holds it, and the supplier effect above applies its
+  // terms, currency, reverse charge and account as for a pick by hand. It is
+  // where the form starts, not an edit (as the inbox reading's supplier), so
+  // the form stays pristine. A supplier already in the field (picked by the
+  // person meanwhile) wins, and an id the list never holds selects nothing.
+  const initialSupplierRef = useRef(initialSupplierId)
+  useEffect(() => {
+    const wanted = initialSupplierRef.current
+    if (!wanted) return
+    if (getValues('supplier_id')) {
+      initialSupplierRef.current = null
+      return
+    }
+    if (!suppliers.some((s) => s.id === wanted)) return
+    initialSupplierRef.current = null
+    setValue('supplier_id', wanted)
+  }, [suppliers, getValues, setValue])
+
   function handleAccountChange(index: number, accountNumber: string) {
     setValue(`items.${index}.account_number`, accountNumber)
     const currentDesc = watch(`items.${index}.description`)
@@ -1211,7 +1250,7 @@ export default function NewSupplierInvoiceForm({
   function renderSlpPanel(index: number) {
     const item = watchedItems?.[index]
     if (!item) return null
-    const slpAmount = roundOre((item.amount || 0) * SLP_RATE)
+    const slpAmount = multiplyOre(item.amount || 0, SLP_RATE)
     if (item.apply_slp) {
       return (
         <div className="flex items-center justify-between gap-2">
@@ -1282,11 +1321,19 @@ export default function NewSupplierInvoiceForm({
     return vatGuidance && !!item && isInputVatAccountRow(item)
   }
 
+  // A personbil leasing or hire row that deducts all its moms (no share
+  // given): a caption under it says half is the rule. It informs and never
+  // blocks: the full deduction is right for a car hired out again or a taxi.
+  function personbilFullVatHintVisible(index: number): boolean {
+    const item = watchedItems?.[index]
+    return vatGuidance && !!item && personbilRowDeductsAllVat(item, invoicedRowVat(item))
+  }
+
   function toggleLimitedDeduction(index: number) {
     const item = watchedItems?.[index]
     if (!item) return
     // Opens at half the row's moms, the personbil rule; the person adjusts it.
-    const next = item.vat_deduction_share != null ? undefined : 0.5
+    const next = item.vat_deduction_share != null ? undefined : PERSONBIL_HIRE_VAT_SHARE
     setValue(`items.${index}.vat_deduction_share`, next, { shouldDirty: true })
   }
 
@@ -2031,7 +2078,7 @@ export default function NewSupplierInvoiceForm({
   function handleCancel() {
     void discardUploadedDocument().finally(() => {
       if (onCancel) onCancel()
-      else router.push(inboxItemId ? '/e/general/invoice-inbox' : '/supplier-invoices')
+      else router.push(inboxItemId ? inboxPageHref : '/supplier-invoices')
     })
   }
 
@@ -2155,14 +2202,14 @@ export default function NewSupplierInvoiceForm({
   // item's min-width:auto lets the kontering table's min-w force the whole
   // column wider than small viewports and the dialog clips it.
   return (
-    <div className={bare ? 'relative min-w-0' : 'relative min-w-0 max-w-2xl'}>
+    <div ref={formRootRef} className={bare ? 'relative min-w-0' : 'relative min-w-0 max-w-2xl'}>
       {/* In bare (dialog) mode the dialog renders the title. */}
       {!bare && (
         <div className="mb-6 flex items-center gap-4">
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => router.push(inboxItemId ? '/e/general/invoice-inbox' : '/supplier-invoices')}
+            onClick={() => router.push(inboxItemId ? inboxPageHref : '/supplier-invoices')}
             aria-label={inboxItemId ? t('back_aria_inbox') : t('back_aria')}
           >
             <ArrowLeftIcon className="h-5 w-5" />
@@ -2610,6 +2657,11 @@ export default function NewSupplierInvoiceForm({
                 </div>
               </div>
             )}
+            {opensFiscalYear && (
+              <p className="mt-4 text-xs text-muted-foreground">
+                {t('opens_fiscal_year', { from: opensFiscalYear.start, to: opensFiscalYear.end })}
+              </p>
+            )}
             {bookedDateFiledVat && (
               <p className="mt-4 text-xs text-muted-foreground">
                 {t('booked_date_filed_vat', {
@@ -2730,7 +2782,8 @@ export default function NewSupplierInvoiceForm({
                             (dimensionsEnabled && isDimOpen(index)) ||
                             slpRowVisible(index) ||
                             isLimitedDeductionOpen(index) ||
-                            inputVatRowHintVisible(index)
+                            inputVatRowHintVisible(index) ||
+                            personbilFullVatHintVisible(index)
                             ? 'border-0'
                             : 'border-b-hairline',
                           settledFields.has('items') && 'prefill-settle',
@@ -2898,10 +2951,10 @@ export default function NewSupplierInvoiceForm({
                           </span>
                         </td>
                       </tr>
-                      {inputVatRowHintVisible(index) && (
+                      {(inputVatRowHintVisible(index) || personbilFullVatHintVisible(index)) && (
                         <tr className={cn((canUseAccrual && isAccrualOpen(index)) || (dimensionsEnabled && isDimOpen(index)) || slpRowVisible(index) || isLimitedDeductionOpen(index) ? 'border-0' : 'border-b-hairline')}>
                           <td colSpan={vatColsVisible ? 6 : 4} className="pb-2">
-                            <InputVatRowHint />
+                            {inputVatRowHintVisible(index) ? <InputVatRowHint /> : <PersonbilFullVatRowHint />}
                           </td>
                         </tr>
                       )}
@@ -3290,7 +3343,8 @@ export default function NewSupplierInvoiceForm({
 
       {/* New supplier dialog */}
       <Dialog open={showNewSupplier} onOpenChange={setShowNewSupplier}>
-        <DialogContent size="confirm">
+        {/* Movable: the card is checked against the invoice it covers. */}
+        <DialogContent size="confirm" movable={{ over: formRootRef }}>
           <DialogHeader>
             <DialogTitle>{t('new_supplier_dialog_title')}</DialogTitle>
           </DialogHeader>

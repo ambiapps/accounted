@@ -116,6 +116,7 @@ import { invoicesCancel } from './invoice-cancel'
 import { invoicesLinkCreditNote } from './invoice-credit-link'
 import { invoicesUnderlagAttach, invoicesUnderlagDetach, invoicesUnderlagList } from './invoice-underlag'
 import { invoicesSendPaymentConfirmation } from './invoice-payment-confirmation'
+import { invoicesSendDigitalMailbox } from './invoice-digital-mailbox'
 import { invoicesAttachmentsAttach, invoicesAttachmentsDetach, invoicesAttachmentsList } from './invoice-attachments'
 import { invoicesLatePaymentInterestGet } from './late-payment-interest'
 import {
@@ -272,8 +273,9 @@ import {
 import { vatCheckReviewsMark } from './vat-check-reviews'
 import { vatMomsredovisningMarksMark, vatMomsredovisningMarksWithdraw } from './vat-momsredovisning-marks'
 import { agiFilingsMark } from './agi-filings'
-import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesList } from './deadlines'
+import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesFyllnadsinbetalningEstimate, deadlinesList } from './deadlines'
 import { byraTasksComplete, byraTasksCreate, byraTasksRemove, byraTasksUpdate } from './byra-tasks'
+import { clientLinksSend } from './client-links'
 import { counterpartyTemplatesRename, counterpartyTemplatesUpdate } from './counterparty-templates'
 import { arsredovisningFiles } from './arsredovisning-files'
 import {
@@ -473,6 +475,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   invoicesPeppolReadiness,
   invoicesSendPeppol,
   invoicesPeppolDeliveries,
+  // Kivra and Billo (v1 only: gnubok_send_invoice stages the same send with its channel)
+  invoicesSendDigitalMailbox,
   peppolGetRegistration,
   peppolRegister,
   peppolRequestAccess,
@@ -641,11 +645,15 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // MCP only: the dashboard removes a deadline, and adds one by hand, through the same services.
   deadlinesDelete,
   deadlinesCreate,
+  // v1 and MCP: the deadlines page reads the same estimate (GET /api/tax-deadlines/fyllnadsinbetalning).
+  deadlinesFyllnadsinbetalningEstimate,
   // byra-tasks (v1 and MCP, written directly: the dashboard's Uppgifter writes through the same service, #4166)
   byraTasksCreate,
   byraTasksUpdate,
   byraTasksRemove,
   byraTasksComplete,
+  // client-links (v1 only: a firm's own portal sends the client connect link, as Skicka länk on Klienter does)
+  clientLinksSend,
   // counterparty-templates (MCP only: Bokföringsregler and the settings panel
   // change a rule through the same service)
   counterpartyTemplatesRename,

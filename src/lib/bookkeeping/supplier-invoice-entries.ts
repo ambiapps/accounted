@@ -1,4 +1,5 @@
 import { bankBookingContext } from '@/lib/bookkeeping/bank-booking-context'
+import { fiscalPeriodForBooking, type FiscalPeriodLookup } from './booking-period'
 import { findFiscalPeriod } from './engine'
 import { fxDifferenceLine } from './ore-rounding'
 import { buildCurrencyMetadata, isLedgerCurrency } from './currency-utils'
@@ -152,7 +153,7 @@ export async function createSupplierInvoiceRegistrationEntry(
   posting?: () => SupplierInvoicePostingContext,
 ): Promise<JournalEntry | null> {
   const input = await buildSupplierInvoiceRegistrationEntryInput(
-    supabase, companyId, invoice, items, supplierType, supplierName
+    supabase, companyId, invoice, items, supplierType, supplierName, fiscalPeriodForBooking,
   )
   if (!input) return null
   return postingPort.postJournalEntry({
@@ -181,13 +182,15 @@ export async function buildSupplierInvoiceRegistrationEntryInput(
   invoice: SupplierInvoice,
   items: SupplierInvoiceItem[],
   supplierType: string,
-  supplierName?: string
+  supplierName?: string,
+  // How the date's year is found; the booking and its dry run pass the lookups of booking-period.ts.
+  findPeriod: FiscalPeriodLookup = findFiscalPeriod,
 ): Promise<CreateJournalEntryInput | null> {
   // The invoice date, or for an EU goods acquisition at the latest the 15th
   // of the month after its delivery (ML 7 kap. 26 and 40 §§).
   const entryDate = supplierInvoiceRegistrationDate(invoice, supplierType)
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, entryDate)
-  if (!fiscalPeriodId) {
+  const fiscalPeriodId = await findPeriod(supabase, companyId, entryDate)
+  if (fiscalPeriodId === null) {
     log.warn('No open fiscal period found for registration date:', entryDate)
     return null
   }
@@ -345,13 +348,19 @@ export function buildSupplierInvoicePaymentLines(
     oreDiffSek = clearing.oreDiffSek
   } else if (exchangeRateDifference && exchangeRateDifference !== 0) {
     // Foreign currency with exchange rate difference
-    const originalSekAmount = paymentAmount
-    const actualSekPaid = paymentAmount - exchangeRateDifference
+    const originalSekAmount = roundOre(paymentAmount)
+    // The bank leg is the stated payment, as the mark-paid preview shows it.
+    const actualSekPaid = roundOre(paymentAmount - exchangeRateDifference)
+    // The exchange rate difference is the residual of the two rounded legs,
+    // so the entry balances whatever precision the difference arrives with:
+    // rounding it on its own put an exact half öre on both sides of the bank
+    // leg. Paid less than booked is a gain (Cr 3960), more a loss (Dr 7960).
+    const fxSek = roundOre(originalSekAmount - actualSekPaid)
 
     // Debit: Clear leverantörsskulder at original booked SEK amount
     lines.push({
       account_number: '2440',
-      debit_amount: Math.round(originalSekAmount * 100) / 100,
+      debit_amount: originalSekAmount,
       credit_amount: 0,
       line_description: desc,
     })
@@ -360,18 +369,16 @@ export function buildSupplierInvoicePaymentLines(
     lines.push({
       account_number: creditAccount,
       debit_amount: 0,
-      credit_amount: Math.round(actualSekPaid * 100) / 100,
+      credit_amount: actualSekPaid,
       line_description: desc,
     })
 
-    // Exchange rate difference: paid less than booked is a gain (Cr 3960),
-    // more a loss (Dr 7960).
-    lines.push(fxDifferenceLine(exchangeRateDifference))
+    if (fxSek !== 0) lines.push(fxDifferenceLine(fxSek))
   } else {
     // Standard SEK payment
     lines.push({
       account_number: '2440',
-      debit_amount: Math.round(paymentAmount * 100) / 100,
+      debit_amount: roundOre(paymentAmount),
       credit_amount: 0,
       line_description: desc,
     })
@@ -379,7 +386,7 @@ export function buildSupplierInvoicePaymentLines(
     lines.push({
       account_number: creditAccount,
       debit_amount: 0,
-      credit_amount: Math.round(paymentAmount * 100) / 100,
+      credit_amount: roundOre(paymentAmount),
       line_description: desc,
     })
   }
@@ -448,7 +455,7 @@ export async function createSupplierInvoicePaymentEntry(
     sekClearingDebt,
     apInInvoiceCurrency,
   })
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -739,8 +746,10 @@ export async function createSupplierInvoiceCashEntry(
   bankTransaction?: Pick<Transaction, 'id' | 'cash_account_id' | 'date' | 'amount' | 'currency'>,
   bankFeeSek?: number,
   posting?: () => SupplierPaymentPostingContext,
+  // The momskoder the caller already read (and priced the lines with); read here when absent.
+  chartVatTreatments?: ChartVatTreatments,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -751,7 +760,9 @@ export async function createSupplierInvoiceCashEntry(
     paymentAccount,
     settledBankSek,
     bankFeeSek,
-    chartVatTreatments: invoice.reverse_charge ? await fetchChartVatTreatments(supabase, companyId) : undefined,
+    chartVatTreatments: invoice.reverse_charge
+      ? (chartVatTreatments ?? await fetchChartVatTreatments(supabase, companyId))
+      : undefined,
   })
 
   const input: CreateJournalEntryInput = {
@@ -981,7 +992,7 @@ export async function createSupplierCreditNoteEntry(
   invoicePayableSek?: number | null,
   posting?: () => SupplierInvoicePostingContext,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, creditNote.invoice_date)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, creditNote.invoice_date)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for credit note date:', creditNote.invoice_date)
     return null

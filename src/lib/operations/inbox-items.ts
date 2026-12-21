@@ -25,6 +25,7 @@ import {
   UpdateInboxItemFieldsSchema,
 } from '@/lib/documents/inbox-item-actions'
 import { accrualSuggestionForReading } from './stated-period-defaults'
+import { previewWarningsNote } from './preview-warnings-note'
 import {
   convertInboxItemToSupplierInvoice,
   stagedConversionParams,
@@ -38,6 +39,7 @@ import { loadDocumentReading } from '@/lib/documents/reading/load'
 import { peppolReader } from '@/lib/invoices/peppol-reading'
 import { BankMatchNoMatchReasonSchema, BankMatchSchema } from '@/lib/documents/inbox-bank-match'
 import { proposeBankMatchForInboxItem } from './inbox-bank-match'
+import { sortInboxItem } from './inbox-sort'
 import { defineOperation } from './types'
 import { stagedTitle, titleWithin, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
@@ -55,8 +57,8 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
 export function deleteInboxItemTitle(preview: Record<string, unknown>): StagedTitle {
   const what = [text(preview.supplier_name), text(preview.file_name) ?? text(preview.email_subject)].filter(Boolean)
   return what.length > 0
-    ? titleWithin(200, what.join(', '), (named) => stagedTitle('delete_inbox_item')`Ta bort post ur inkorgen: ${named}`)
-    : stagedTitle('delete_inbox_item_unnamed')`Ta bort post ur inkorgen`
+    ? titleWithin(200, what.join(', '), (named) => stagedTitle('delete_inbox_item')`Ta bort post ur Inkorgen: ${named}`)
+    : stagedTitle('delete_inbox_item_unnamed')`Ta bort post ur Inkorgen`
 }
 
 const UNDERLAG_STATUS = z
@@ -527,6 +529,8 @@ export const inboxItemsUpdateExtractedData = defineOperation({
     if (!outcome.ok || outcome.dryRun) return outcome
     // A corrected amount, OCR or giro can pair another bank row, or none.
     await proposeBankMatchForInboxItem(ctx.supabase, ctx.companyId, inbox_item_id, ctx.log)
+    // And it can change where the item belongs: the inflow sorter reads it again. Never throws.
+    await sortInboxItem(ctx.supabase, ctx.companyId, inbox_item_id, ctx.log)
     return { ok: true, data: { inbox_item_id: outcome.data.id, extracted_data: outcome.data.extracted_data } }
   },
 })
@@ -712,6 +716,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
     'SI_CREATE_NO_FISCAL_PERIOD',
     'DIMENSION_VALIDATION_FAILED',
     'SI_CREATE_FAILED',
+    'SI_CREATE_KEPT_UNBOOKED',
   ],
   http: {
     method: 'POST',
@@ -729,8 +734,13 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
       })`,
     pinParams: stagedConversionParams,
     preview: stagedConversionPreview,
-    // The 202 says whether the invoice date's period is open, as the MCP tool's staging does.
-    extras: (_input, preview) => (typeof preview.invoice_date === 'string' ? { periodDate: preview.invoice_date } : {}),
+    // The 202 says whether the invoice date's period is open, as the MCP tool's
+    // staging does, and the card carries the dry run's warnings (a line on a
+    // balance sheet account).
+    extras: (_input, preview) => ({
+      ...previewWarningsNote(preview),
+      ...(typeof preview.invoice_date === 'string' ? { periodDate: preview.invoice_date } : {}),
+    }),
   },
   run: async (ctx, { inbox_item_id, ...body }, { dryRun }) => {
     // The cross-field rules (treatment vs VAT rate, periodisering dates) are
@@ -764,6 +774,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
         inbox_item_id: outcome.data.inbox_item_id,
         ...(outcome.data.stated_period ? { stated_period: outcome.data.stated_period } : {}),
       },
+      ...(outcome.warnings && outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
     }
   },
 })

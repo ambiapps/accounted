@@ -25,13 +25,13 @@ import {
 import {
   ArrowTopRightOnSquareIcon,
   BeakerIcon,
-  BuildingLibraryIcon,
   CheckCircleIcon,
   ChevronDownIcon,
   EllipsisHorizontalIcon,
   ShieldExclamationIcon,
 } from '@/components/icons'
 import { cn } from '@/lib/utils'
+import { ConnectDialogSlot, useConnectDialog } from '@/components/connect/use-connect-dialog'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { useBranding } from '@/lib/branding/brand-context'
 import { useOmbudAppointWithToasts } from '@/components/skatteverket/ombud-appoint'
@@ -456,6 +456,8 @@ function SkatteverketPersonalConnectionCard({
   // /authorize call overwrites the stored oauth_state + PKCE verifier, so a
   // parallel flow guarantees a CSRF failure for whichever tab finishes last.
   const [connecting, setConnecting] = useState(false)
+  // The first connect says what connecting means; "Anslut igen" goes straight to Skatteverket.
+  const connectDialog = useConnectDialog()
   const watchTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const delayedRefetchRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -570,7 +572,8 @@ function SkatteverketPersonalConnectionCard({
     }
   }, isSkvPopupOrigin)
 
-  function startConnect() {
+  /** Opens Skatteverket's consent in a new tab; true when the browser leaves this page instead (the tab was blocked). */
+  function startConnect(): boolean {
     // Open the BankID OAuth flow in a NEW TAB, not a popup. The old 600x750
     // popup could not fit Skatteverket's consent page: the approve button
     // sat below the fold and users got stranded mid-consent. A tab gets the
@@ -588,7 +591,7 @@ function SkatteverketPersonalConnectionCard({
       // lands on /settings/skatteverket?skv_connected=true, handled by
       // SkatteverketSettingsContent's query-param effect.
       window.location.href = url
-      return
+      return true
     }
     setConnecting(true)
     // Detect abandonment: if the tab goes away without posting a message
@@ -602,6 +605,7 @@ function SkatteverketPersonalConnectionCard({
         loadStatus()
       }
     }, 1000)
+    return false
   }
 
   async function disconnect() {
@@ -652,7 +656,8 @@ function SkatteverketPersonalConnectionCard({
   const rowLabel = secondary ? (
     <span className="flex flex-col gap-1">
       <span className="inline-flex items-center gap-2">
-        <BuildingLibraryIcon className="h-3.5 w-3.5" aria-hidden="true" />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/logos/skatteverket.svg" alt="" aria-hidden="true" className="h-3.5 w-3.5 dark:invert" />
         {t('bankid_label')}
         {connectHelp ? <HelpPopover className="shrink-0">{connectHelp}</HelpPopover> : null}
       </span>
@@ -660,7 +665,8 @@ function SkatteverketPersonalConnectionCard({
     </span>
   ) : (
     <span className="inline-flex items-center gap-2">
-      <BuildingLibraryIcon className="h-3.5 w-3.5" aria-hidden="true" />
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src="/logos/skatteverket.svg" alt="" aria-hidden="true" className="h-3.5 w-3.5 dark:invert" />
       {t('title')}
     </span>
   )
@@ -690,13 +696,14 @@ function SkatteverketPersonalConnectionCard({
           <SettingsRowEnd>
             <Button
               variant={secondary ? 'outline' : 'default'}
-              onClick={startConnect}
+              onClick={connectDialog.ask}
               disabled={status?.disabled || !hasSkatteverket || connecting}
               title={connectTitle}
             >
               <ArrowTopRightOnSquareIcon className="h-4 w-4" />
               {connecting ? t('connect_waiting') : t('connect_with_bankid')}
             </Button>
+            <ConnectDialogSlot dialog={connectDialog} service="skatteverket" onContinue={() => (startConnect() ? 'leaving' : 'done')} />
           </SettingsRowEnd>
         </SettingsRow>
         {!hasSkatteverket && (

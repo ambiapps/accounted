@@ -17,7 +17,7 @@
  */
 
 import { ORE_TOLERANCE, roundOre } from '@/lib/money'
-import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
+import { isKronorCurrency, sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { bankDayOnOrBeforeIso } from './bank-days'
 import type { PayeeHold } from './payee-change'
 import {
@@ -58,6 +58,10 @@ export type BatchExclusionReason =
   | 'reference_missing'
   // The attest policy requires attest for the invoice and it has not been given.
   | 'attest_required'
+  // The books hold a payment verifikat of the invoice that it does not know of
+  // (lib/invoices/unlinked-verifikat.ts): the money may have left already, so
+  // a person links or reverses that verifikat first.
+  | 'payment_already_booked'
   // The supplier debits the invoice itself (autogiro, account debit): paying
   // it as well would pay it twice (crm#1463).
   | 'auto_debit'
@@ -109,6 +113,8 @@ export interface BatchEvaluationOptions {
   activeBatchIdByInvoice?: ReadonlyMap<string, string>
   /** Invoices payment waits with: the attest policy requires attest and it has not been given. */
   attestBlocked?: ReadonlySet<string>
+  /** Invoices whose payment the books already hold, unknown to the invoice (unlinkedVerifikat). */
+  paymentBooked?: { has(invoiceId: string): boolean }
   /**
    * Whether the company attests supplier invoices at all
    * (PAYMENT_ATTEST_GATE.attestsSupplierInvoices). False (no attest step:
@@ -152,11 +158,13 @@ function openInvoiceReason(invoice: BatchInvoiceFacts): BatchExclusionReason | n
 }
 
 /**
- * What every channel checks after the currency and before the payee: the card
- * may be the old account or empty, and the reason a person must act on is the
- * account the invoice states; then the attest policy.
+ * What every channel checks after the currency and before the payee: a payment
+ * the books already hold; the account the invoice states, since the card may
+ * be the old one or empty and that account is what a person must act on; then
+ * the attest policy.
  */
 function heldInvoiceReason(invoice: BatchInvoiceFacts, options: BatchEvaluationOptions): BatchExclusionReason | null {
+  if (options.paymentBooked?.has(invoice.id)) return 'payment_already_booked'
   if (invoice.payee_hold) return invoice.payee_hold
   if (options.attestBlocked?.has(invoice.id)) return 'attest_required'
   return null
@@ -251,5 +259,59 @@ export function evaluateForeignInvoiceForBank(
     payee: resolution.payee,
     message,
     warnings: options.companyAttests !== false && !invoice.approved_at ? ['unattested'] : [],
+  }
+}
+
+export type ProviderInvoiceEvaluation =
+  | {
+      eligible: true
+      amount: number
+      payee: SupplierPayee | { type: 'iban'; iban: string; bic: string }
+      reference: { type: 'ocr' | 'message'; value: string }
+      warnings: Array<Extract<BatchItemWarning, 'unattested' | 'ocr_invalid'>>
+    }
+  | { eligible: false; reason: BatchExclusionReason | 'bank_entered'; missing?: ForeignPayeeGap[] }
+
+/**
+ * A supplier invoice handed over to a payment provider, to be paid there
+ * (lib/webshop-orders/payment-feeds/handoffs.ts). The same open, payable, held
+ * and attest rules as every channel. In kronor the payee and the reference
+ * are the payment file's; in another currency the payee abroad is the bank
+ * payment's, whole or not at all. No size limit: the provider reports its own
+ * payments abroad.
+ */
+export function evaluateInvoiceForProvider(
+  invoice: BatchInvoiceFacts & { bank_entered_at?: string | null },
+  supplier: SupplierPayeeSource & ForeignPayeeSource,
+  options: Pick<BatchEvaluationOptions, 'attestBlocked' | 'paymentBooked' | 'companyAttests'>,
+): ProviderInvoiceEvaluation {
+  const closed = openInvoiceReason(invoice)
+  if (closed) return { eligible: false, reason: closed }
+  const held = heldInvoiceReason(invoice, { today: '', attestBlocked: options.attestBlocked, paymentBooked: options.paymentBooked })
+  if (held) return { eligible: false, reason: held }
+  // "Inlagd i banken": a person said it is already typed into the bank. Unticked first, it can go.
+  if (invoice.bank_entered_at) return { eligible: false, reason: 'bank_entered' }
+  const unattested = options.companyAttests !== false && !invoice.approved_at ? (['unattested'] as const) : []
+  const amount = roundOre(invoice.remaining_amount)
+
+  if (!isKronorCurrency(invoice.currency)) {
+    const resolution = resolveForeignPayee(supplier)
+    if (!resolution.ok) return { eligible: false, reason: resolution.reason, missing: resolution.missing }
+    const message = foreignPaymentMessage(invoice)
+    if (!message) return { eligible: false, reason: 'reference_missing' }
+    const { iban, bic } = resolution.payee
+    return { eligible: true, amount, payee: { type: 'iban', iban, bic }, reference: { type: 'message', value: message }, warnings: [...unattested] }
+  }
+
+  const resolution = resolveSupplierPayee(supplier)
+  if (!resolution.ok) return { eligible: false, reason: resolution.reason }
+  const { reference, ocrInvalid } = resolvePaymentReference(invoice)
+  if (!reference) return { eligible: false, reason: 'reference_missing' }
+  return {
+    eligible: true,
+    amount,
+    payee: resolution.payee,
+    reference: { type: reference.type === 'ocr' ? 'ocr' : 'message', value: reference.value },
+    warnings: [...unattested, ...(ocrInvalid ? (['ocr_invalid'] as const) : [])],
   }
 }

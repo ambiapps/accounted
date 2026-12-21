@@ -41,12 +41,13 @@
  * momsdeklaration already filed, the sale's or the payment's, is left for a
  * person (MATCH_INVOICE_UNATTENDED_FILED_VAT_PERIOD).
  */
+import { dbError } from '@/lib/errors/db-error'
 import { bankBookingContext } from '@/lib/bookkeeping/bank-booking-context'
 import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
 import { cashPartialBlockReason } from '@/lib/bookkeeping/booking-mode'
 import { cancelOrphanedPaymentEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
 import { AccountsNotInChartError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { invoicePaymentBusinessEvent, type InvoicePaymentPostingContext } from '@/lib/bookkeeping/invoice-business-events'
 import { buildInvoiceCashLines, createInvoiceCashEntry } from '@/lib/bookkeeping/invoice-entries'
@@ -56,7 +57,8 @@ import { carriedSekOf } from '@/lib/bookkeeping/ledger-carried-sek'
 import { MATCHABLE_INVOICE_STATUSES, isMatchableInvoiceStatus } from '@/lib/bookkeeping/matchable-statuses'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import { actorUnattendedCeiling, debitTotal, unattendedCeilingRefusal } from '@/lib/bookkeeping/unattended-ceiling'
-import { checkAccountingMethod } from '@/lib/company/accounting-method'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { checkAccountingMethod, requireAccountingMethod } from '@/lib/company/accounting-method'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { releaseDoubtfulReserveAfterChange } from '@/lib/customer-loss/doubtful'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
@@ -76,6 +78,8 @@ import {
   planSaleBeforeSettlement,
   SALE_FIRST_NOT_REQUIRED,
 } from '@/lib/invoices/sale-first'
+import { unlinkedPaymentRefusal } from '@/lib/invoices/unlinked-payment'
+import type { UnlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { linkBasisColumns, linkBasisColumnsFor, type LinkBasisInput } from '@/lib/links/stamp'
 import { roundOre } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
@@ -204,13 +208,15 @@ export async function refuseCustomerBankMatch(
   // double-credit 1510 and double-debit 1930. Partially paid invoices pass:
   // further payments are legitimate.
   if (invoice.status === 'sent' || invoice.status === 'overdue') {
-    const { data: existingPayments } = await supabase
+    const { data: existingPayments, error: existingPaymentsError } = await supabase
       .from('invoice_payments')
       .select('journal_entry_id')
       .eq('company_id', companyId)
       .eq('invoice_id', invoice.id)
       .not('journal_entry_id', 'is', null)
       .limit(1)
+    // Unread is not "no payment voucher": the same payment would be booked twice.
+    if (existingPaymentsError) return { ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'invoice_payments' } }
     if (existingPayments && existingPayments.length > 0) {
       return {
         ok: false,
@@ -222,6 +228,47 @@ export async function refuseCustomerBankMatch(
     }
   }
   return null
+}
+
+/**
+ * A verifikat that already books this payment, posted while its answer or its
+ * link was lost: the match refuses it (VOUCHER_POSTED_NOT_LINKED). What it
+ * looks for follows the verifikat the match would post: the payment's alone,
+ * or, for a never-booked invoice paid in full under kontantmetoden or custom
+ * lines that book the revenue, the payment with the sale.
+ *
+ * The match asks it, and so do its stagings (the agent's single match and
+ * auto-match), so a staged match is never one the approval refuses. Throws
+ * when the books cannot be read.
+ */
+export async function unlinkedMatchRefusal(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoice: Pick<Invoice, 'id' | 'journal_entry_id' | 'document_type'>,
+  shape: { accountingMethod: string; isFullyPaid: boolean; customLines?: readonly CreateJournalEntryLineInput[] | null },
+): Promise<UnlinkedVerifikatRefusal | null> {
+  const { accountingMethod, isFullyPaid, customLines } = shape
+  const booksSale = (accountingMethod === 'cash' && isFullyPaid) || (!!customLines && !clearsReceivable(customLines))
+  return unlinkedPaymentRefusal(supabase, companyId, invoice, booksSale)
+}
+
+/**
+ * unlinkedMatchRefusal for a staging, which has not read the company's
+ * accounting method: read here, and an unreadable one refuses, as the
+ * approval refuses it (accounted#58). Without a plan (no exchange rate yet)
+ * the match is read as paying in full: a kontantmetod part payment of a
+ * never-booked invoice is refused by the approval for that alone.
+ */
+export async function unlinkedMatchRefusalAtStaging(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoice: Pick<Invoice, 'id' | 'journal_entry_id' | 'document_type'>,
+  isFullyPaid: boolean | undefined,
+): Promise<UnlinkedVerifikatRefusal | null> {
+  const accountingMethod = requireAccountingMethod(
+    await supabase.from('company_settings').select('accounting_method').eq('company_id', companyId).maybeSingle(),
+  )
+  return unlinkedMatchRefusal(supabase, companyId, invoice, { accountingMethod, isFullyPaid: isFullyPaid ?? true })
 }
 
 export async function bookCustomerBankMatch(
@@ -236,8 +283,10 @@ export async function bookCustomerBankMatch(
     .select('*')
     .eq('id', transactionId)
     .eq('company_id', companyId)
-    .single()
-  if (fetchTxError || !transactionRow) return { ok: false, code: 'TX_CATEGORIZE_TX_NOT_FOUND' }
+    .maybeSingle()
+  // Unread is not "no such transaction": nothing is known about the row.
+  if (fetchTxError && fetchTxError.code !== '22P02') return { ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'transactions' } }
+  if (!transactionRow) return { ok: false, code: 'TX_CATEGORIZE_TX_NOT_FOUND' }
   const transaction = transactionRow as Transaction
   const row = rowRefusal(transaction)
   if (row) return row
@@ -247,8 +296,9 @@ export async function bookCustomerBankMatch(
     .select('*, customer:customers(*), items:invoice_items(*), credit_notes:invoices!credited_invoice_id(id, status, creation_complete, total)')
     .eq('id', invoiceId)
     .eq('company_id', companyId)
-    .single()
-  if (fetchInvError || !invoiceRow) return { ok: false, code: 'MATCH_INVOICE_NOT_FOUND' }
+    .maybeSingle()
+  if (fetchInvError && fetchInvError.code !== '22P02') return { ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'invoices' } }
+  if (!invoiceRow) return { ok: false, code: 'MATCH_INVOICE_NOT_FOUND' }
   const invoice = invoiceRow as Invoice & CustomerMatchInvoice & { customer?: { name?: string | null } | null }
 
   const refused = await refuseCustomerBankMatch(ctx, transaction, invoice)
@@ -352,7 +402,19 @@ export async function bookCustomerBankMatch(
   // 1930: a receipt into a secondary SEK account or a foreign-currency
   // account must book there, or the ledger silently diverges from the bank
   // statement it represents (BFL 5 kap 1-2 §).
-  const paymentAccount = await resolveSettlementAccount(supabase, companyId, transaction.cash_account_id, log)
+  // Looked up in the row's own currency, as the commit looks it up: a foreign
+  // row with no linked account would otherwise resolve to the SEK account.
+  let paymentAccount: string
+  try {
+    paymentAccount = await resolveSettlementAccount(supabase, companyId, transaction.cash_account_id, log, transaction.currency)
+  } catch (err) {
+    log.warn('customer bank match: settlement account not resolved', err as Error)
+    const code = (err as { code?: unknown } | null)?.code
+    // Without the error: the approval of a staged match rethrows one, and
+    // would answer a server error for a refusal that has its own message.
+    if (code === 'BANK_BOOKING_CURRENCY_MISMATCH') return { ok: false, code, details: { currency: transaction.currency } }
+    return { ok: false, code: typeof code === 'string' ? code : 'INVOICE_PAID_BOOK_FAILED', error: err }
+  }
 
   // The verifikat's shape follows the INVOICE'S booking state, not the
   // company's current setting: an invoice booked at send (Dr 1510 / Cr 30xx +
@@ -380,6 +442,16 @@ export async function bookCustomerBankMatch(
     }
   }
 
+  // A verifikat that already books this payment, posted while its answer or
+  // its link was lost: refused, whatever the duplicate guard was told.
+  try {
+    const standing = await unlinkedMatchRefusal(supabase, companyId, invoice, { accountingMethod, isFullyPaid, customLines })
+    if (standing) return { ok: false, ...standing }
+  } catch (err) {
+    log.error('customer bank match stopped: a verifikat already posted could not be ruled out', err as Error)
+    return { ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'journal_entries' } }
+  }
+
   if (customLines) {
     const { balanced, totalDebit, totalCredit } = lineBalance(customLines)
     if (!balanced) {
@@ -389,7 +461,7 @@ export async function bookCustomerBankMatch(
 
   // One open period for every booking shape: the cash builder alone returns
   // null for a closed one, which could only be reported as a generic failure.
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, transaction.date)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, transaction.date)
   if (!fiscalPeriodId) {
     return { ok: false, code: 'INVOICE_PAID_NO_FISCAL_PERIOD', details: { payment_date: transaction.date } }
   }
@@ -760,7 +832,7 @@ export async function bookCustomerBankMatch(
   const invoiceJournalEntryId = invoice.journal_entry_id ?? sale.journalEntryId
   if (invoiceJournalEntryId) {
     try {
-      const { data: invoiceDoc } = await supabase
+      const { data: invoiceDoc, error: invoiceDocError } = await supabase
         .from('document_attachments')
         .select('storage_path, file_name, file_size_bytes, mime_type, sha256_hash')
         .eq('journal_entry_id', invoiceJournalEntryId)
@@ -768,6 +840,7 @@ export async function bookCustomerBankMatch(
         .eq('is_current_version', true)
         .limit(1)
         .maybeSingle()
+      if (invoiceDocError) throw dbError(invoiceDocError, "the invoice's document")
       if (invoiceDoc) {
         const { error: attachError } = await supabase.from('document_attachments').insert({
           user_id: userId,

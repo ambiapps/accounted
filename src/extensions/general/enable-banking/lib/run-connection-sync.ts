@@ -125,6 +125,8 @@ export async function runConnectionSync(input: ConnectionSyncInput): Promise<Con
       .eq('company_id', companyId),
   )
     .gte('fiscal_year_end', fromDate)
+    // The newest first: its sweep retries a bank sweep that did not finish.
+    .order('imported_at', { ascending: false })
     .limit(1)
     .maybeSingle()
   // An unanswered check counts as an overlap: auto-categorizing rows an
@@ -219,6 +221,7 @@ export async function runConnectionSync(input: ConnectionSyncInput): Promise<Con
       fromDate,
       toDate,
       returnedMin,
+      sieImportId: sieImport?.id ?? null,
       log,
     })
   }
@@ -294,7 +297,7 @@ async function withTimeout<T>(work: Promise<T>, timeoutMs: number | undefined): 
   if (!timeoutMs) return work
   // If the timeout wins, the fetches keep running: a late rejection must
   // not surface as an unhandledRejection, which ends a Node 22 process.
-  work.catch(() => {})
+  work.catch(() => {}) // see above: the race below still answers its rejection
   let handle: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     handle = setTimeout(() => reject(new Error(INITIAL_SYNC_TIMEOUT)), timeoutMs)

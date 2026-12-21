@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -20,17 +20,36 @@ export function Ink2ConfirmedFigures({
   periodId,
   figures,
   onSaved,
+  onUnsavedChange,
+  title,
+  intro,
+  unconfirmedNote,
 }: {
   periodId: string
   figures: Ink2ConfirmedFigure[]
   onSaved: () => void
+  /** Told whether an amount is typed and not saved, so that the page does not send the return without it. A stable function. */
+  onUnsavedChange?: (unsaved: boolean) => void
+  /** Overrides for a group whose file waits for the figures (4.7 e and f): its own heading and notes. */
+  title?: string
+  intro?: string
+  unconfirmedNote?: string
 }) {
   const t = useTranslations('reports')
   const locale = useLocale() as ErrorLocale
   const { canWrite } = useCanWrite()
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [drafts, setDrafts] = useState<Record<string, string | undefined>>({})
   const [saving, setSaving] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  const savedAmount = (figure: Ink2ConfirmedFigure) => figure.confirmed ?? figure.proposal
+  /** What the field holds, without the spaces between thousands. */
+  const typed = (figure: Ink2ConfirmedFigure) => (drafts[figure.code] ?? String(savedAmount(figure) ?? '')).replace(/\s/g, '')
+  const unsaved = figures.some((figure) => (typed(figure) === '' ? null : Number(typed(figure))) !== savedAmount(figure))
+  useEffect(() => {
+    onUnsavedChange?.(unsaved)
+    return () => onUnsavedChange?.(false)
+  }, [unsaved, onUnsavedChange])
 
   if (figures.length === 0) return null
 
@@ -45,7 +64,7 @@ export function Ink2ConfirmedFigures({
   }
 
   async function save(figure: Ink2ConfirmedFigure) {
-    const raw = (drafts[figure.code] ?? String(figure.confirmed ?? figure.proposal ?? '')).replace(/\s/g, '')
+    const raw = typed(figure)
     const amount = Number(raw)
     if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(amount)) {
       setError(t('ink2_confirm_whole_kronor'))
@@ -76,8 +95,8 @@ export function Ink2ConfirmedFigures({
 
   return (
     <div className="space-y-3">
-      <p className="font-medium text-foreground">{t('ink2_confirm_title')}</p>
-      <p>{t('ink2_confirm_intro')}</p>
+      <p className="font-medium text-foreground">{title ?? t('ink2_confirm_title')}</p>
+      <p>{intro ?? t('ink2_confirm_intro')}</p>
       {figures.map((figure) => (
         <div key={figure.code} className="space-y-2 rounded-md border p-3">
           <p className="text-foreground">
@@ -98,12 +117,20 @@ export function Ink2ConfirmedFigures({
               {t('ink2_confirm_without_plan', { count: figure.withoutPlan.length, names: list(figure.withoutPlan) })}
             </p>
           )}
-          <div className="flex items-center gap-2">
+          <div
+            className="flex items-center gap-2"
+            // An emptied field is no amount to save: the one that applies comes
+            // back, but not on the way to the button, which would confirm it.
+            onBlur={({ currentTarget, relatedTarget }) => {
+              if (typed(figure) !== '' || currentTarget.contains(relatedTarget)) return
+              setDrafts((prev) => ({ ...prev, [figure.code]: undefined }))
+            }}
+          >
             <Input
               inputMode="numeric"
               className="w-40 tabular-nums"
               aria-label={`${figure.ruta} ${figure.label}`}
-              value={drafts[figure.code] ?? String(figure.confirmed ?? figure.proposal ?? '')}
+              value={drafts[figure.code] ?? String(savedAmount(figure) ?? '')}
               disabled={!canWrite || saving !== null}
               onChange={(event) => setDrafts((prev) => ({ ...prev, [figure.code]: event.target.value }))}
             />
@@ -111,6 +138,9 @@ export function Ink2ConfirmedFigures({
               type="button"
               size="toolbar"
               disabled={!canWrite || saving !== null}
+              // Safari gives a clicked button no focus, so the field would be
+              // left for nothing: a click leaves the focus where it is.
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => void save(figure)}
             >
               {figure.confirmed === null ? t('ink2_confirm_save') : t('ink2_confirm_update')}
@@ -118,7 +148,7 @@ export function Ink2ConfirmedFigures({
           </div>
           <p>
             {figure.confirmed === null
-              ? t('ink2_confirm_unconfirmed')
+              ? (unconfirmedNote ?? t('ink2_confirm_unconfirmed'))
               : t('ink2_confirm_confirmed', { amount: formatWholeKronor(figure.confirmed) })}
           </p>
         </div>

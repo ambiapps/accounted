@@ -25,6 +25,9 @@
  *   2. already-explained guard: posted vouchers that already book this bank
  *      row (each invoice marked paid by hand, a Bankgirot aggregate) refuse
  *      the batch unless force=true names exactly that set;
+ *   2b. a payment of one of the supplier invoices the books already hold
+ *      without the invoice knowing (lib/invoices/unlinked-verifikat.ts)
+ *      refuses the batch; customer invoices are asked the same in 3s;
  *   3. kontantmetoden: an invoice with no booking yet has no 1510/2440 to
  *      clear. Customer invoices of SEK paid in full book their sale in the
  *      samlingsverifikat instead, each with the single cash match's lines
@@ -112,6 +115,7 @@ import {
 } from '@/lib/invoices/batch-allocation-preview'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { dbError } from '@/lib/errors/db-error'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import type { SqlBusinessEventLink } from '@/lib/bookkeeping/business-event-link'
 import { batchAllocationBusinessEvent, type BatchAllocationFacts } from '@/lib/bookkeeping/sql-posting-business-events'
@@ -131,6 +135,7 @@ import { rotRutPayoutBusinessEvent } from '@/lib/bookkeeping/rot-rut-business-ev
 import { ID_READ_CHUNK } from '@/lib/reconciliation/limits'
 import { invoiceDocumentRefusal, type InvoiceDocumentFields } from '@/lib/transactions/invoice-document-refusal'
 import { bankRowRefusalCode, decideBankRowRebookingById } from '@/lib/transactions/is-booked'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { chunk } from '@/lib/utils'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import {
@@ -346,6 +351,7 @@ export async function matchTransactionBatch(
   if (explained.status === 'blocked') {
     // The row's cash account names the reconciliation account the vouchers
     // link through (bank:<cash_account_id>), for a refusal that says how.
+    // read-error-ignored: only names the account in a refusal given either way; unread, the refusal names none
     const { data: row } = await supabase
       .from('transactions')
       .select('cash_account_id')
@@ -370,6 +376,20 @@ export async function matchTransactionBatch(
       code: 'BATCH_TX_EXPLAINED_CHECK_FAILED',
       details: { reason: 'detector_failed', force_rejected: true },
     }
+  }
+
+  // 2b. A verifikat that already books a payment of one of the supplier
+  // invoices, posted while its answer or its link was lost: never a second
+  // one, whatever force says. The customer invoices are asked in 3s.
+  const supplierInvoiceIds = allocations.flatMap((a) =>
+    a.kind === 'supplier_invoice' && a.supplier_invoice_id ? [a.supplier_invoice_id] : [],
+  )
+  try {
+    const standing = await unlinkedVerifikatRefusal(supabase, companyId, supplierInvoiceIds, 'supplier_payment')
+    if (standing) return { ok: false, code: standing.code, details: { ...standing.details } }
+  } catch (err) {
+    txLog.error('match-batch: a verifikat already posted could not be ruled out', err as Error)
+    return failed(err)
   }
 
   // 3. Kontantmetoden. Fail closed on a lookup error: booking the wrong
@@ -473,17 +493,18 @@ export async function matchTransactionBatch(
   // 3b. A deferring company's unbooked supplier invoices are booked first,
   // dated as the Bokför step dates them; the batch's own date must take the
   // samlingsverifikation, checked before anything is booked.
-  const supplierInvoiceIds = allocations.flatMap((a) =>
-    a.kind === 'supplier_invoice' && a.supplier_invoice_id ? [a.supplier_invoice_id] : [],
-  )
   const registrations = await planRegistrationsBeforeBatchSettlement(ctx, supplierInvoiceIds, {
+    // Throws on a failed read, which the planner answers as its refusal: an
+    // unread date is not an unknown one, and the date's period check decides
+    // whether anything is booked.
     settlementDate: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('transactions')
         .select('date')
         .eq('id', transactionId)
         .eq('company_id', companyId)
         .maybeSingle()
+      if (error) throw dbError(error, 'bank row date read')
       return (data as { date?: string | null } | null)?.date ?? null
     },
   })
@@ -493,13 +514,15 @@ export async function matchTransactionBatch(
   // dated as the Bokför step dates them; the batch's own date must take the
   // samlingsverifikation, checked before anything is booked.
   const sales = await planSalesBeforeBatchSettlement(ctx, customerInvoiceIds, {
+    // Throws on a failed read, as above.
     settlementDate: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('transactions')
         .select('date')
         .eq('id', transactionId)
         .eq('company_id', companyId)
         .maybeSingle()
+      if (error) throw dbError(error, 'bank row date read')
       return (data as { date?: string | null } | null)?.date ?? null
     },
   })

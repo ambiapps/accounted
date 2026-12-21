@@ -177,12 +177,15 @@ export const GET = withApiV1<{ params: Promise<{ companyId: string; id: string; 
     if (!data) {
       // Distinguish "run missing" from "employee not in run" so agents get an
       // actionable 404 body either way.
-      const { data: run } = await ctx.supabase
+      const { data: run, error: runError } = await ctx.supabase
         .from('salary_runs')
         .select('id')
         .eq('company_id', ctx.companyId!)
         .eq('id', runParse.data)
         .maybeSingle()
+      if (runError) {
+        return v1ErrorResponse(runError, ctx.log, { requestId: ctx.requestId })
+      }
       if (!run) {
         return v1ErrorResponseFromCode('SALARY_RUN_NOT_FOUND', ctx.log, { requestId: ctx.requestId })
       }
@@ -280,6 +283,7 @@ registerEndpoint({
     'Run POST /calculate afterwards: gross, tax and totals reflect the new salary only after recalculation.',
     'On an ordinary run, do NOT edit the monthly_salary line item instead: recalculation rebuilds base salary lines from this per-run value.',
     'monthly_salary is for a monthly-paid employee: for an hourly one it returns 400 SALARY_RUN_SALARY_FIELD_MISMATCH (details.salary_type). On a correction run the payslip keeps the salary type the corrected month was paid on, whatever the employee has today.',
+    'employment_degree in the answer is the degree the run prices the payslip at: the employee\'s today on an ordinary run, and on a correction the degree the paid run\'s calculation saved, else the employee\'s today.',
     'A run created with external_pay_lines pays the Grundlön or Timlön lines it was sent, so this returns 409 SALARY_RUN_PAY_LINES_GIVEN: change that line through the lines endpoints instead.',
   ],
   example: {
@@ -326,6 +330,7 @@ export const PATCH = withApiV1<{ params: Promise<{ companyId: string; id: string
     try {
       body = await request.json()
     } catch {
+      // A body that cannot be read as JSON is the caller's error: answered as a 400.
       return v1ErrorResponseFromCode('VALIDATION_ERROR', ctx.log, {
         requestId: ctx.requestId,
         details: { message: 'Request body must be JSON.' },

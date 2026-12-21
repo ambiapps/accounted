@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react'
 import { declaredAvgifterNote, effectiveRow, effectiveRunTotals } from '@/lib/salary/effective-figures'
 import { regionalSupportForRun } from '@/lib/salary/regional-support'
 import { runRowVacation } from '@/lib/salary/run-row-vacation'
-import { pricedPayType } from '@/lib/salary/line-item-roles'
+import { pricedPayType, pricedRateAndDegree } from '@/lib/salary/line-item-roles'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
@@ -28,6 +28,7 @@ import type { ReviewReason, ReviewWarning } from '@/lib/salary/run-review'
 import { useRunReview } from './use-run-review'
 import { cn } from '@/lib/utils'
 import { roundOre } from '@/lib/money'
+import { degreeAdjustedMonthlySalary } from '@/lib/salary/work-schedule'
 import type { EmployeeMasked, SalaryRunEmployee } from '@/types'
 import { formatRunAmount, periodLabelOf, type RunDetail } from './types'
 
@@ -50,11 +51,12 @@ type SreWithEmployee = SalaryRunEmployee & {
 
 /**
  * How a row is paid, in the figures the next calculation uses. A draft
- * prices the employee's live pay type (a correction the row's own:
- * pricedPayType), rate and degree, and the row's own monthly salary unless
- * the pay type changed since the employee joined the run: then the
- * employee's (lib/salary/run-calculation.ts, base-salary-line.ts).
- * Past draft the row's own columns are the only figures there are.
+ * prices the employee's live pay type, rate and degree (a correction the
+ * paid payslip's own: pricedPayType, pricedRateAndDegree), and the row's own
+ * monthly salary unless the pay type changed since the employee joined the
+ * run: then the employee's (lib/salary/run-calculation.ts,
+ * base-salary-line.ts). Past draft the row's own columns are the only
+ * figures there are.
  */
 function payBasis(sre: SalaryRunEmployee, run: RunDetail) {
   const isDraft = run.status === 'draft'
@@ -62,11 +64,17 @@ function payBasis(sre: SalaryRunEmployee, run: RunDetail) {
   const live = isDraft ? employee : undefined
   const salaryType = pricedPayType(run, sre.salary_type, live?.salary_type) || sre.salary_type
   const typeChanged = salaryType !== sre.salary_type
+  const priced = live
+    ? pricedRateAndDegree(run, sre, {
+        hourly_rate: live.hourly_rate,
+        employment_degree: Number(live.employment_degree ?? sre.employment_degree),
+      })
+    : null
   return {
     salaryType,
     monthlySalary: typeChanged ? (salaryType === 'monthly' ? live?.monthly_salary || 0 : 0) : sre.monthly_salary,
-    hourlyRate: live?.hourly_rate ?? null,
-    degree: Number(live?.employment_degree ?? sre.employment_degree),
+    hourlyRate: priced?.hourlyRate ?? null,
+    degree: priced ? priced.employmentDegree : Number(sre.employment_degree),
   }
 }
 
@@ -157,6 +165,9 @@ export function RunEmployeesTable({
       case 'reports_waiting': return t('review_warning_reports_waiting', { count: warning.count })
       case 'employment_ends': return t('review_warning_employment_ends', { date: warning.date })
       case 'negative_net': return t('review_warning_negative_net', { amount: formatRunAmount(warning.net) })
+      case 'sports_compensation_earlier':
+        return t('review_warning_sports_compensation_earlier', { limit: formatRunAmount(warning.limit), exempt: formatRunAmount(warning.exempt) })
+      case 'sports_compensation_limit': return t('review_warning_sports_compensation_limit', { limit: formatRunAmount(warning.limit) })
       default: return t(`review_warning_${warning.code}`)
     }
   }
@@ -343,7 +354,7 @@ export function RunEmployeesTable({
                   <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
                     {t('degree_hint', {
                       degree: degree.toLocaleString('sv-SE'),
-                      amount: formatRunAmount(roundOre((basis.monthlySalary || 0) * (degree / 100))),
+                      amount: formatRunAmount(degreeAdjustedMonthlySalary(basis.monthlySalary, degree)),
                     })}
                   </span>
                 ) : null

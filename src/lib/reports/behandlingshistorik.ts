@@ -8,6 +8,7 @@ import { SOURCE_TYPE_LABELS_SV } from '@/lib/reports/systemdokumentation'
 import { getPackage, packageForConfigKey } from '@/lib/modules/packages'
 import { parseGrantPolicyVersion } from '@/lib/grants/types'
 import { approvalDoorOf } from '@/lib/suggestion-log/approval-door'
+import { isRuleLinkBasis } from '@/lib/links/link-basis'
 import { agentDisplayName, formatActorAttribution } from '@/lib/attribution/format-actor'
 import {
   buildDecisionReceipts,
@@ -361,7 +362,8 @@ export const AUDITED_TABLES = [
   'employees',
   // Skattekonto links and ignores (migration 20261101003500, accounted#50):
   // who linked a Skatteverket row to a verifikat, unlinked it, set it aside
-  // or restored it. The sync's own updates of the mirror write nothing.
+  // or restored it, and which rows the sync linked by itself. The sync's own
+  // updates of the mirror write nothing.
   'skattekonto_transactions',
   // Pågående arbeten (K3 kapitel 23, migration 20261027180109): the method
   // and the account the year's adjustment is booked on, chosen, changed and
@@ -416,6 +418,9 @@ const JOURNAL_ENTRY_FIELDS: Record<string, string> = {
   voucher_number: 'Verifikationsnummer',
   fiscal_period_id: 'Räkenskapsår',
   status: 'Status',
+  // On a booked verifikat only the opening balance mark changes it, set
+  // ("Märk som IB") or taken off: what the year opens on moves with it.
+  source_type: 'Källa',
 }
 
 const ACCOUNT_FIELDS: Record<string, string> = {
@@ -473,6 +478,9 @@ const SETTINGS_FIELDS: Record<string, string> = {
   preliminary_tax_monthly: 'Preliminärskatt per månad',
   preliminary_tax_first_due_date: 'Första förfallodag för debiterad preliminärskatt',
   ink3_exempt_through: 'Befrielse från särskild uppgift till och med',
+  income_return_required: 'Ska lämna inkomstdeklaration',
+  vat_byraanstand: 'Byråanstånd för helårsmoms',
+  vat_vmb_forenklad: 'Förenklad vinstmarginalbeskattning',
   agi_workplace_street: 'Tjänsteställe för arbetsgivardeklarationen, gatuadress',
   agi_workplace_city: 'Tjänsteställe för arbetsgivardeklarationen, ort',
   entity_type: 'Företagsform',
@@ -509,6 +517,7 @@ const SETTINGS_VALUE_LABELS: Record<string, Record<string, string>> = {
   accounting_method: { accrual: 'Faktureringsmetoden', invoice: 'Faktureringsmetoden', cash: 'Kontantmetoden' },
   moms_period: { monthly: 'Månad', quarterly: 'Kvartal', yearly: 'Helår', none: 'Ingen' },
   entity_type: { aktiebolag: 'Aktiebolag', enskild_firma: 'Enskild firma', ideell_forening: 'Ideell förening' },
+  reverse_charge_kind: { eu_goods: 'ruta 20', eu_services: 'ruta 21', non_eu_services: 'ruta 22' },
 }
 
 const PERIOD_FIELDS: Record<string, string> = {
@@ -606,6 +615,8 @@ const CATEGORIZATION_TEMPLATE_FIELDS: Record<string, string> = {
   credit_account: 'Kreditkonto',
   vat_treatment: 'Momshantering',
   vat_account: 'Momskonto',
+  // The box the rule books its reverse charge in (migration 20261216161000).
+  reverse_charge_kind: 'Ruta för omvänd skattskyldighet',
   category: 'Kategori',
   line_pattern: 'Radmönster',
   default_dimensions: 'Dimensioner',
@@ -627,7 +638,7 @@ const BOOKING_TEMPLATE_FIELDS: Record<string, string> = {
 
 /**
  * An employee's pay basis: the columns audit_employee_pay_basis (migration
- * 20261213114634) writes to audit_log, in its order. A unit test holds this
+ * 20261220180537) writes to audit_log, in its order. A unit test holds this
  * list and the trigger's together.
  */
 export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
@@ -644,6 +655,7 @@ export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
   tax_table_number: 'Skattetabell',
   tax_column: 'Skattekolumn',
   is_sidoinkomst: 'Sidoinkomst (30 % skatteavdrag)',
+  sports_compensation: 'Idrottsersättning',
   jamkning_percentage: 'Jämkning (%)',
   jamkning_valid_from: 'Jämkning gäller från',
   jamkning_valid_to: 'Jämkning gäller till',
@@ -716,7 +728,9 @@ const COLLAPSIBLE: Record<string, CollapseRule> = {
   'document.deleted': { minSize: 3, event: 'Underlag borttagna', noun: 'underlag', category: 'ovrigt', mode: 'documents' },
   // A matched period or a set-aside history writes one row per Skatteverket event.
   'skattekonto.linked': { minSize: 10, event: 'Skattekontohändelser kopplade till verifikat', noun: 'händelser', category: 'beslut', mode: 'documents' },
+  'skattekonto.auto_linked': { minSize: 10, event: 'Skattekontohändelser kopplade automatiskt till verifikat', noun: 'händelser', category: 'beslut', mode: 'documents' },
   'skattekonto.unlinked': { minSize: 10, event: 'Skattekontohändelsers kopplingar borttagna', noun: 'händelser', category: 'beslut', mode: 'documents' },
+  'skattekonto.link_ended': { minSize: 10, event: 'Skattekontohändelsers kopplingar upphörda med verifikationerna', noun: 'händelser', category: 'beslut', mode: 'documents' },
   'skattekonto.ignored': { minSize: 10, event: 'Skattekontohändelser ignorerade', noun: 'händelser', category: 'beslut', mode: 'documents' },
   'skattekonto.restored': { minSize: 10, event: 'Ignorerade skattekontohändelser återställda', noun: 'händelser', category: 'beslut', mode: 'documents' },
 }
@@ -752,6 +766,7 @@ function fmtValue(value: unknown, key?: string): string {
   if (typeof value === 'boolean') return value ? 'Ja' : 'Nej'
   if (typeof value === 'number') return String(value)
   if (typeof value === 'string') {
+    if (key === 'source_type') return sourceTypeLabel(value)
     const mapped = key ? (SETTINGS_VALUE_LABELS[key] ?? EMPLOYEE_VALUE_LABELS[key])?.[value] : undefined
     return truncate(mapped ?? value)
   }
@@ -916,6 +931,8 @@ interface NormaliseContext {
    * period (fetchLinkedEntries). Absent when nothing was looked up.
    */
   linkedEntryById?: Map<string, LinkedEntryRow>
+  /** Who set or took off an opening balance mark (fetchMarkedBy). */
+  markedBy?: Map<string, RawActor>
   /** The two rows of each period decision, read as one event (pairPeriodDecisionRows). */
   periodDecisionTwins?: PeriodDecisionTwins
 }
@@ -1384,6 +1401,7 @@ function journalEntryAuditEvent(
         event: 'Verifikation ändrad',
         object,
         details: lines,
+        actor: keys.includes('source_type') ? ctx.markedBy?.get(markKey(row)) : undefined,
       })
     }
     default:
@@ -2590,7 +2608,11 @@ function linkedEntryLabel(entryId: string, ctx: NormaliseContext): string {
  * audit_skattekonto_transactions_link, migration 20261101003500): the
  * trigger writes write_audit_log's whole row, and only when journal_entry_id
  * or is_ignored changed. A link to the verifikat Bokför created for the row
- * (source 'system', source_id = the row) reads as booked.
+ * (source 'system', source_id = the row) reads as booked, and one the sync
+ * made by rule (link_basis rule_*) as automatic: the person on the line then
+ * only started the sync, or nobody did. A link taken off a row is noted on it
+ * (link_removed_at, 20261217091137); one that went without the note ended with
+ * its verifikat, reversed or deleted.
  */
 function skattekontoLinkAuditEvent(row: AuditLogEntry, ctx: NormaliseContext): RawBehandlingshistorikEvent | null {
   if (row.action !== 'UPDATE') return null
@@ -2619,13 +2641,21 @@ function skattekontoLinkAuditEvent(row: AuditLogEntry, ctx: NormaliseContext): R
   } else {
     if (newEntry && !oldEntry) {
       const entry = ctx.linkedEntryById?.get(newEntry)
-      const booked = (entry?.source_type === 'system' || entry?.source_type === 'tax_account') && !!entry.source_id && entry.source_id === row.record_id
-      code = booked ? 'skattekonto.booked' : 'skattekonto.linked'
-      event = booked ? 'Skattekontohändelse bokförd' : 'Skattekontohändelse kopplad till verifikat'
+      const byRule = isRuleLinkBasis(after.link_basis)
+      const booked = !byRule && (entry?.source_type === 'system' || entry?.source_type === 'tax_account') && !!entry.source_id && entry.source_id === row.record_id
+      code = booked ? 'skattekonto.booked' : byRule ? 'skattekonto.auto_linked' : 'skattekonto.linked'
+      event = booked
+        ? 'Skattekontohändelse bokförd'
+        : byRule
+          ? 'Skattekontohändelse kopplad automatiskt till verifikat'
+          : 'Skattekontohändelse kopplad till verifikat'
       details.push(`Verifikat: ${linkedEntryLabel(newEntry, ctx)}`)
     } else if (oldEntry && !newEntry) {
-      code = 'skattekonto.unlinked'
-      event = 'Skattekontohändelsens koppling borttagen'
+      const ended = 'link_removed_at' in after && after.link_removed_at === before.link_removed_at
+      code = ended ? 'skattekonto.link_ended' : 'skattekonto.unlinked'
+      event = ended
+        ? 'Skattekontohändelsens koppling upphörd med verifikationen'
+        : 'Skattekontohändelsens koppling borttagen'
       details.push(`Verifikat: ${linkedEntryLabel(oldEntry, ctx)}`)
     } else {
       code = 'skattekonto.relinked'
@@ -3796,6 +3826,38 @@ async function fetchLinkedEntries(
   return out
 }
 
+const markKey = (row: Pick<AuditLogEntry, 'record_id' | 'created_at'>) => `${row.record_id} ${toMs(row.created_at)}`
+
+/**
+ * Who set or took off the opening balance mark of the verifikat in `rows`.
+ * The function that does it logs its caller in a row of its own, in the same
+ * transaction as the trigger's. The trigger's named whoever made the
+ * verifikat until 20261029110000. Reads nothing when no mark moved.
+ */
+async function fetchMarkedBy(supabase: SupabaseClient, companyId: string, rows: AuditLogEntry[]): Promise<Map<string, RawActor>> {
+  const markedBy = new Map<string, RawActor>()
+  const ids = rows.flatMap((row) =>
+    row.table_name === 'journal_entries' && row.action === 'UPDATE' && row.record_id && !same(row.old_state?.source_type, row.new_state?.source_type)
+      ? [row.record_id]
+      : [],
+  )
+  for (const part of chunk([...new Set(ids)], LINKED_ENTRY_CHUNK)) {
+    const { data, error } = await supabase
+      .from('audit_log')
+      .select('record_id, created_at, actor_id, actor_type, actor_label')
+      .eq('company_id', companyId)
+      // Named for its index: without it the company's whole log is read.
+      .eq('table_name', 'journal_entries')
+      .in('record_id', part)
+      .like('description', 'Re-tagged source_type %')
+    if (error) throw dbError(error, null)
+    for (const row of (data ?? []) as AuditLogEntry[]) {
+      markedBy.set(markKey(row), { ...baseAuditActor(row), user_id: row.actor_id })
+    }
+  }
+  return markedBy
+}
+
 async function fetchMigrationResets(supabase: SupabaseClient, companyId: string): Promise<MigrationResetRow[]> {
   // Two equality queries instead of one `.or()`: the reset row is relevant to
   // both the archived source company and its replacement, and the schema guard
@@ -4211,7 +4273,8 @@ export async function generateBehandlingshistorik(
   const linkedIds = linkedEntryIds(auditRows)
   const linkedEntryById = linkedIds.length > 0 ? await fetchLinkedEntries(supabase, companyId, linkedIds) : undefined
   const periodDecisionTwins = pairPeriodDecisionRows(auditRows)
-  const ctx: NormaliseContext = { rattelseMetadataAt, entryById, linkedEntryById, periodDecisionTwins }
+  const markedBy = await fetchMarkedBy(supabase, companyId, auditRows)
+  const ctx: NormaliseContext = { rattelseMetadataAt, entryById, linkedEntryById, markedBy, periodDecisionTwins }
   for (const row of auditRows) {
     const ev = auditRowToEvent(row, ctx)
     if (ev) raw.push(ev)

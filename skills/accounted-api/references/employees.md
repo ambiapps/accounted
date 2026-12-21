@@ -99,12 +99,14 @@ Creates a new employee for the company. Requires Idempotency-Key (UUID). Support
 - personnummer must be exactly 12 digits with the YYYYMMDD prefix (not the short 10-digit form).
 - employee_number (anställningsnummer, 1 to 30 characters) is the key a time system, a payroll app or a PAXml file (anstid) names the employee by. One per company whatever its case: a number another employee has, active or not, returns 409 EMPLOYEE_NUMBER_TAKEN with details.employee_id.
 - Duplicate personnummer within a company returns 409 EMPLOYEE_DUPLICATE_PERSONNUMMER. Personnummer is unique per (company_id, personnummer).
-- For A-skatt employees who are not sidoinkomst, tax_table_number is required (29-42).
+- For A-skatt employees who are not sidoinkomst or idrottsersättning (sports_compensation), tax_table_number is required (29-42).
+- tax_column (1-6) is kept as sent. Left out, it is the column for salary at the person's age: 1, or 3 for a person who had turned the tax tables' age limit when the year began (66 for 2026, 67 from 2027). meta.warnings says so when 3 was chosen (EMPLOYEE_TAX_COLUMN_SENIOR; a pension belongs in column 2), and when the personnummer gives no possible birth year and 1 was used (EMPLOYEE_TAX_COLUMN_UNKNOWN_AGE). Correct it with PATCH /employees/{id}.
 - salary_type drives which salary field is required: monthly_salary for monthly, hourly_rate for hourly.
 - personnel_category defaults to tjansteman (72xx wage accounts). Set arbetare for kollektivanställda so their wages book on 7010, vacation pay on 7082 and the vacation liability change on 7090. Ignored for company_owner and board_member.
 - A worker reported to Fora every month (Avtalspension SAF-LO) needs fora_fok_id (FOK plus six digits, from Fora's Mina sidor) together with fora_fok_start_date; never on company_owner or board_member (400).
 - The response masks personnummer; never echo back the supplied value. Detail endpoint (deliberate drill-in) returns the full value.
 - regional_support (works only at a fast driftställe in a stödområde) counts the employee in the regionalt stöd avdrag, ruta 471 and 476, in runs calculated while the company has it on. Left out, the employee is not counted. Employee responses do not return it.
+- sports_compensation (idrottsersättning, SAL 2 kap. 19 § and SFL 10 kap. 4 § 4) is for an idrottsutövare paid by an allmännyttig ideell förening that promotes sport, when the pay of the whole calendar year is expected to stay below half a prisbasbelopp: no skatteavdrag, no avgifter, and the pay is declared in ruta 131. Any other legal form returns 400. tax_table_number is not needed with it. A salary run warns when the pay of the year reaches the limit, and keeps warning after the tick is removed until the earlier runs of the year are corrected, because avgifter are then due on them too (SAL 2 kap. 24 §). Employee responses do not return it.
 - vaxa_stod_eligible never lowers the arbetsgivaravgifter: from redovisningsperiod 202601 (Lag 2025:1334) the AGI declares the full avgifter and the company applies to Skatteverket for the refund after filing. A salary run paid inside vaxa_stod_start..vaxa_stod_end (end optional; never past the 24th calendar month counted from the start month) notes the expected refund per employee and warns to apply.
 
 | Parameter | In | Type | Required | Notes |
@@ -160,7 +162,8 @@ Request body:
   workplace_city?: string,
   workplace_several?: boolean,
   arbetsstallenummer?: number,
-  regional_support?: boolean
+  regional_support?: boolean,
+  sports_compensation?: boolean
 }
 ```
 
@@ -377,6 +380,7 @@ Partial update of an employee. Only the fields supplied in the body are changed:
 - is_active only decides whether the employee is on active rosters and picked up by NEW salary runs. Reactivating does not add the employee to a salary run that already exists: add them to a draft run with POST /salary-runs/{id}/employees. A run also leaves out an employee whose employment_end is before the pay period, active or not.
 - personnummer in the body is ignored by this endpoint. To change it you must DELETE and recreate.
 - salary_type changes require the matching salary field in the same request: switching to monthly without monthly_salary returns 400.
+- A new monthly_salary also reaches the draft salary runs whose payslip still holds the old one; a salary set on a run (PATCH /salary-runs/{id}/employees/{employeeId}) is kept. A correction run keeps the monthly salary its corrected month was paid (set another one on the correction itself), and the hourly_rate and employment_degree the paid run's calculation saved; for a payslip calculated before they were saved they are read from the employee, with a warning.
 - A cleared field is checked against the stored row: nulling monthly_salary on a monthly employee, tax_table_number on an A-skatt employee without sidoinkomst, vaxa_stod_start while Växa-stöd is on, or only one of clearing_number/bank_account_number returns 400. To end an ongoing employment set employment_end; to reopen it send employment_end: null.
 - tax_table_number changes only take effect on future salary runs; runs already in `review` or beyond use a frozen snapshot.
 - extra_tax_amount and extra_tax_percentage are exclusive: setting one while the other is stored returns 400, so send the other as null in the same PATCH. A draft run picks the change up at its next calculation.
@@ -386,6 +390,7 @@ Partial update of an employee. Only the fields supplied in the body are changed:
 - An enskild firma cannot employ its owner or board: employment_type company_owner or board_member returns 400 VALIDATION_ERROR on employment_type (the owner takes eget uttag, not salary).
 - Changing employment_degree on a sammaloneregeln employee returns 400 EMPLOYEE_SAMMALONEREGELN_DEGREE_CHANGED (semesterlagen 16 § second paragraph points 3-4 then calculates holiday pay under procentregeln). Send vacation_rule: "procentregeln" in the same PATCH, or sammaloneregeln_kollektivavtal_confirmed: true when a central kollektivavtal keeps sammalöneregeln (2 a §); the confirmation is recorded in the audit trail. hours_per_week and workdays_per_week do not trigger it.
 - regional_support (works only at a fast driftställe in a stödområde) counts the employee in the regionalt stöd avdrag, ruta 471 and 476, in runs calculated while the company has it on. Employee responses do not return it.
+- sports_compensation (idrottsersättning, SAL 2 kap. 19 § and SFL 10 kap. 4 § 4) is for an idrottsutövare paid by an allmännyttig ideell förening that promotes sport, when the pay of the whole calendar year is expected to stay below half a prisbasbelopp: no skatteavdrag, no avgifter, and the pay is declared in ruta 131. Any other legal form returns 400. A salary run warns when the pay of the year reaches the limit, and keeps warning after the tick is removed until the earlier runs of the year are corrected, because avgifter are then due on them too (SAL 2 kap. 24 §). Employee responses do not return it.
 - vaxa_stod_eligible never lowers the arbetsgivaravgifter: from redovisningsperiod 202601 (Lag 2025:1334) the AGI declares the full avgifter and the company applies to Skatteverket for the refund after filing. A salary run paid inside vaxa_stod_start..vaxa_stod_end (end optional; never past the 24th calendar month counted from the start month) notes the expected refund per employee and warns to apply.
 
 | Parameter | In | Type | Required | Notes |
@@ -443,6 +448,7 @@ Request body:
   workplace_several?: boolean,
   arbetsstallenummer?: number | null,
   regional_support?: boolean,
+  sports_compensation?: boolean,
   is_active?: boolean,
   sammaloneregeln_kollektivavtal_confirmed?: boolean
 }
@@ -2501,14 +2507,14 @@ Example response `200`:
 **The month's payroll as a checklist: what is done, what is next, who acts and by when.**
 `scope:payroll:read · risk:low · idempotent`
 
-Returns the payroll month in progress: the oldest salary run of the last months whose payroll is not finished (booked with its AGI filed), else the next month with no run yet. Seven steps in order: inputs (absence, vacation and hours employees reported through their own login wait for a decision), calculate, approve (by the banking day before payday, so the pay reaches the employees on the day), pay, payslips, agi (the arbetsgivardeklaration of the payout month, with the day its tax and avgifter are due) and book. next_step is the first step not done. waiting counts what waits on the employer from the employees, and how many employees report through a login of their own.
+Returns the payroll month in progress: the oldest salary run of the last months whose payroll is not finished (booked with its AGI filed), else the next month with no run yet. Seven steps in order: inputs (absence, vacation and hours employees reported through their own login wait for a decision), calculate, approve (by the banking day before payday, so the pay reaches the employees on the day), payslips (sent before the pay, so an employee can point out a missed day while the run can still be unapproved), pay, agi (the arbetsgivardeklaration of the payout month, with the day its tax and avgifter are due) and book. next_step is the first step not done. waiting counts what waits on the employer from the employees, and how many employees report through a login of their own.
 
 **Use when:** Running the month: start here to know what to do next, and come back after each step.
 **Do not use for:** A run's figures: accounted_get_salary_run. The list of runs: accounted_list_salary_runs.
 
 **Pitfalls:**
 - run is null when the month has no salary run yet: next_step is then inputs or calculate, and the run is created with accounted_create_salary_run.
-- A step can be done before the step listed above it (payslips sent before payment): read each step's state, not only next_step.
+- A step can be done before the step listed above it (paid before the payslips went out; the pay never waits for them): read each step's state, not only next_step.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -2521,9 +2527,9 @@ Response `200`:
     period: { period_year: number, period_month: number },
     payment_date: string,
     run: { salary_run_id: string, status: string, calculation: "not_calculated" | "stale" | "current" } | null,
-    steps: { key: "inputs" | "calculate" | "approve" | "pay" | "payslips" | "agi" | "book", state: "done" | "current" | "attention" | "upcoming", actor: "you" | "employees" | "accounted", due_date: string | null }[],
-    next_step: "inputs" | "calculate" | "approve" | "pay" | "payslips" | "agi" | "book" | null,
-    waiting: { absence_requests: number, worked_hours_reports: number, employees_with_login: number },
+    steps: { key: "inputs" | "calculate" | "approve" | "payslips" | "pay" | "agi" | "book", state: "done" | "current" | "attention" | "upcoming", actor: "you" | "employees" | "accounted", due_date: string | null }[],
+    next_step: "inputs" | "calculate" | "approve" | "payslips" | "pay" | "agi" | "book" | null,
+    waiting: { absence_requests: number, worked_hours_reports: number, pay_input_reports: number, employees_with_login: number },
     auto_run_date: string | null
   },
   meta: {
@@ -2572,13 +2578,13 @@ Example response `200`:
         "due_date": "2026-12-22"
       },
       {
-        "key": "pay",
+        "key": "payslips",
         "state": "upcoming",
         "actor": "you",
         "due_date": "2026-12-23"
       },
       {
-        "key": "payslips",
+        "key": "pay",
         "state": "upcoming",
         "actor": "you",
         "due_date": "2026-12-23"
@@ -2600,6 +2606,7 @@ Example response `200`:
     "waiting": {
       "absence_requests": 2,
       "worked_hours_reports": 0,
+      "pay_input_reports": 0,
       "employees_with_login": 5
     },
     "auto_run_date": null
@@ -2948,7 +2955,7 @@ Response `200`:
 ```ts
 {
   data: {
-    pay_types: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, pay_type_id: string, created_at: string, updated_at: string }[]
+    pay_types: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, employee_reportable: boolean, pay_type_id: string, created_at: string, updated_at: string }[]
   },
   meta: {
     request_id: string,
@@ -2975,6 +2982,7 @@ Example response `200`:
         "account_number": null,
         "default_unit_price": 38.5,
         "is_active": true,
+        "employee_reportable": false,
         "created_at": "2026-12-09T08:00:00Z",
         "updated_at": "2026-12-09T08:00:00Z"
       }
@@ -3005,6 +3013,7 @@ Adds a pay type: a code (what another system sends), a name for the payslip, the
 - A payslip line copies the pay type's type, name, account and price when it is added: a later change reaches only lines added afterwards, never a booked run.
 - A code that exists already, in any case, answers 409 PAY_TYPE_CODE_TAKEN with details.pay_type_id.
 - An account that is not active in the chart, or one in 2710-2739, answers VALIDATION_ERROR on account_number.
+- employee_reportable true needs item_type other and a default_unit_price above 0 (VALIDATION_ERROR otherwise): an employee reports a quantity, priced at the pay type's price.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -3020,7 +3029,8 @@ Request body:
   item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other",
   account_number?: string | null,
   default_unit_price?: number | null,
-  is_active?: boolean
+  is_active?: boolean,
+  employee_reportable?: boolean
 }
 ```
 
@@ -3038,7 +3048,7 @@ Response `200`:
 ```ts
 {
   data: {
-    pay_type: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, pay_type_id: string, created_at: string, updated_at: string }
+    pay_type: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, employee_reportable: boolean, pay_type_id: string, created_at: string, updated_at: string }
   },
   meta: {
     request_id: string,
@@ -3064,6 +3074,7 @@ Example response `200`:
       "account_number": null,
       "default_unit_price": 38.5,
       "is_active": true,
+      "employee_reportable": false,
       "created_at": "2026-12-09T08:00:00Z",
       "updated_at": "2026-12-09T08:00:00Z"
     }
@@ -3091,6 +3102,7 @@ Changes a pay type's name, account, default unit price or active switch (is_acti
 - A payslip line copies the pay type's type, name, account and price when it is added: a later change reaches only lines added afterwards, never a booked run.
 - Changing item_type once a payslip line uses the pay type answers 409 PAY_TYPE_IN_USE.
 - A switched-off pay type cannot be named on a new line (PAY_TYPE_INACTIVE); lines that already name it keep it.
+- employee_reportable true needs item_type other and a default_unit_price above 0 (VALIDATION_ERROR otherwise): an employee reports a quantity, priced at the pay type's price.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -3106,7 +3118,8 @@ Request body:
   item_type?: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other",
   account_number?: string | null,
   default_unit_price?: number | null,
-  is_active?: boolean
+  is_active?: boolean,
+  employee_reportable?: boolean
 }
 ```
 
@@ -3122,7 +3135,7 @@ Response `200`:
 ```ts
 {
   data: {
-    pay_type: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, pay_type_id: string, created_at: string, updated_at: string }
+    pay_type: { code: string, name: string, item_type: "monthly_salary" | "hourly_salary" | "overtime" | "overtime_50" | "overtime_100" | "ob_weekday_evening" | "ob_weekend" | "ob_night" | "ob_holiday" | "bonus" | "commission" | "gross_deduction_pension" | "gross_deduction_other" | "benefit_car" | "benefit_housing" | "benefit_meals" | "benefit_wellness" | "benefit_bike" | "benefit_other" | "sick_karens" | "sick_day2_14" | "sick_day15_plus" | "vab" | "parental_leave" | "vacation" | "semesterersattning" | "traktamente_taxfree" | "traktamente_taxable" | "mileage_taxfree" | "mileage_taxable" | "expense_reimbursement" | "net_deduction_advance" | "net_deduction_union" | "net_deduction_benefit_payment" | "net_deduction_other" | "correction" | "other", account_number: string | null, default_unit_price: number | null, is_active: boolean, employee_reportable: boolean, pay_type_id: string, created_at: string, updated_at: string }
   },
   meta: {
     request_id: string,
@@ -3148,6 +3161,7 @@ Example response `200`:
       "account_number": null,
       "default_unit_price": 38.5,
       "is_active": true,
+      "employee_reportable": false,
       "created_at": "2026-12-09T08:00:00Z",
       "updated_at": "2026-12-09T08:00:00Z"
     }

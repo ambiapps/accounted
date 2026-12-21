@@ -30,6 +30,8 @@ import { getBranding } from '@/lib/branding/service'
 import { ORE_TOLERANCE, roundOre, sumOre } from '@/lib/money'
 import { validateBankgiroNumber } from '@/lib/bankgiro/luhn'
 import { effectiveOrgNumber } from '@/lib/company/org-number'
+import { dbError } from '@/lib/errors/db-error'
+import { unlinkedVerifikat } from '@/lib/invoices/unlinked-verifikat'
 import { orgNumberKey } from '@/lib/invariants/org-number'
 import { SVEA_BANK_BICS } from '@/lib/payments/bank-account'
 import { payingAccountSummary, resolvePayingAccount, type PayingAccountSummary } from './paying-account'
@@ -43,6 +45,7 @@ import { formatPayeeLabel, type SupplierPayee, type SupplierPayeeSource } from '
 import { holdFor, loadPayeeHolds, type PayeeAlertState } from './payee-alerts'
 import type { StatedPayeeSource } from './payee-change'
 import { isOpenPaymentOrder, OPEN_PAYMENT_ORDER_CANDIDATE_STATUSES } from './orders/status'
+import { loadOpenProviderHandoffs, type OpenProviderHandoff } from './provider-handoffs'
 import { generateSupplierPain001, type SupplierPain001Debtor, type SupplierPain001Payment } from './pain001-supplier'
 import { resolveBankFileIds } from './initiating-party'
 import { tolerateMissingNordeaAgreementId } from './nordea-agreement-read'
@@ -213,18 +216,22 @@ export async function resolveBatchDebtor(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<DebtorResolution> {
-  const [{ data: company }, { data: settings }] = await Promise.all([
-    supabase.from('companies').select('name, org_number').eq('id', companyId).single(),
+  const [{ data: company, error: companyError }, { data: settings, error: settingsError }] = await Promise.all([
+    supabase.from('companies').select('name, org_number').eq('id', companyId).maybeSingle(),
     tolerateMissingNordeaAgreementId(
       () =>
         supabase
           .from('company_settings')
           .select(`${DEBTOR_SETTINGS_COLUMNS}, nordea_agreement_id`)
           .eq('company_id', companyId)
-          .single(),
-      () => supabase.from('company_settings').select(DEBTOR_SETTINGS_COLUMNS).eq('company_id', companyId).single(),
+          .maybeSingle(),
+      () => supabase.from('company_settings').select(DEBTOR_SETTINGS_COLUMNS).eq('company_id', companyId).maybeSingle(),
     ),
   ])
+  // Thrown, not read as a company without settings: the file would name the
+  // sender from the other copy and debit the IBAN where the bankgiro is set.
+  if (companyError) throw dbError(companyError)
+  if (settingsError) throw dbError(settingsError)
 
   const paying = await resolvePayingAccount(supabase, companyId, log, { settings: settings ?? null })
   if (!paying.ok) return { ok: false, missing: paying.missing, account: payingAccountSummary(paying.account) }
@@ -346,6 +353,44 @@ export async function loadInvoicesInBankPayment(
   )
 }
 
+/** What stands between supplier invoices and a payment, for a channel outside this block. */
+export interface InvoicePaymentBlocks {
+  payeeHolds: Map<string, PayeeAlertState>
+  attestBlocked: Set<string>
+  /** Invoices with a payment verifikat they do not know of. */
+  paymentBooked: { has(invoiceId: string): boolean }
+  companyAttests: boolean
+  inBankPayment: Set<string>
+  /** invoice id -> the active payment file it sits in. */
+  inPaymentFile: Map<string, string>
+  atProvider: Map<string, OpenProviderHandoff>
+}
+
+/**
+ * The reads a payment file makes before it pays an invoice, for handing one
+ * over to a payment provider (lib/webshop-orders/payment-feeds/handoffs.ts).
+ * Fails closed: each read throws on an error, so "nothing pays it" is never
+ * read from one.
+ */
+export async function loadInvoicePaymentBlocks(
+  supabase: SupabaseClient,
+  companyId: string,
+  rows: ReadonlyArray<{ id: string; supplier_id: string; approved_at: string | null } & StatedPayeeSource>,
+  cards: ReadonlyMap<string, SupplierPayeeSource & { iban: string | null }>,
+): Promise<InvoicePaymentBlocks> {
+  const ids = rows.map((row) => row.id)
+  const [payeeHolds, attestBlocked, paymentBooked, companyAttests, inBankPayment, inPaymentFile, atProvider] = await Promise.all([
+    loadPayeeHolds(supabase, companyId, [...rows], new Map(cards)),
+    PAYMENT_ATTEST_GATE.blockedInvoiceIds(supabase, companyId, ids),
+    unlinkedVerifikat(supabase, companyId, ids, 'supplier_payment'),
+    companyAttestsFor(supabase, companyId, rows),
+    loadInvoicesInBankPayment(supabase, companyId, ids),
+    loadActiveBatchMap(supabase, companyId),
+    loadOpenProviderHandoffs(supabase, companyId, ids),
+  ])
+  return { payeeHolds, attestBlocked, paymentBooked, companyAttests, inBankPayment, inPaymentFile, atProvider }
+}
+
 export interface BatchPreviewLine {
   id: string
   supplier_name: string
@@ -365,7 +410,7 @@ export interface BatchPreview {
   eligible: BatchPreviewLine[]
   excluded: Array<{
     id: string
-    reason: BatchExclusionReason | 'not_found' | 'in_bank_payment' | typeof SWEDBANK_ISO2_GIRO_PAYEE | typeof LB_BANK_ACCOUNT_PAYEE
+    reason: BatchExclusionReason | 'not_found' | 'in_bank_payment' | 'at_payment_provider' | typeof SWEDBANK_ISO2_GIRO_PAYEE | typeof LB_BANK_ACCOUNT_PAYEE
   }>
   total: number
   debtor_ok: boolean
@@ -384,7 +429,7 @@ export async function previewSupplierPaymentBatch(
   // execution date the bank rejects as passed.
   const today = todayIsoStockholm()
 
-  const [{ data: invoices }, activeBatchIdByInvoice, debtorResolution, inBankPayment, attestBlocked] = await Promise.all([
+  const [{ data: invoices, error: invoicesError }, activeBatchIdByInvoice, debtorResolution, inBankPayment, attestBlocked, paymentBooked, atProvider] = await Promise.all([
     supabase
       .from('supplier_invoices')
       .select(INVOICE_SELECT)
@@ -394,7 +439,11 @@ export async function previewSupplierPaymentBatch(
     resolveFileDebtor(supabase, companyId),
     loadInvoicesInBankPayment(supabase, companyId, input.ids),
     PAYMENT_ATTEST_GATE.blockedInvoiceIds(supabase, companyId, input.ids),
+    unlinkedVerifikat(supabase, companyId, input.ids, 'supplier_payment'),
+    loadOpenProviderHandoffs(supabase, companyId, input.ids),
   ])
+  // Unread, every invoice would show as not found.
+  if (invoicesError) throw dbError(invoicesError)
 
   const rows = (invoices ?? []) as unknown as InvoiceRow[]
   const byId = new Map(rows.map((row) => [row.id, row]))
@@ -416,10 +465,15 @@ export async function previewSupplierPaymentBatch(
       excluded.push({ id, reason: 'in_bank_payment' })
       continue
     }
+    if (atProvider.has(id)) {
+      excluded.push({ id, reason: 'at_payment_provider' })
+      continue
+    }
     const evaluation = evaluateInvoiceForBatch({ ...invoice, payee_hold: holdFor(payeeHolds, id) }, invoice.supplier, {
       today,
       activeBatchIdByInvoice,
       attestBlocked,
+      paymentBooked,
       companyAttests,
     })
     if (!evaluation.eligible) {
@@ -573,7 +627,7 @@ export async function planSupplierPaymentBatch(
   }
   const { debtor, format } = debtorResolution
 
-  const [{ data: invoices }, activeBatchIdByInvoice, inBankPayment, attestBlocked] = await Promise.all([
+  const [{ data: invoices, error: invoicesError }, activeBatchIdByInvoice, inBankPayment, attestBlocked, paymentBooked, atProvider] = await Promise.all([
     supabase
       .from('supplier_invoices')
       .select(INVOICE_SELECT)
@@ -582,7 +636,10 @@ export async function planSupplierPaymentBatch(
     loadActiveBatchMap(supabase, companyId),
     loadInvoicesInBankPayment(supabase, companyId, ids),
     PAYMENT_ATTEST_GATE.blockedInvoiceIds(supabase, companyId, ids),
+    unlinkedVerifikat(supabase, companyId, ids, 'supplier_payment'),
+    loadOpenProviderHandoffs(supabase, companyId, ids),
   ])
+  if (invoicesError) throw dbError(invoicesError)
   const rows = (invoices ?? []) as unknown as InvoiceRow[]
   const byId = new Map(rows.map((row) => [row.id, row]))
   const [payeeHolds, companyAttests] = await Promise.all([
@@ -609,10 +666,15 @@ export async function planSupplierPaymentBatch(
       ineligible.push({ id: invoice.id, reason: 'in_bank_payment' })
       continue
     }
+    if (atProvider.has(invoice.id)) {
+      ineligible.push({ id: invoice.id, reason: 'at_payment_provider' })
+      continue
+    }
     const evaluation = evaluateInvoiceForBatch({ ...invoice, payee_hold: holdFor(payeeHolds, invoice.id) }, invoice.supplier, {
       today,
       activeBatchIdByInvoice,
       attestBlocked,
+      paymentBooked,
       companyAttests,
     })
     if (!evaluation.eligible) {

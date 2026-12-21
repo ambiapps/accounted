@@ -15,7 +15,7 @@ import {
 } from '@/lib/bookkeeping/vat-entries'
 import { rcBasisAccountRate } from '@/lib/reports/vat-filing-gate'
 import { isCashLedger } from '@/lib/bookkeeping/bank-leg'
-import { mergeDimensionBags } from '@/lib/bookkeeping/dimension-resolver'
+import { mergeDimensionBags } from '@/lib/bookkeeping/dimension-bag'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { formatAmountInput, roundOre } from '@/lib/money'
 import { grossVat, netVat, splitGrossVat, treatmentForRate } from '@/lib/bookkeeping/gross-split'
@@ -25,6 +25,7 @@ import {
   templateTouchesSkattekonto,
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
+import { ACCOUNT_NUMBER_RE } from '@/lib/invariants/account-number'
 
 /**
  * Prefix for library template ids when they are mapped into the
@@ -663,7 +664,7 @@ export function deriveTemplateLinesFromBooking(
       const side: 'debit' | 'credit' = debit >= credit ? 'debit' : 'credit'
       return { account, side, amount: Math.max(debit, credit), dimensions: mergeDimensionBags(null, row.dimensions) }
     })
-    .filter((row) => /^\d{4}$/.test(row.account) && row.amount > 0)
+    .filter((row) => ACCOUNT_NUMBER_RE.test(row.account) && row.amount > 0)
 
   if (parsed.length < 2) return []
 

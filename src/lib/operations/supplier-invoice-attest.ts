@@ -89,6 +89,9 @@ const PolicyOut = z.object({
       }),
     )
     .describe('Substitutes that run now or later.'),
+  expense_claims: z
+    .boolean()
+    .describe('The policy attests utlägg (expense claims) too: one it requires attest for is not paid through the bank or put on a payslip until attested. Neither who registered it nor the employee it is owed to attests it.'),
   updated_at: z.string().nullable(),
 })
 
@@ -136,6 +139,7 @@ async function policyOut(ctx: { supabase: SupabaseClient; companyId: string }) {
       ends_on: s.ends_on,
       active: s.starts_on <= today && s.ends_on >= today,
     })),
+    expense_claims: policy.expense_claims === true,
     updated_at: policy.updated_at,
   }
 }
@@ -272,6 +276,10 @@ export const AttestPolicyInput = z.object({
     .max(ATTEST_MAX_SUPPLIER_RULES)
     .optional()
     .describe('Attest per supplier: replaces every supplier\'s rule (a supplier left out follows threshold_amount). Left out: unchanged.'),
+  expense_claims: z
+    .boolean()
+    .optional()
+    .describe('The same attesters, threshold and limits attest utlägg (expense claims) before they are paid through the bank or on a payslip. Left out: unchanged.'),
 })
 
 export const supplierInvoicesAttestPolicyUpdate = defineOperation({
@@ -295,7 +303,9 @@ export const supplierInvoicesAttestPolicyUpdate = defineOperation({
     doNotUseFor: 'Attesting an invoice (POST /supplier-invoices/{id}/approve).',
     pitfalls: [
       'ATTEST_POLICY_NO_ATTESTERS: a policy that is on needs at least one attester.',
-      'ATTEST_POLICY_ATTESTER_NOT_MEMBER: every attester must be a member who may write or a viewer; details.user_ids names the others.',
+      'ATTEST_POLICY_ATTESTER_NOT_MEMBER: every attester must be a member who may write or a viewer; details.user_ids names the others. Someone the saved policy already names who has since left the company (or whose role no longer attests) is dropped instead, with their limit.',
+      'ATTEST_PROJECT_NO_PRE_ATTESTER: with the policy on, a project whose only förattestants were dropped that way needs a new one (or the project removed); details.projects names them.',
+      'ATTEST_POLICY_LIMIT_ONLY_FOR_LEAVER: with the policy on, the only attest limit belonged to someone dropped that way; set a limit for one of the attesters, or two_step_from_sek, and save again.',
       'ATTEST_POLICY_TWO_STEP_NEEDS_TWO: two_step_from_sek with the policy on needs at least two attesters.',
       'ATTEST_LIMIT_NOT_ATTESTER: a limit is for an attester; details.user_ids names the others.',
       'ATTEST_PROJECT_NOT_FOUND: a project in project_attesters is not a code of dimension 6; details.projects names them.',
@@ -340,6 +350,8 @@ export const supplierInvoicesAttestPolicyUpdate = defineOperation({
   errorCodes: [
     'ATTEST_POLICY_NO_ATTESTERS',
     'ATTEST_POLICY_ATTESTER_NOT_MEMBER',
+    'ATTEST_PROJECT_NO_PRE_ATTESTER',
+    'ATTEST_POLICY_LIMIT_ONLY_FOR_LEAVER',
     'ATTEST_POLICY_TWO_STEP_NEEDS_TWO',
     'ATTEST_LIMIT_NOT_ATTESTER',
     'ATTEST_PROJECT_NOT_FOUND',

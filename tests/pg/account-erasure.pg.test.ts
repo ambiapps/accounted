@@ -103,6 +103,8 @@ const RETAINED = new Set([
   'inventory_counts.user_id', // Who made an inventeringslista (LIV 1955:257); räkenskapsinformation the company keeps.
   'bank_file_imports.user_id',
   'bank_connect_invites.created_by', // Who sent the firmatecknare a signatory link; the company keeps the record.
+  'client_connect_links.created_by', // Who sent a byrå's client the connect link; the byrå keeps the record.
+  'whatsapp_phone_links.created_by', // Who linked a customer's number to the company; the link stops filing once that member is gone.
   'payment_signing_links.created_by', // Who asked the firmatecknare to sign a basket of payments; the company keeps the record.
   'signing_requests.created_by', // Who sent a document for BankID signing; the company keeps the record with the signatures.
   'share_register_events.created_by', // Who entered an aktiebok entry; the aktiebok is kept 10 years after dissolution (ABL 5:3).
@@ -141,6 +143,8 @@ const RETAINED = new Set([
   'booking_review_stamps.reviewed_by', // Who reviewed and booked a verifikat a booking review rule matched; the company keeps the record.
   'supplier_invoice_attestations.user_id', // Who attested or rejected a supplier invoice; the company keeps the record.
   'supplier_invoice_attestations.on_behalf_of', // The attester a substitute decided for; the company keeps the record.
+  'expense_claim_attestations.user_id', // Who attested or rejected an utlägg; the company keeps the record.
+  'expense_claim_attestations.on_behalf_of', // The attester a substitute decided for; the company keeps the record.
   'supplier_invoice_attest_links.attester_user_id', // The attester an attest link speaks for; the link refuses anyone no longer a member.
   'supplier_invoice_attest_batches.attester_user_id', // The attester a batched attest link speaks for; the link refuses anyone no longer a member.
   'supplier_invoices.approved_by', // Who gave the attest; the company keeps the record.
@@ -206,6 +210,7 @@ const RETAINED = new Set([
   'articles.user_id',
   'customers.user_id',
   'invoice_deliveries.user_id',
+  'invoice_inbox_items.handled_by', // Who marked a letter the inflow sorter made a task Klar; kept with the item.
   'invoice_inbox_items.user_id',
   'invoice_payments.user_id',
   'invoice_reminders.user_id',
@@ -245,6 +250,12 @@ const RETAINED = new Set([
   'employee_absence_requests.requested_by',
   'employee_worked_hours_reports.decided_by',
   'employee_worked_hours_reports.requested_by',
+  'employee_pay_input_reports.decided_by',
+  'employee_pay_input_reports.requested_by',
+  // An expense an employee reported and its decision: the underlag of the
+  // expense claim it became, kept by the company like the claim.
+  'employee_expense_reports.decided_by',
+  'employee_expense_reports.requested_by',
   'employee_logins.invited_by',
   'employee_logins.revoked_by',
   'employee_logins.user_id',
@@ -294,6 +305,8 @@ const RETAINED = new Set([
   // of its due diligence, kept five years after the relationship ends (Lag
   // 2017:630 5 kap. 3 §); an erased author shows as a deleted account.
   'byra_client_kyc.created_by',
+  // Who read the registers for that record: the same documentation, kept as long.
+  'byra_client_register_checks.checked_by',
   'agent_profiles.verified_by_user_id',
   'company_skills.created_by',
   'community_feedback.user_id', // An upvote on a shared item: one count among others, no personal content.
@@ -309,6 +322,9 @@ const RETAINED = new Set([
   // an erased sponsor's agents can no longer act.
   'agent_identities.paused_by',
   'agent_identities.sponsor_user_id',
+  // Who at the byrå limited a connection, and each change of it: the byrå's record.
+  'connection_limits.set_by',
+  'connection_limit_changes.changed_by',
   'booking_template_hidden.hidden_by',
   'booking_template_library.created_by',
   'brand_signup_allowlist.created_by',
@@ -396,6 +412,11 @@ const RETAINED = new Set([
   'pos_connections.ended_by',
   'spend_connections.created_by',
   'spend_connections.ended_by',
+  'payment_feed_connections.created_by',
+  'payment_feed_connections.ended_by',
+  'nyehandel_connections.user_id',
+  // Who handed a supplier invoice over to be paid: the company's record of a payment instruction.
+  'supplier_invoice_provider_handoffs.created_by',
   'shopify_connections.user_id',
   'skatteverket_company_connections.created_by',
   'stripe_connections.user_id',

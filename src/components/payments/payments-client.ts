@@ -16,6 +16,7 @@ import type { DocumentChecks, InvoiceDocumentFacts, InvoiceDocumentSource } from
 // A warning on a payment in to the skattekonto: the shape the route answers with, one definition.
 import type { SkattekontoPaymentWarning } from '@/lib/payments/orders/prepare-skattekonto'
 import type { PaymentPacksView, ScheduledPacks } from '@/lib/stripe/payment-packs'
+import type { OpenSupplierCredit } from '@/lib/supplier-invoices/open-credits'
 
 export type { PaymentOrderStatus, VerificationState, PaymentsReadiness, PaymentPacksView, ScheduledPacks, SkattekontoPaymentWarning }
 
@@ -69,14 +70,18 @@ export interface PaymentsAvailability {
   reason: 'no_provider' | 'not_in_pilot' | 'subscription' | 'sandbox' | null
   provider: string | null
   accounts: PayableAccount[]
-  /** The person has a BankID login on file, so signing needs no typed personnummer. */
+  /** The person has a number on file, so signing needs no typed personnummer. */
   signer_known: boolean
+  /** That number was typed in this company before and may be somebody else's: the signing asks before it starts. Absent from servers before it. */
+  signer_remembered?: boolean
   /** Supplier invoices in another currency can be paid abroad from a SEK account. Absent from servers before it. */
   cross_border?: boolean
   /** Where the company's verification stands; null when payments are not open or it could not be read. Absent from servers before it. */
   verification?: CompanyVerification | null
   /** What stands between the company and a signed payment (lib/payments/orders/readiness). Absent from servers before it. */
   readiness?: PaymentsReadiness
+  /** Connected payment providers supplier invoices can be handed over to. Absent from servers before it. */
+  payment_providers?: Array<{ connection_id: string; name: string }>
 }
 
 /** GET /api/payments/verification: the provider's answer and where the verification stands (lib/payments/orders/verification-state). */
@@ -218,6 +223,8 @@ export interface PreparedPreview {
   total_amount: number | null
   currency: string
   replaces_drafts: number
+  /** The paid suppliers' credits still open. Absent from servers before it. */
+  open_credits?: OpenSupplierCredit[]
 }
 
 export interface SigningChallenge {
@@ -255,6 +262,8 @@ export interface SigningView {
   second_signature_here?: boolean
   /** A BankID that ended unsigned: the orders whose payments the bank cancelled, approved again, to sign anew in a new signing (signsAnew). Absent from servers before it. */
   sign_anew?: string[]
+  /** The payments for which the bank refused the whole signing, each with its reason as a code (refusedPaymentTexts). Absent from servers before it. */
+  refused_payments?: Array<{ id: string; code: string }>
   /**
    * On a signing start's or restart's answer, and on the signing a refused start left: the bank waits for the BankID of the holder of a
    * private account, and the person at the screen is not known to be the holder, so the flow says whose BankID it takes
@@ -356,6 +365,8 @@ export interface BankPaymentsUsage {
   subscription_required?: boolean
   /** Whether more will be offered once the company's subscription, started during the trial, has its first charge. */
   subscription_starting?: boolean
+  /** The byrå that pays for the company, when one does: its people open the charge. */
+  byra_name?: string
   /** Öre exkl. moms per payment above included_payments. */
   unit_price_ore?: number
   /** Payments the month still takes. Absent from servers before the cap. */
@@ -418,6 +429,7 @@ export function allowanceRefusalOf(error: unknown): BankPaymentsAllowanceRefusal
     subscription_required: details.subscription_required === true,
     subscription_starting: details.subscription_starting === true,
     unit_price_ore: typeof details.unit_price_ore === 'number' ? details.unit_price_ore : 0,
+    ...(typeof details.byra_name === 'string' ? { byra_name: details.byra_name } : {}),
     remaining: typeof details.remaining === 'number' ? details.remaining : Math.max(0, details.included - details.used),
     requested: typeof details.requested === 'number' ? details.requested : 0,
   }
@@ -461,6 +473,8 @@ export interface BankPaymentsMoreResult {
   created_at: string
   /** Absent from servers before the charge could open itself: read as a request. */
   opened?: boolean
+  /** Who was mailed the request when nothing opened: the byrå that pays, or support. */
+  asked?: 'deciders' | 'support'
   usage?: BankPaymentsUsage
 }
 
@@ -589,8 +603,8 @@ export interface SkattekontoPaymentPreview {
   requested_execution_date: string
   /** The day asked for when it was no banking day the bank takes. */
   date_moved_from: string | null
-  /** The next charge Skatteverket draws and what the skattekonto lacks for it; null when nothing is due. */
-  due: { date: string; charge: number; balance: number | null; amount: number } | null
+  /** What the skattekonto lacks: for the next charge, or the debt of a saldo below zero; null when nothing is due. */
+  due: { kind: 'charge' | 'negative_balance'; date: string; charge: number; balance: number | null; amount: number } | null
   payee: { type: 'bankgiro'; label: string; name: string }
   reference: { type: 'ocr'; value: string }
   warnings: SkattekontoPaymentWarning[]

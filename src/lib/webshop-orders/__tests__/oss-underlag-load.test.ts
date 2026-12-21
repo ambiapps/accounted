@@ -36,6 +36,7 @@ const ORDER = {
   manually_booked_at: null,
   invoice_id: null,
   legacy_transaction_id: null,
+  hidden_at: null,
   is_paid: true,
   paid_date: '2026-08-15',
   order_date: '2026-08-15',
@@ -286,7 +287,7 @@ describe('generateOssUnderlag', () => {
     expect(result.corrections).toHaveLength(1)
   })
 
-  it('looks for the quarter\'s unbooked EU orders among Shopify, WooCommerce and api rows to other EU countries', async () => {
+  it('looks for the quarter\'s unbooked EU orders among Shopify, WooCommerce, Nyehandel and api rows to other EU countries', async () => {
     const { supabase, findCalls } = mockSupabase({ data: ENTRIES })
 
     await generateOssUnderlag(supabase as never, 'company-1', 2026, 3)
@@ -295,11 +296,24 @@ describe('generateOssUnderlag', () => {
     expect(countries).toContain('DE')
     expect(countries).not.toContain('SE')
     const platforms = findCalls('webshop_orders', 'in').find((args) => args[0] === 'platform')?.[1] as string[]
-    expect([...platforms].sort()).toEqual(['api', 'shopify', 'woocommerce'])
+    expect([...platforms].sort()).toEqual(['api', 'nyehandel', 'shopify', 'woocommerce'])
     // Paid in the quarter, or (unpaid) ordered in it.
     expect(findCalls('webshop_orders', 'gte')).toEqual([['paid_date', '2026-07-01'], ['order_date', '2026-07-01']])
     expect(findCalls('webshop_orders', 'lte')).toEqual([['paid_date', '2026-09-30'], ['order_date', '2026-09-30']])
     expect(findCalls('webshop_orders', 'is')).toEqual([['paid_date', null]])
+  })
+})
+
+describe('generateOssUnderlag: the orders it reads', () => {
+  it('asks for hidden_at wherever it reads whole orders, or a hidden one would be named as one to book', async () => {
+    const { supabase, findCalls } = mockSupabase({ data: ENTRIES })
+
+    await generateOssUnderlag(supabase as never, 'company-1', 2026, 3)
+
+    const whole = findCalls('webshop_orders', 'select').map(([columns]) => String(columns)).filter((c) => c.includes('vat_breakdown'))
+    // Linked to the quarter's verifikat (booked, marked) and the quarter's own (paid, undated).
+    expect(whole).toHaveLength(4)
+    for (const columns of whole) expect(columns.split(', ')).toContain('hidden_at')
   })
 })
 

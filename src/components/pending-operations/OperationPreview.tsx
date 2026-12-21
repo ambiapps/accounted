@@ -36,13 +36,14 @@ import { DocumentViewButton } from '@/components/bookkeeping/DocumentViewButton'
 import { VoucherLinesTable } from '@/components/bookkeeping/VoucherLinesTable'
 import { formatPeriodMonth } from '@/components/bookkeeping/AccrualPeriodControl'
 import { computeLineNet } from '@/lib/bookkeeping/invoice-line-amounts'
+import { REPRESENTATION_BASE_PER_PERSON } from '@/lib/vat/representation-cap'
 import { voucherLineViews, type PostingLineLike } from '@/lib/bookkeeping/voucher-line-view'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
 import { formatPreviewNumber } from './preview-facts'
 import { Fact, FactGroupLabel, FactList, FactRows, PreviewBlock, PreviewDensityContext, ReviewTitleContext, useIsTemplate } from './preview-parts'
 import { VTD_CLASS, VTH_CLASS } from '@/components/ui/dry-table'
-import { proposalFacts, voucherFacts } from './review-model'
+import { proposalFacts, voucherFacts, withoutAccountsInChart } from './review-model'
 import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 
 // The subset of a PendingOperation the preview actually reads. operation_type
@@ -71,6 +72,88 @@ function money(v: unknown, currency: string): string {
   return typeof v === 'number' && Number.isFinite(v) ? formatCurrency(v, currency) : '-'
 }
 
+/** preview.representation as the categorize staging puts it (RepresentationVatApplied). */
+interface StagedRepresentation {
+  participants: number
+  rule: string
+  deductible_vat: number
+  non_deductible_vat: number
+  per_person_cap: number | null
+  lines: Array<{ rate: number; vat: number }>
+  /** Where the receipt's rates come from: its VAT breakdown (receipt), its line items, inferred from its net and VAT, or an edited reading alone (an agent's, or any other door's). */
+  basis: 'receipt' | 'line_items' | 'inferred' | 'agent_reading' | 'edited_reading'
+  stated_vat_amount?: number
+}
+
+function stagedRepresentation(value: unknown): StagedRepresentation | null {
+  if (!value || typeof value !== 'object') return null
+  const one = value as Partial<StagedRepresentation>
+  if (typeof one.participants !== 'number' || typeof one.deductible_vat !== 'number' || typeof one.non_deductible_vat !== 'number') return null
+  return {
+    participants: one.participants,
+    rule: typeof one.rule === 'string' ? one.rule : '',
+    deductible_vat: one.deductible_vat,
+    non_deductible_vat: one.non_deductible_vat,
+    per_person_cap: typeof one.per_person_cap === 'number' ? one.per_person_cap : null,
+    lines: Array.isArray(one.lines)
+      ? one.lines.filter((line) => line && typeof line.rate === 'number' && typeof line.vat === 'number')
+      : [],
+    basis:
+      one.basis === 'line_items' || one.basis === 'inferred' || one.basis === 'agent_reading' || one.basis === 'edited_reading'
+        ? one.basis
+        : 'receipt',
+    ...(typeof one.stated_vat_amount === 'number' ? { stated_vat_amount: one.stated_vat_amount } : {}),
+  }
+}
+
+/** The receipt's VAT line, labelled by where its rate comes from. */
+const REPRESENTATION_LINE_LABEL = {
+  receipt: 'preview_representation_line',
+  line_items: 'preview_representation_line_items',
+  inferred: 'preview_representation_line_inferred',
+  agent_reading: 'preview_representation_line_agent',
+  edited_reading: 'preview_representation_line_edited',
+} as const
+
+/**
+ * How the VAT line of a representation meal was held to the rule: the head
+ * count, the receipt's VAT per rate, the rule and what is deducted, so the
+ * approver sees the basis and not only the line it gave.
+ */
+function RepresentationBasis({ value }: { value: unknown }) {
+  const t = useTranslations('pending')
+  const applied = stagedRepresentation(value)
+  if (!applied) return null
+  const cap = applied.per_person_cap ?? 0
+  const rule = applied.stated_vat_amount !== undefined
+    ? t('preview_representation_rule_stated')
+    : applied.rule === 'cap_single_rate'
+      ? t('preview_representation_rule_cap_single_rate', { cap })
+      : applied.rule === 'schablon_mixed'
+        ? t('preview_representation_rule_schablon_mixed', { cap })
+        : applied.rule === 'proportional_mixed'
+          ? t('preview_representation_rule_proportional_mixed', { base: REPRESENTATION_BASE_PER_PERSON })
+          : applied.rule === 'no_participants'
+            ? t('preview_representation_rule_no_participants')
+            : t('preview_representation_rule_actual', { base: REPRESENTATION_BASE_PER_PERSON })
+  return (
+    <div className="space-y-1">
+      <p className="text-xs text-muted-foreground mb-1">{t('preview_representation_title')}</p>
+      <FactList>
+        <Fact label={t('preview_representation_participants')} numeric>{applied.participants}</Fact>
+        {applied.lines.map((line) => (
+          <Fact key={line.rate} label={t(REPRESENTATION_LINE_LABEL[applied.basis], { rate: line.rate })} numeric>
+            {formatCurrency(line.vat)}
+          </Fact>
+        ))}
+        <Fact label={t('preview_representation_rule')}>{rule}</Fact>
+        <Fact label={t('preview_representation_deductible')} numeric>{formatCurrency(applied.deductible_vat)}</Fact>
+        <Fact label={t('preview_representation_non_deductible')} numeric>{formatCurrency(applied.non_deductible_vat)}</Fact>
+      </FactList>
+    </div>
+  )
+}
+
 function CategorizePreview({ data }: { data: Record<string, unknown> }) {
   const template = useIsTemplate()
   // The exact journal lines the approval will post (net cost line, VAT line,
@@ -89,6 +172,7 @@ function CategorizePreview({ data }: { data: Record<string, unknown> }) {
         <FactRows groups={facts} />
         {caption}
         <StagedLinesTable lines={lines} />
+        <RepresentationBasis value={data.representation} />
       </div>
     )
   }
@@ -884,6 +968,18 @@ function readUpdate(data: Record<string, unknown>) {
   return { fields: Object.keys(changes), before, after }
 }
 
+// An inline rättelse of a posted verifikat's text or date stages the old and
+// new values side by side (correct_entry_metadata's dry run). They read as an
+// update's { from, to } pairs, so the approver sees what the approval
+// changes; a value it leaves alone is not listed.
+function metadataCorrectionAsChanges(data: Record<string, unknown>): Record<string, unknown> {
+  const { old_description, new_description, old_entry_date, new_entry_date, ...rest } = data
+  const changes: Record<string, { from: unknown; to: unknown }> = {}
+  if (new_entry_date !== old_entry_date) changes.voucher_date = { from: old_entry_date, to: new_entry_date }
+  if (new_description !== old_description) changes.voucher_description = { from: old_description, to: new_description }
+  return { ...rest, changes }
+}
+
 // Keys a staging tool adds about the change itself, beside the record it
 // stages (update_supplier's payment_details_changed): stated even when the
 // record's own fields are not.
@@ -933,6 +1029,14 @@ function ValueChange({ before, after }: { before: ReactNode; after: ReactNode })
 // verifikat stops after a few; the Granskning panel shows them all.
 const ENTRY_LIST_COMPACT = 3
 
+// Free text a person wrote: a value shaped like a uuid is still their text,
+// not a database handle, and the approver sees it like any other.
+const FREE_TEXT_FIELDS = new Set(['voucher_description'])
+
+function isHandle(key: string, value: unknown): boolean {
+  return !FREE_TEXT_FIELDS.has(key) && isUuid(value)
+}
+
 function GenericPreview({ data, detail = false }: { data: Record<string, unknown>; detail?: boolean }) {
   const t = useTranslations('pending')
   const template = useIsTemplate()
@@ -942,7 +1046,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
   // review template the bar states what the approval does, in the person's
   // language.
   const entries = Object.entries(data).filter(
-    ([k, v]) => v != null && v !== '' && !GENERIC_PREVIEW_SKIPPED_KEYS.has(k) && !isUuid(v) && !(template && k === 'will'),
+    ([k, v]) => v != null && v !== '' && !GENERIC_PREVIEW_SKIPPED_KEYS.has(k) && !isHandle(k, v) && !(template && k === 'will'),
   )
   const entryPreviews = entries.filter(([, v]) => isEntryPreview(v))
   const entryLists = entries.filter(([, v]) => isEntryPreviewList(v))
@@ -951,10 +1055,10 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
   // under a preview_field label (sv and en), never as its raw key, and a
   // number shows as money when it is one (crm#1104). What the approval posts
   // is the verifikat above, from the executor's own builders.
-  const stated = (v: unknown): v is string | number | boolean | string[] =>
-    v != null && v !== '' && !isUuid(v) && isFactValue(v)
+  const stated = (key: string, v: unknown): v is string | number | boolean | string[] =>
+    v != null && v !== '' && !isHandle(key, v) && isFactValue(v)
   const labelled = (obj: Record<string, unknown>) =>
-    Object.entries(obj).filter(([k, v]) => stated(v) && t.has(`preview_field.${k}`)) as Array<
+    Object.entries(obj).filter(([k, v]) => stated(k, v) && t.has(`preview_field.${k}`)) as Array<
       [string, string | number | boolean | string[]]
     >
   const update = readUpdate(data)
@@ -979,15 +1083,15 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
     const cleared = after == null || after === ''
     return (
       t.has(`preview_field.${field}`) &&
-      (stated(after) || (cleared && stated(before)) || isStructuredValue(after) || isStructuredValue(before))
+      (stated(field, after) || (cleared && stated(field, before)) || isStructuredValue(after) || isStructuredValue(before))
     )
   })
   const fact = (key: string, value: string | number | boolean | string[], scope: Record<string, unknown>): ReactNode => {
     if (typeof value === 'boolean') return value ? t('preview_yes') : t('preview_no')
     if (typeof value === 'number') return formatPreviewNumber(key, value, scope)
     // A code (customer_type: eu_business) reads as its word where one exists.
-    if (typeof value === 'string' && t.has(`preview_value.${key}.${value}`)) return t(`preview_value.${key}.${value}`)
-    return Array.isArray(value) ? value.join(', ') : value
+    const word = (code: string) => (t.has(`preview_value.${key}.${code}`) ? t(`preview_value.${key}.${code}`) : code)
+    return Array.isArray(value) ? value.map(word).join(', ') : word(value)
   }
   const factRow = (key: string, value: string | number | boolean | string[], scope: Record<string, unknown>, nested = false) => (
     <Fact key={key} label={t(`preview_field.${key}`)} mono={typeof value === 'number'} nested={nested}>
@@ -997,14 +1101,14 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
   // An empty or unreadable value (a dimension bag) shows as '-'. A long text
   // is cut outside the review panel, where the whole text is a click away.
   const changeValue = (field: string, value: unknown, scope: Record<string, unknown>): ReactNode => {
-    if (!stated(value)) return '-'
+    if (!stated(field, value)) return '-'
     if (!detail && isLongText(value) && value.length > COMPACT_TEXT) return `${value.slice(0, COMPACT_TEXT).trimEnd()}…`
     return fact(field, value, scope)
   }
   const changeRow = (field: string) => {
     const before = update.before[field]
     const after = update.after[field]
-    const known = field in update.before && (stated(before) || before == null || before === '')
+    const known = field in update.before && (stated(field, before) || before == null || before === '')
     const beforeScope = { ...data, ...update.before }
     const afterScope = { ...data, ...update.after }
     const label = t(`preview_field.${field}`)
@@ -1021,7 +1125,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
       return (
         <Fact key={field} label={label} nested>
           <span className="block space-y-1 text-left">
-            {known && stated(before) && (
+            {known && stated(field, before) && (
               <del className="block whitespace-pre-wrap text-muted-foreground">{changeValue(field, before, beforeScope)}</del>
             )}
             <ins className="block whitespace-pre-wrap no-underline">{changeValue(field, after, afterScope)}</ins>
@@ -1378,7 +1482,7 @@ export function useComplianceWarningText(): (warning: ComplianceWarning) => stri
  * the underlag to the template, which has a fixed place for each.
  */
 export function OperationPreview({
-  op,
+  op: proposal,
   detail = false,
   template = false,
 }: {
@@ -1386,6 +1490,8 @@ export function OperationPreview({
   detail?: boolean
   template?: boolean
 }) {
+  const chart = useContext(AccountNamesContext)
+  const op = { ...proposal, preview_data: withoutAccountsInChart(proposal, chart) }
   const warningText = useComplianceWarningText()
   const warning = complianceWarningOf(op)
   const body = (() => {
@@ -1422,6 +1528,8 @@ export function OperationPreview({
         return <BulkBookPreview data={op.preview_data} />
       case 'correct_entry':
         return <CorrectEntryPreview data={op.preview_data} />
+      case 'correct_entry_metadata':
+        return <GenericPreview data={metadataCorrectionAsChanges(op.preview_data)} detail={detail} />
       case 'update_recurring_schedule':
         return <RecurringSchedulePreview data={op.preview_data} detail={detail} />
       case 'update_account':

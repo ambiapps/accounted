@@ -8,7 +8,7 @@ description: >-
   transactions and reconciliation, payroll (lön), VAT/moms and financial
   reports, SIE import/export, documents, webhooks. Covers auth with
   gnubok_sk_ API keys, conventions (dry-run, idempotency, cursor
-  pagination, scopes), and all 536 endpoints.
+  pagination, scopes), and all 540 endpoints.
 ---
 
 <!-- GENERATED FILE, do not edit. Source: lib/api/v1 registry + scripts/api-skill/overlays. Regenerate with `npm run apiskill:generate`. -->
@@ -225,7 +225,7 @@ call can undo it, e.g. invoice credit).
 
 ## Endpoint index
 
-API version `2026-05-12`, 536 operations. Paths are shown without
+API version `2026-05-12`, 540 operations. Paths are shown without
 their `/api/v1` prefix (full base URL: `https://app.accounted.se/api/v1`).
 
 ### Core (25)
@@ -287,7 +287,7 @@ POST /companies/{companyId}/journal-entries/no-document-required/by-filter : Mar
 POST /companies/{companyId}/voucher-gap-explanations : Document a gap in the verifikationsserie (BFL 5 kap 6-7 §§) [scope:bookkeeping:write risk:low idempotent dry-run]
 ```
 
-### Periods and registers (79)
+### Periods and registers (80)
 
 Full detail: [references/periods.md](references/periods.md)
 
@@ -311,6 +311,7 @@ POST /companies/{companyId}/agreements/{id}/end : End a manual agreement: no mor
 GET /companies/{companyId}/compliance/check : Run a structured compliance pre-flight check [scope:compliance:read risk:low idempotent]
 GET /companies/{companyId}/deadlines : List the company's deadlines, the open ones by default [scope:reports:read risk:low idempotent]
 POST /companies/{companyId}/deadlines/{id}/complete : Tick a deadline off, or put it back on the list [scope:bookkeeping:write risk:low idempotent dry-run reversible]
+GET /companies/{companyId}/deadlines/fyllnadsinbetalning : Estimate the fyllnadsinbetalning for a räkenskapsår that has ended: the year's tax from the books against the debiterad F-skatt [scope:reports:read risk:low idempotent]
 GET /companies/{companyId}/dimensions : List dimensions (kostnadsställe/projekt) with their values [scope:dimensions:read risk:low idempotent]
 POST /companies/{companyId}/dimensions : Create a custom dimension (e.g. Avdelning, Kund, Fordon) [scope:bookkeeping:write risk:low idempotent dry-run reversible]
 PATCH /companies/{companyId}/dimensions/{id} : Rename, archive or reorder a dimension [scope:bookkeeping:write risk:low idempotent dry-run reversible]
@@ -373,7 +374,7 @@ POST /companies/{companyId}/tax-loss-carryforwards : Save one fiscal year of the
 GET /companies/{companyId}/tax-loss-carryforwards/{id} : One fiscal year of the underskottsregister, checked against the year before it [scope:reports:read risk:low idempotent]
 ```
 
-### Invoices (AR) (39)
+### Invoices (AR) (40)
 
 Full detail: [references/invoices.md](references/invoices.md)
 
@@ -404,6 +405,7 @@ GET /companies/{companyId}/invoices/{id}/peppol : Check whether a customer invoi
 GET /companies/{companyId}/invoices/{id}/peppol/deliveries : List an invoice's Peppol deliveries and their network status [scope:invoices:read risk:low idempotent]
 POST /companies/{companyId}/invoices/{id}/quote-status : Record the customer decision on a quote (offert) [scope:invoices:write risk:low idempotent dry-run reversible]
 POST /companies/{companyId}/invoices/{id}/send : Send a draft invoice to the customer by email [scope:invoices:write risk:high idempotent dry-run]
+POST /companies/{companyId}/invoices/{id}/send-digital-mailbox : Send a customer invoice to the customer's Kivra or Billo mailbox [scope:invoices:write risk:high idempotent dry-run]
 POST /companies/{companyId}/invoices/{id}/send-payment-confirmation : Email a paid invoice to the customer as a payment confirmation (betalningsbekräftelse) [scope:invoices:write risk:medium idempotent dry-run]
 POST /companies/{companyId}/invoices/{id}/send-peppol : Send a customer invoice as a Peppol e-invoice (BIS Billing 3) through the access point [scope:invoices:write risk:high idempotent dry-run]
 GET /companies/{companyId}/invoices/{id}/underlag : List the archived documents a customer invoice rests on (its underlag), oldest link first [scope:invoices:read risk:low idempotent]
@@ -591,7 +593,7 @@ PATCH /companies/{companyId}/owner-loans/{id} : Update an owner loan: outstandin
 POST /companies/{companyId}/owner-loans/{id}/interest : Record the interest on an owner loan for an inkomstår and the tax withheld: the figures KU20 reports [scope:companies:write risk:low idempotent dry-run reversible]
 ```
 
-### Banking (78)
+### Banking (79)
 
 Full detail: [references/banking.md](references/banking.md)
 
@@ -647,6 +649,7 @@ POST /companies/{companyId}/spend/fetch : Receive waiting spend expenses now ins
 GET /companies/{companyId}/spend/items : The expenses received from the company's card and spend platforms, newest first [scope:transactions:read risk:low idempotent]
 GET /companies/{companyId}/spend/items/{itemId} : One spend expense: its coding, receipts and the verifikat it books as [scope:transactions:read risk:low idempotent]
 POST /companies/{companyId}/spend/items/{itemId}/book : Book one spend expense as its verifikat, with its receipts as underlag [scope:bookkeeping:write risk:high idempotent dry-run]
+POST /companies/{companyId}/spend/items/{itemId}/link-voucher : Close a spend expense with a verifikat a person booked by hand, its receipts becoming that verifikat's underlag [scope:bookkeeping:write risk:medium idempotent dry-run]
 POST /companies/{companyId}/spend/items/book : Book several ready spend expenses, each as its own verifikat [scope:bookkeeping:write risk:high idempotent dry-run]
 GET /companies/{companyId}/transactions : List transactions for a company [scope:transactions:read risk:low idempotent]
 GET /companies/{companyId}/transactions/{id} : Retrieve a single transaction by id [scope:transactions:read risk:low idempotent]
@@ -895,6 +898,14 @@ POST /companies/{companyId}/byra-tasks : Create a recurring task of the accounti
 PATCH /companies/{companyId}/byra-tasks/{id} : Change a recurring task's title, note, owner or schedule [scope:tasks:write risk:low idempotent dry-run reversible]
 DELETE /companies/{companyId}/byra-tasks/{id} : Remove a recurring task: it no longer falls due from today [scope:tasks:write risk:low idempotent dry-run]
 POST /companies/{companyId}/byra-tasks/{id}/complete : Tick the task of one day done, or take the tick back [scope:tasks:write risk:low idempotent dry-run reversible]
+```
+
+### Client links (1)
+
+Full detail: [references/client-links.md](references/client-links.md)
+
+```text
+POST /companies/{companyId}/client-links : Send the client company's representative one link that connects the company without an Accounted account [scope:companies:write risk:medium idempotent dry-run]
 ```
 
 ## Gotchas (Swedish accounting domain)

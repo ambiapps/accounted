@@ -29,6 +29,12 @@ vi.mock('@/lib/salary/ytd', () => ({
 vi.mock('@/lib/api/v1/check-period-lock', () => ({
   checkPeriodLock: vi.fn(),
 }))
+// The year a booking opens (booking-period.ts): none unless a test says.
+vi.mock('@/lib/bookkeeping/next-fiscal-year', () => ({
+  fiscalYearToOpen: vi.fn(),
+  missingYearAt: vi.fn(),
+  openNextFiscalYear: vi.fn(),
+}))
 // The pre-booking claim check stays real (zero queries without linked lines,
 // one queued expense_claims read with them); only the settle RPC is mocked.
 vi.mock('@/lib/salary/expense-claim-lines', async () => {
@@ -60,6 +66,7 @@ import { refreshRunYtd } from '@/lib/salary/ytd'
 import { snapshotRunVacationBalances } from '@/lib/salary/payslips/vacation-balance-snapshot'
 import { eventBus } from '@/lib/events'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { fiscalYearToOpen, missingYearAt, openNextFiscalYear } from '@/lib/bookkeeping/next-fiscal-year'
 
 const log = {
   info: vi.fn(),
@@ -119,6 +126,9 @@ const makeSre = (overrides: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false })
+  vi.mocked(fiscalYearToOpen).mockResolvedValue(null)
+  vi.mocked(missingYearAt).mockResolvedValue(null)
+  vi.mocked(openNextFiscalYear).mockResolvedValue(false)
   vi.mocked(findNetPayBookedFromBank).mockResolvedValue(null)
   vi.mocked(resolvePrimaryBankAccount).mockResolvedValue('1930')
   vi.mocked(syncVacationLedgerForEmployees).mockResolvedValue({ ok: true } as never)
@@ -175,6 +185,21 @@ describe('advanceAndBookSalaryRun', () => {
       expect(result.details?.reason).toMatch(/^Anna Svensson: Nettolönen blir negativ/)
       expect(result.details?.negative_net).toEqual([{ employee_id: 'e1', name: 'Anna Svensson', net_salary: -1500 }])
     }
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
+  it.each(['draft', 'review'])('refuses an avgift adjusted on idrottsersättning in %s with its own reason, not as uncalculated', async (status) => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: makeRun({ status }) },
+      { data: [makeSre({ avgifter_category: 'sports_compensation', avgifter_amount_override: 500 })] },
+    ])
+
+    const result = await advanceAndBookSalaryRun(supabase as never, ARGS)
+
+    expect(result).toMatchObject({ ok: false, code: 'VALIDATION_ERROR', details: { field: 'avgifter_amount_override' } })
+    if (!result.ok) expect(result.details?.reason).toContain('Rensa justeringen')
     expect(findCall('salary_runs', 'update')).toBeUndefined()
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
@@ -267,6 +292,21 @@ describe('advanceAndBookSalaryRun', () => {
     }
     // The run stays in review: nothing was approved, paid or posted.
     expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
+  // The MCP door: the walk used to take the run to paid, fail inside the
+  // posting (no period to post in) and answer a 500.
+  it('refuses a payment date no fiscal year covers with NO_OPEN_PERIOD_FOR_DATE before any status moves', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: makeRun({ status: 'review' }) }, { data: [makeSre()] }])
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+
+    const result = await advanceAndBookSalaryRun(supabase as never, ARGS)
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2026-06-25' } })
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(supabase.rpc).not.toHaveBeenCalled()
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 
@@ -619,6 +659,17 @@ describe('bookPaidSalaryRun', () => {
     })
   })
 
+  it('stops before anything moves when the bank account cannot be read: the check would be skipped', async () => {
+    vi.mocked(resolvePrimaryBankAccount).mockRejectedValueOnce(new Error('statement timeout'))
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: makeRun({ status: 'paid' }) }, { data: [makeSre()] }])
+
+    await expect(bookPaidSalaryRun(supabase as never, ARGS)).rejects.toThrow('statement timeout')
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
   it('books as before when the check cannot read the ledger', async () => {
     vi.mocked(findNetPayBookedFromBank).mockRejectedValue(new Error('read failed'))
     const { supabase, enqueueMany } = createQueuedMockSupabase()
@@ -702,6 +753,69 @@ describe('previewPaidSalaryRunBooking', () => {
     const result = await previewPaidSalaryRunBooking(supabase as never, ARGS)
 
     expect(result).toEqual({ ok: false, code: 'SALARY_RUN_BOOK_NOT_PAID', details: { current_status: 'review' } })
+  })
+
+  // The v1 dry run used to answer ok for a booking that then failed.
+  it('answers NO_OPEN_PERIOD_FOR_DATE like the booking does when no fiscal year covers the payment date', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: makeRun({ status: 'paid' }) })
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+
+    const result = await previewPaidSalaryRunBooking(supabase as never, ARGS)
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2026-06-25' } })
+  })
+})
+
+describe('the first run of the year after the latest recorded one', () => {
+  const NEXT = { start: '2027-01-01', end: '2027-12-31' }
+  const nextYearRun = (status: string) => makeRun({ status, period_year: 2027, period_month: 1, payment_date: '2027-01-25' })
+
+  beforeEach(() => {
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+    vi.mocked(fiscalYearToOpen).mockResolvedValue(NEXT)
+    vi.mocked(missingYearAt).mockResolvedValue(NEXT)
+  })
+
+  it('opens the year and books', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    vi.mocked(openNextFiscalYear).mockResolvedValue(true)
+    enqueueMany([
+      { data: nextYearRun('paid') },
+      { data: [] }, // no year on the payment date
+      { data: [{ id: 'fy-2027' }] }, // the one just opened
+      { data: [makeSre()] },
+      { data: BOOKING_CLAIM },
+      { data: null },
+      { data: { id: 'run-1', status: 'booked' } },
+    ])
+
+    const result = await bookPaidSalaryRun(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result.ok).toBe(true)
+    expect(openNextFiscalYear).toHaveBeenCalledWith(expect.anything(), 'company-1', '2027-01-25', 'books')
+    expect(createSalaryRunEntries).toHaveBeenCalledTimes(1)
+  })
+
+  it('is refused before any status moves when the year could not be opened', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: nextYearRun('review') }, { data: [makeSre()] }, { data: [] }])
+
+    const result = await advanceAndBookSalaryRun(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2027-01-25' } })
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
+  it('is previewed with the year it opens, which the preview does not open', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([{ data: nextYearRun('paid') }, { data: [makeSre()] }])
+
+    const result = await previewPaidSalaryRunBooking(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result).toMatchObject({ ok: true, data: { opens_fiscal_year: NEXT } })
+    expect(openNextFiscalYear).not.toHaveBeenCalled()
   })
 })
 

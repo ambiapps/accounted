@@ -1,10 +1,9 @@
 import type { z } from 'zod'
 import type { MarkSupplierInvoicePaidSchema } from '@/lib/api/schemas'
-import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
-import { cashPartialBlockReason } from '@/lib/bookkeeping/booking-mode'
+import { cashPartialBlockReason, supplierRowsRefusal } from '@/lib/bookkeeping/booking-mode'
 import { cancelOrphanedPaymentEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { checkBookingPeriod, fiscalPeriodForBooking, fiscalPeriodForPreview } from '@/lib/bookkeeping/booking-period'
 import { AccountsNotInChartError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { MATCHABLE_SUPPLIER_INVOICE_STATUSES, isMatchableSupplierInvoiceStatus } from '@/lib/bookkeeping/matchable-statuses'
 import { buildSupplierDescription, supplierInvoiceReference } from '@/lib/bookkeeping/supplier-invoice-description'
@@ -48,6 +47,8 @@ import {
   planRegistrationBeforeSettlement,
   type RegistrationFirstPlan,
 } from '@/lib/supplier-invoices/registration-first'
+import { isSupplierPaymentAccount } from '@/lib/invoices/supplier-payment-account'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { supplierMovedFrom } from '@/lib/bookkeeping/supplier-invoice-moved'
 import type { CreateJournalEntryInput, CreateJournalEntryLineInput, Supplier, SupplierInvoice, SupplierInvoiceItem } from '@/types'
 
@@ -143,7 +144,7 @@ export interface SupplierSettlementPlan {
   clearingSek: number
   exchangeRateDifference?: number
   registration: Extract<RegistrationFirstPlan, { ok: true }>
-  /** The period of the edited rows; null without rows. */
+  /** The period of the edited rows; null without rows, empty for a year the payment opens (fiscalPeriodForPreview). */
   linesPeriodId: string | null
   /** The duplicate guard applied and the caller overrode it: the voucher records that. */
   overridesDuplicateGuard: boolean
@@ -186,6 +187,14 @@ export async function planSupplierSettlement(
   const futureDate = futurePaymentDateRefusal(paymentDate)
   if (futureDate) return { ok: false, ...futureDate }
 
+  // The account the money came from: a balance-sheet account, never a
+  // resultatkonto (a remembered 3740 booked a payment as income) and never
+  // the 2440 debt itself. Checked with edited rows too: the dashboard keeps
+  // the field as the next payment's default.
+  if (input.paymentAccount && !isSupplierPaymentAccount(input.paymentAccount)) {
+    return { ok: false, code: 'SI_PAID_ACCOUNT_NOT_ALLOWED', details: { payment_account: input.paymentAccount } }
+  }
+
   const notPayable = payableRefusal(invoice)
   if (notPayable) return notPayable
 
@@ -197,7 +206,17 @@ export async function planSupplierSettlement(
     return { ok: false, code: 'SI_BANK_PAYMENT_UNDER_WAY', details: signedBankPaymentDetails(signedBankPayment) }
   }
 
-  const lock = await checkPeriodLock(supabase, companyId, paymentDate)
+  // A verifikat that already books a payment of this invoice, posted while its
+  // answer or its link was lost. No force: the way out is linking or reversing it.
+  try {
+    const standing = await unlinkedVerifikatRefusal(supabase, companyId, [invoice.id], 'supplier_payment')
+    if (standing) return { ok: false, code: standing.code, details: { ...standing.details } }
+  } catch (err) {
+    log.error('supplier payment stopped: a verifikat already posted could not be ruled out', err as Error)
+    return { ok: false, code: 'SI_PAID_FAILED', details: { reason: getErrorMessage(err, { context: 'invoice' }) } }
+  }
+
+  const lock = await checkBookingPeriod(supabase, companyId, paymentDate)
   if (lock.locked) {
     return {
       ok: false,
@@ -239,6 +258,12 @@ export async function planSupplierSettlement(
   // a switch to kontantmetoden, or the debt orphans and the cost counts twice.
   const invoiceAlreadyBooked = !!invoice.registration_journal_entry_id
   const useCashEntry = !invoiceAlreadyBooked && accountingMethod === 'cash'
+
+  // The generated cash entry books the purchase from the invoice's rows: an
+  // invoice without any gives a verifikat with no amounts. Edited rows book
+  // what they say and are not refused for it.
+  const noRows = supplierRowsRefusal({ verifikat: 'cash_payment', useCashEntry, ownLines: !!input.lines, items: invoice.items })
+  if (noRows) return { ok: false, ...noRows }
 
   // The cash entry books the FULL invoice and takes no amount, so a partial or
   // a part-paid completion of a never-booked kontantmetoden invoice is refused
@@ -293,8 +318,8 @@ export async function planSupplierSettlement(
       const error = new AccountsNotInChartError(unresolvable)
       return { ok: false, code: error.code, error }
     }
-    linesPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
-    if (!linesPeriodId) {
+    linesPeriodId = await fiscalPeriodForPreview(supabase, companyId, paymentDate)
+    if (linesPeriodId === null) {
       return { ok: false, code: 'INVOICE_PAID_NO_FISCAL_PERIOD', details: { payment_date: paymentDate } }
     }
   }
@@ -310,6 +335,7 @@ export async function planSupplierSettlement(
       companyId,
       invoice: {
         supplier_invoice_number: invoice.supplier_invoice_number ?? null,
+        invoice_date: invoice.invoice_date ?? null,
         payment_reference: invoice.payment_reference ?? null,
         supplier_name: invoice.supplier?.name,
         currency: invoice.currency ?? null,
@@ -463,6 +489,7 @@ export async function bookSupplierSettlement(
       invoice: {
         id: invoice.id,
         supplier_invoice_number: invoice.supplier_invoice_number ?? null,
+        invoice_date: invoice.invoice_date ?? null,
         payment_reference: invoice.payment_reference ?? null,
         supplier_name: invoice.supplier?.name,
         currency: invoice.currency ?? null,
@@ -541,9 +568,11 @@ async function postPaymentVoucher(
   const { supabase, companyId, userId } = ctx
   const { invoice, input, paymentDate, useCashEntry } = plan
 
-  if (input.lines && plan.linesPeriodId) {
+  if (input.lines) {
+    const fiscalPeriodId = plan.linesPeriodId || (await fiscalPeriodForBooking(supabase, companyId, paymentDate))
+    if (!fiscalPeriodId) return null
     const entryInput: CreateJournalEntryInput = {
-      fiscal_period_id: plan.linesPeriodId,
+      fiscal_period_id: fiscalPeriodId,
       entry_date: paymentDate,
       description: buildSupplierDescription(
         'Utbetalning leverantörsfaktura',

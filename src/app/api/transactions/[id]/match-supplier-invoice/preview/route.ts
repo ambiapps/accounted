@@ -20,6 +20,7 @@ import { coerceDimensionsBag } from '@/lib/bookkeeping/dimension-resolver'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import { planSupplierBankMatch } from '@/lib/invoices/apply-supplier-payment'
 import { supplierBankMatchFx } from '@/lib/invoices/book-supplier-bank-match'
+import { unlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { sessionFailureResponse } from '@/lib/operations/session'
 import { planRegistrationBeforeSettlement } from '@/lib/supplier-invoices/registration-first'
 import type { SupplierInvoice } from '@/types'
@@ -83,6 +84,10 @@ export const GET = withRouteContext(
       return errorResponseFromCode('MATCH_INVOICE_NOT_FOUND', log, { requestId })
     }
 
+    // Refused as the POST refuses it, before the dialog shows a second payment.
+    const standing = await unlinkedVerifikatRefusal(supabase, companyId!, [invoice.id], 'supplier_payment')
+    if (standing) return errorResponseFromCode(standing.code, log, { requestId, details: standing.details })
+
     // The preview shows the verifikat the match will post: an unreadable
     // method refuses rather than show a shape it may not book (accounted#58).
     const accountingMethod = requireAccountingMethod(
@@ -102,6 +107,7 @@ export const GET = withRouteContext(
       companyId!,
       transaction.cash_account_id,
       log,
+      transaction.currency,
     )
 
     const si = invoice as SupplierInvoice

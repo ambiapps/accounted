@@ -2,6 +2,8 @@
 
 import { useState, useEffect, use } from 'react'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
+import { useCompany } from '@/contexts/CompanyContext'
+import { paysSportsCompensation } from '@/lib/company/entity-type'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
@@ -129,6 +131,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   // employee's salary-cost lines at booking. The fields render only when
   // company_settings.dimensions_enabled: same UI gate as the voucher form.
   const { settings: companySettings } = useCompanySettings()
+  const { company } = useCompany()
   const dimensionsEnabled = companySettings?.dimensions_enabled === true
   // The company's tjänsteställe (Inställningar, Löner): the answer for an
   // employee without one of their own; null when it states none.
@@ -274,6 +277,9 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       salary_type: salaryType,
       f_skatt_status: tax?.f_skatt_status,
       is_sidoinkomst: tax?.is_sidoinkomst,
+      // Only when changed, like the stödområde tick below.
+      sports_compensation:
+        tax && tax.sports_compensation !== (employee?.sports_compensation === true) ? tax.sports_compensation : undefined,
       tax_table_number: tax?.tax_table_number ?? undefined,
       tax_column: tax?.tax_column ?? undefined,
       tax_municipality: tax?.tax_municipality || undefined,
@@ -708,6 +714,9 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
           {employee.is_sidoinkomst && (
             <span className="text-muted-foreground">{' · '}{t('tax_sidoinkomst_label')}</span>
           )}
+          {employee.sports_compensation && employee.f_skatt_status !== 'f_skatt' && (
+            <span className="text-muted-foreground">{' · '}{t('tax_sports_label')}</span>
+          )}
         </DefRow>
         <DefRow label={t('tax_municipality_label')}>{employee.tax_municipality || <DefEmpty />}</DefRow>
         <DefRow label={t('tax_table_label')}>
@@ -1041,7 +1050,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                     {salaryType === 'monthly' ? (
                       <div className="space-y-2">
                         <Label htmlFor="monthly_salary">{t('form_monthly_salary')}<RequiredMark /></Label>
-                        <Input id="monthly_salary" name="monthly_salary" type="number" step="1" min="1" defaultValue={employee.monthly_salary || ''} required disabled={!canWrite} />
+                        <Input id="monthly_salary" name="monthly_salary" type="number" step="0.01" min="1" defaultValue={employee.monthly_salary || ''} required disabled={!canWrite} />
                       </div>
                     ) : (
                       <div className="space-y-2">
@@ -1171,12 +1180,14 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                   <h3 className={SECTION_HEADER}>{t('tax_title')}</h3>
                   <EmployeeTaxCard
                     personnummer={employee.personnummer_masked || ''}
+                    offersSportsCompensation={paysSportsCompensation(company?.entity_type)}
                     disabled={!canWrite}
                     onChange={setTax}
                     flat
                     initial={{
                       f_skatt_status: employee.f_skatt_status || 'a_skatt',
                       is_sidoinkomst: employee.is_sidoinkomst || false,
+                      sports_compensation: employee.sports_compensation === true,
                       tax_table_number: employee.tax_table_number ?? null,
                       tax_column: employee.tax_column ?? 1,
                       tax_municipality: employee.tax_municipality || '',

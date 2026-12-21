@@ -503,7 +503,7 @@ Response `200`:
 {
   data: {
     profile: { profile_id: string, name_sv: string, source: "stored" | "implicit" },
-    packages: { package_id: string, name: string, name_sv: string, switchable: boolean, availability: "on" | "off" | "winding_down" | "not_in_plan" | "not_in_country", reasons: string[], open_obligations: { code: "active_bank_connection" | "unpaid_customer_invoices" | "active_recurring_invoices" | "open_collection_cases" | "open_rot_rut_payout_requests" | "unpaid_supplier_invoices" | "payments_in_flight" | "unhandled_documents" | "unpaid_expense_claims" | "unbooked_mileage" | "open_salary_runs" | "unfiled_agi" | "unmatched_salary_payments" | "active_assets" | "active_pos_connection" | "unbooked_pos_days" | "active_webshop_connection" | "unbooked_webshop_orders", label_sv: string, label_en: string }[], modules: { module_id: string, name_sv: string }[] }[]
+    packages: { package_id: string, name: string, name_sv: string, switchable: boolean, availability: "on" | "off" | "winding_down" | "not_in_plan" | "not_in_country", reasons: string[], open_obligations: { code: "active_bank_connection" | "unpaid_customer_invoices" | "active_recurring_invoices" | "open_collection_cases" | "open_rot_rut_payout_requests" | "unpaid_supplier_invoices" | "payments_in_flight" | "unhandled_documents" | "unpaid_expense_claims" | "waiting_employee_expense_reports" | "unbooked_mileage" | "open_salary_runs" | "unfiled_agi" | "unmatched_salary_payments" | "active_assets" | "active_pos_connection" | "unbooked_pos_days" | "active_webshop_connection" | "unbooked_webshop_orders", label_sv: string, label_en: string }[], modules: { module_id: string, name_sv: string }[] }[]
   },
   meta: {
     request_id: string,
@@ -1545,6 +1545,9 @@ Response `200`:
     employer_registered: boolean | null,
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
+    income_return_required: boolean | null,
+    vat_byraanstand: boolean | null,
+    vat_vmb_forenklad: boolean | null,
     next_invoice_number: number | null,
     next_quote_number: number | null,
     next_arrival_number: number | null,
@@ -1848,6 +1851,9 @@ Response `200`:
     employer_registered: boolean | null,
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
+    income_return_required: boolean | null,
+    vat_byraanstand: boolean | null,
+    vat_vmb_forenklad: boolean | null,
     next_invoice_number: number | null,
     next_quote_number: number | null,
     next_arrival_number: number | null,
@@ -2045,6 +2051,9 @@ Response `200`:
     employer_registered: boolean | null,
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
+    income_return_required: boolean | null,
+    vat_byraanstand: boolean | null,
+    vat_vmb_forenklad: boolean | null,
     next_invoice_number: number | null,
     next_quote_number: number | null,
     next_arrival_number: number | null,
@@ -2284,7 +2293,10 @@ Patches the settings that decide how the books are kept and declared: VAT regist
 - Only an owner or admin of the company may change settings: other members get 403 FORBIDDEN.
 - Saving regenerates the system tax deadlines for this year and next; completed deadlines keep their status.
 - preliminary_tax_first_due_date removes the open F-skatt deadlines due from today until its month; one already past due stays: remove it under Deadlines in the app or with accounted_delete_deadline.
-- ink3_exempt_through removes the open Inkomstdeklaration 3 deadlines of the räkenskapsår it covers. A förening that must file an inkomstdeklaration under SFL 30 kap. 4 § (taxable income over the grundavdrag, punkt 2, or underlag for fastighetsskatt, fastighetsavgift, särskild löneskatt or avkastningsskatt, punkt 4) must still file: leave it null then.
+- ink3_exempt_through removes the open Inkomstdeklaration 3 deadlines of the räkenskapsår it covers, unless income_return_required=true: the befrielse covers the särskild uppgift, not an inkomstdeklaration the förening must file under SFL 30 kap. 4 §.
+- vat_byraanstand=true moves an enskild firma's open helårsmoms deadline without EU trade from 12 May to 26 June. Changed after 12 May: taken back, a row already on 26 June stays there; switched on, an overdue 12 May row stays beside the new 26 June row (remove it with accounted_delete_deadline).
+- income_return_required=false moves an open helårsmoms deadline to the 26th of the second month after the räkenskapsår; one already placed on the later date stays there once the earlier date has passed.
+- vat_vmb_forenklad=true is read by every momsdeklaration computed from then on, an earlier period's too: a period already filed can show a lower ruta 07 than it was filed with. Correcting that declaration is the company's call; nothing is sent by itself.
 - vat_registered=true needs vat_number (SE + 12 digits) and moms_period, stored or sent.
 - vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled; vat_registered=true turns off vat_small_business_exemption.
 - vat_taxable_base_over_40m requires moms_period=monthly; periodisk sammanställning requires VAT registration and EU trade.
@@ -2325,6 +2337,9 @@ Request body:
   preliminary_tax_monthly?: number | null,
   preliminary_tax_first_due_date?: string | null,
   ink3_exempt_through?: string | null,
+  income_return_required?: boolean | null,
+  vat_byraanstand?: boolean | null,
+  vat_vmb_forenklad?: boolean | null,
   pays_salaries?: boolean,
   employer_registered?: boolean | null,
   employer_seasonal?: boolean,
@@ -2450,6 +2465,9 @@ Response `200`:
     employer_registered: boolean | null,
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
+    income_return_required: boolean | null,
+    vat_byraanstand: boolean | null,
+    vat_vmb_forenklad: boolean | null,
     next_invoice_number: number | null,
     next_quote_number: number | null,
     next_arrival_number: number | null,

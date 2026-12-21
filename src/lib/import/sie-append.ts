@@ -10,8 +10,8 @@ import { isIsoDateShaped } from '@/lib/invariants'
 import { mappingsToMap } from './account-mapper'
 import { closedPeriodRefusal, prepareSIEVouchers } from './sie-import'
 import { getEffectiveOpeningBalances } from './sie-parser'
-import { appendOpeningBalanceDifferences } from './sie-continuity'
-import type { SIEPreparedEntry } from './sie-job-contract'
+import { appendOpeningBalanceDifferences, booksMatchFilePreviousYearWithResult, FILE_OPENING_OFF_CAUSES } from './sie-continuity'
+import type { SIEPreparedEntry, SIEPreparedLine } from './sie-job-contract'
 import type { AccountMapping, OpeningBalanceDifference, ParsedSIEFile, SIEVoucher } from './types'
 
 /**
@@ -38,11 +38,21 @@ import type { AccountMapping, OpeningBalanceDifference, ParsedSIEFile, SIEVouche
  *                       user includes it
  *   new                 added
  *
+ * An imported voucher the company has reversed itself (storno) still counts
+ * as booked when the year holds no posted copy of it: by number it is present
+ * or a conflict, and it and its storno (on its own date and the voucher's)
+ * make a voucher with the same lines a possible duplicate, so the append
+ * never books it again (migration 20261215043100). One the undo of its own
+ * batch reversed, as that undo's receipts name it, counts for nothing: an
+ * undone append can be made again.
+ *
  * Refused as a whole besides: an #IB that differs from what the year opens
- * on, a new voucher that does not balance to the öre (no 1 kr öresutjämning,
+ * on (only a warning when the books open on the file's own #UB -1, see
+ * booksMatchFilePreviousYearWithResult; never asked when the file holds
+ * nothing new), a new voucher that does not balance to the öre (no 1 kr öresutjämning,
  * a top-up must match its source) or uses an unmapped account, and a new
  * voucher dated in a closed or locked year or behind the company lock date.
- * #UB and #RES are never booked. Warnings: a filed VAT period gets new
+ * #UB and #RES are never booked. Other warnings: a filed VAT period gets new
  * vouchers; year-end vouchers (88xx, 89xx, the form's result account) land
  * while the next year already has a posted IB.
  *
@@ -78,6 +88,8 @@ export interface SIEAppendVoucher {
   matchedVoucher: string | null
   /** Carries a year-end line (88xx, 89xx or the form's result account). */
   yearEnd: boolean
+  /** The lines as the job books them. Only with SIEAppendOptions.includeLines. */
+  lines?: SIEPreparedLine[]
 }
 
 export interface SIEAppendSeries {
@@ -125,6 +137,8 @@ export interface SIEAppendOptions {
   voucherSeries?: string
   /** Keyed by the series a voucher would be booked in: its own, or voucherSeries. */
   seriesMap?: Record<string, string>
+  /** Put each listed voucher's lines in the plan. What a preview shows, never a job option. */
+  includeLines?: boolean
 }
 
 const LIST_LIMIT = 500
@@ -277,14 +291,24 @@ export function appendNothingNewRefusal(present: number, skippedDuplicates: numb
   }
 }
 
+const namedDifferences = (differences: OpeningBalanceDifference[]) =>
+  namedRefs(differences.map(d => `${d.account} (filen ${d.file}, bokfört ${d.books})`))
+
 function openingBalanceRefusal(differences: OpeningBalanceDifference[]): SIEAppendRefusal {
-  const accounts = differences.map(d => `${d.account} (filen ${d.file}, bokfört ${d.books})`)
   return {
     code: 'SIE_IMPORT_APPEND_OPENING_BALANCE_DIFFERS',
-    message: `Filens ingående balans skiljer sig från räkenskapsårets bokförda på ${differences.length} konton: ${namedRefs(accounts)}. ` +
+    message: `Filens ingående balans skiljer sig från räkenskapsårets bokförda på ${differences.length} konton: ${namedDifferences(differences)}. ` +
       'En påfyllnad kan inte ändra ingående balansen. Är filen den rätta: rätta ingående balansen eller ersätt räkenskapsårets import.',
     details: { differences: differences.slice(0, 200) },
   }
+}
+
+/** The causes are left out when only the old year's result, not booked yet, differs. */
+function openingBalanceWarning(differences: OpeningBalanceDifference[], resultAccount: string): string {
+  return `Filens ingående balans skiljer sig från bokföringens på ${differences.length} ${differences.length === 1 ? 'konto' : 'konton'}: ` +
+    `${namedDifferences(differences)}. Bokföringens ingående balans stämmer med filens egen utgående balans för föregående år, ` +
+    'med det årets resultat inräknat. Påfyllnaden lägger bara till verifikationerna och ändrar inte ingående balansen.' +
+    (differences.some(d => d.account !== resultAccount) ? ` ${FILE_OPENING_OFF_CAUSES}` : '')
 }
 
 export function lockDateRefusal(lockedThrough: string, first: string): SIEAppendRefusal {
@@ -457,6 +481,7 @@ export async function planSIEAppend(
       amount: roundOre(entry.lines.reduce((sum, line) => sum + line.debit_amount, 0)), verdict: verdict.verdict,
       series: options.seriesMap?.[entry.series] ?? entry.series, matchedVoucher: verdict.voucher,
       yearEnd: entry.lines.some(line => isYearEndAccount(line.account_number, resultAccount)),
+      ...(options.includeLines ? { lines: entry.lines } : {}),
     })
   }
   const counts = {
@@ -481,15 +506,24 @@ export async function planSIEAppend(
     yearSeries: [...existingSeries].sort((a, b) => a.localeCompare(b, 'sv')), warnings: [], refusal: null }
 
   if (selection.conflicts.length) return { ...plan, refusal: appendConflictRefusal(selection.conflicts) }
-  if (getEffectiveOpeningBalances(parsed).balances.length) {
-    const differences = await appendOpeningBalanceDifferences(supabase, companyId,
-      { periodId: period.id, start: period.period_start }, parsed, mappings)
-    if (differences.length) return { ...plan, refusal: openingBalanceRefusal(differences) }
-  }
-  if (invalid.length) return { ...plan, refusal: appendInvalidRefusal(invalid) }
-  if (!selection.entries.length) {
+  // Before the #IB: what adds nothing cannot add on top of a wrong opening
+  // balance, and a source system that has created the next year ahead of time
+  // exports it without vouchers, on the balance of that day.
+  if (!selection.entries.length && !invalid.length) {
     return { ...plan, refusal: appendNothingNewRefusal(selection.present, selection.possibleDuplicatesSkipped) }
   }
+  const opening = getEffectiveOpeningBalances(parsed).balances
+  if (opening.length) {
+    const differences = await appendOpeningBalanceDifferences(supabase, companyId,
+      { periodId: period.id, start: period.period_start }, parsed, mappings)
+    if (differences.length) {
+      if (!booksMatchFilePreviousYearWithResult(differences, { opening, closing: parsed.closingBalances }, mappings, resultAccount)) {
+        return { ...plan, refusal: openingBalanceRefusal(differences) }
+      }
+      plan.warnings.push(openingBalanceWarning(differences, resultAccount))
+    }
+  }
+  if (invalid.length) return { ...plan, refusal: appendInvalidRefusal(invalid) }
 
   // The company lock date, read as the triggers read it. The year itself was
   // checked above with the import's own sentence.

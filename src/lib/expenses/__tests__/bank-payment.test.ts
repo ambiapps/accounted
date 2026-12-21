@@ -14,6 +14,8 @@ const mock = vi.hoisted(() => ({
   door: vi.fn(),
   sandbox: vi.fn(),
   attests: vi.fn(),
+  attestsClaims: vi.fn(),
+  blockedClaims: vi.fn(),
   debtor: vi.fn(),
   payslipLines: vi.fn(),
   bankPayments: vi.fn(),
@@ -22,7 +24,11 @@ vi.mock('@/lib/supabase/server', () => ({ createServiceClient: () => mock.supaba
 vi.mock('@/lib/payments/orders/switched-on', () => ({ openPaymentsDoor: (...a: unknown[]) => mock.door(...a) }))
 vi.mock('@/lib/sandbox/guard', () => ({ isSandboxCompany: (...a: unknown[]) => mock.sandbox(...a) }))
 vi.mock('@/lib/composition/payment-attest-gate', () => ({
-  PAYMENT_ATTEST_GATE: { attestsSupplierInvoices: (...a: unknown[]) => mock.attests(...a) },
+  PAYMENT_ATTEST_GATE: {
+    attestsSupplierInvoices: (...a: unknown[]) => mock.attests(...a),
+    attestsExpenseClaims: (...a: unknown[]) => mock.attestsClaims(...a),
+    blockedExpenseClaimIds: (...a: unknown[]) => mock.blockedClaims(...a),
+  },
 }))
 vi.mock('@/lib/payments/orders/debtor', () => ({ loadDebtor: (...a: unknown[]) => mock.debtor(...a) }))
 vi.mock('@/lib/salary/expense-claim-payout-state', () => ({
@@ -44,7 +50,6 @@ const claim = (id: string, overrides: Record<string, unknown> = {}) => ({
   id,
   status: 'registered',
   employee_id: 'emp-1',
-  liability_account: '2820',
   amount_sek: 100,
   ...overrides,
 })
@@ -66,6 +71,8 @@ beforeEach(() => {
   mock.door.mockResolvedValue({ ok: true })
   mock.sandbox.mockResolvedValue(false)
   mock.attests.mockResolvedValue(false)
+  mock.attestsClaims.mockResolvedValue(false)
+  mock.blockedClaims.mockResolvedValue(new Set())
   mock.debtor.mockResolvedValue({ ok: true, debtor: DEBTOR })
   mock.payslipLines.mockResolvedValue(new Map())
   mock.bankPayments.mockResolvedValue(new Map())
@@ -123,6 +130,15 @@ describe('prepareExpensePayoutOrder', () => {
       p_requested_execution_date: '2026-10-26',
     })
     expect(result).toMatchObject({ ok: true, data: { warnings: [{ code: 'date_moved', from: '2026-10-24', to: '2026-10-26' }] } })
+  })
+
+  it('makes no payment for a day further ahead than the bank takes', async () => {
+    expect(await prepareExpensePayoutOrder(ctx, { ...BASE, executionDate: '2027-10-18' })).toEqual({
+      ok: false,
+      code: 'PAYMENT_DATE_TOO_FAR_AHEAD',
+      details: { execution_date: '2027-10-18', latest_execution_date: '2027-10-15' },
+    })
+    expect(rpcCalls()).toEqual([])
   })
 
   it('answers a second send of the same form with the draft it made, although that draft now holds the claims', async () => {
@@ -183,6 +199,22 @@ describe('prepareExpensePayoutOrder', () => {
     expect(rpcCalls()).toEqual([])
   })
 
+  it('pays attested utlägg where the attest policy attests utlägg too, and refuses one that waits for its attest', async () => {
+    mock.attests.mockResolvedValue(true)
+    mock.attestsClaims.mockResolvedValue(true)
+    expect(await prepareExpensePayoutOrder(ctx, BASE)).toEqual({ ok: true, data: { order: CREATED, warnings: [] } })
+    expect(mock.blockedClaims).toHaveBeenCalledWith(ctx.supabase, COMPANY, ['c-a', 'c-b'])
+
+    mock.blockedClaims.mockResolvedValue(new Set(['c-b']))
+    expect(await prepareExpensePayoutOrder(ctx, BASE)).toEqual({ ok: false, code: 'EXPENSE_CLAIM_AWAITS_ATTEST', details: { claim_id: 'c-b' } })
+    expect(rpcCalls()).toHaveLength(1)
+  })
+
+  it('asks nothing about each claim where utlägg are not attested', async () => {
+    await prepareExpensePayoutOrder(ctx, BASE)
+    expect(mock.blockedClaims).not.toHaveBeenCalled()
+  })
+
   it('refuses when payments are off for the company, and in the sandbox', async () => {
     mock.door.mockResolvedValueOnce({ ok: false, reason: 'no_provider' })
     expect(await prepareExpensePayoutOrder(ctx, BASE)).toMatchObject({ ok: false, code: 'PAYMENTS_UNAVAILABLE' })
@@ -204,13 +236,26 @@ describe('prepareExpensePayoutOrder', () => {
   it.each([
     ['a claim of another company or none', [claim('c-a')], 'EXPENSE_PAYOUT_CLAIMS_NOT_FOUND'],
     ['a claim already paid', [claim('c-a'), claim('c-b', { status: 'paid' })], 'EXPENSE_PAYOUT_ALREADY_PAID'],
-    ["an owner's claim with no employee card", [claim('c-a'), claim('c-b', { employee_id: null, liability_account: '2893' })], 'EXPENSE_BANK_PAYMENT_NOT_AN_EMPLOYEE'],
+    ["an owner's claim with no employee card", [claim('c-a'), claim('c-b', { employee_id: null })], 'EXPENSE_BANK_PAYMENT_NOT_AN_EMPLOYEE'],
     ['two people', [claim('c-a'), claim('c-b', { employee_id: 'emp-2' })], 'EXPENSE_PAYOUT_MIXED_CLAIMANTS'],
-    ['two liability accounts', [claim('c-a'), claim('c-b', { liability_account: '2890' })], 'EXPENSE_PAYOUT_MIXED_LIABILITY'],
   ])('refuses %s', async (_label, rows, code) => {
     db.setTable('expense_claims', { data: rows })
     expect(await prepareExpensePayoutOrder(ctx, BASE)).toMatchObject({ ok: false, code })
     expect(rpcCalls()).toEqual([])
+  })
+
+  it('sends no money for a claim whose verifikat is not in the books, and pays one that only lacks the link', async () => {
+    db.setTable('expense_claims', { data: [claim('c-a'), claim('c-b', { journal_entry_id: null })] })
+    db.setTable('journal_entries', { data: null })
+    expect(await prepareExpensePayoutOrder(ctx, BASE)).toEqual({
+      ok: false,
+      code: 'EXPENSE_CLAIM_KEPT_UNREAD',
+      details: { expense_claim_id: 'c-b' },
+    })
+    expect(rpcCalls()).toEqual([])
+
+    db.setTable('journal_entries', { data: { id: 'je-b', status: 'posted' } })
+    expect(await prepareExpensePayoutOrder(ctx, BASE)).toMatchObject({ ok: true })
   })
 
   it('refuses a claim on a payslip, and one already in a live bank payment', async () => {
@@ -256,7 +301,6 @@ describe('prepareExpensePayoutOrder', () => {
   it.each([
     ['already_in_payment', 'EXPENSE_BANK_PAYMENT_ALREADY_IN_PAYMENT'],
     ['not_an_employee', 'EXPENSE_BANK_PAYMENT_NOT_AN_EMPLOYEE'],
-    ['mixed_liability', 'EXPENSE_PAYOUT_MIXED_LIABILITY'],
     ['on_payslip', 'EXPENSE_PAYOUT_ON_PAYSLIP'],
     ['employee_bank_missing', 'EXPENSE_BANK_PAYMENT_EMPLOYEE_BANK_MISSING'],
     ['idempotency_mismatch', 'EXPENSE_BANK_PAYMENT_ALREADY_CREATED'],
